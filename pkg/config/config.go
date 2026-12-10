@@ -1,0 +1,328 @@
+package config
+
+import (
+	"fmt"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Duration accepts Envoy style duration strings ("250ms", "15s", "1m") in
+// YAML. Integer values are interpreted as milliseconds.
+type Duration time.Duration
+
+// Std returns the standard library duration.
+func (d Duration) Std() time.Duration { return time.Duration(d) }
+
+// OrDefault returns d, or def when d is zero.
+func (d Duration) OrDefault(def time.Duration) time.Duration {
+	if d == 0 {
+		return def
+	}
+	return time.Duration(d)
+}
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.ScalarNode {
+		return fmt.Errorf("duration must be a scalar")
+	}
+	if node.Tag == "!!int" {
+		var ms int64
+		if err := node.Decode(&ms); err != nil {
+			return err
+		}
+		*d = Duration(time.Duration(ms) * time.Millisecond)
+		return nil
+	}
+	var s string
+	if err := node.Decode(&s); err != nil {
+		return err
+	}
+	if s == "" {
+		*d = 0
+		return nil
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", s, err)
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// MarshalYAML implements yaml.Marshaler.
+func (d Duration) MarshalYAML() (any, error) {
+	return time.Duration(d).String(), nil
+}
+
+// Bootstrap is the process level configuration. It mirrors the parts of
+// envoy.config.bootstrap.v3.Bootstrap that the framework implements today.
+type Bootstrap struct {
+	Node             Node             `yaml:"node"`
+	Admin            Admin            `yaml:"admin"`
+	StaticResources  StaticResources  `yaml:"static_resources"`
+	DynamicResources DynamicResources `yaml:"dynamic_resources"`
+}
+
+// Node identifies this proxy instance to a management server.
+type Node struct {
+	ID      string `yaml:"id"`
+	Cluster string `yaml:"cluster"`
+}
+
+// Admin configures the local administration HTTP server.
+type Admin struct {
+	Address string `yaml:"address"`
+	// AccessLogPath is currently unused; admin requests can be logged by
+	// enabling this in a later phase.
+	AccessLogPath string `yaml:"access_log_path"`
+}
+
+// StaticResources contains listeners and clusters loaded at startup.
+type StaticResources struct {
+	Listeners []Listener `yaml:"listeners"`
+	Clusters  []Cluster  `yaml:"clusters"`
+}
+
+// DynamicResources is the xDS integration point. Only the config shape is
+// implemented; see pkg/xds for the subscriber interfaces.
+type DynamicResources struct {
+	ADSConfig *TypedConfig  `yaml:"ads_config"`
+	LDSConfig *ConfigSource `yaml:"lds_config"`
+	CDSConfig *ConfigSource `yaml:"cds_config"`
+	RDSConfig *ConfigSource `yaml:"rds_config"`
+}
+
+// ConfigSource points at an xDS resource source.
+type ConfigSource struct {
+	ADS             *struct{}        `yaml:"ads"`
+	Path            string           `yaml:"path"`
+	APIConfigSource *APIConfigSource `yaml:"api_config_source"`
+}
+
+// APIConfigSource describes a gRPC/REST xDS management server.
+type APIConfigSource struct {
+	APIType      string        `yaml:"api_type"`
+	TransportAPI string        `yaml:"transport_api_version"`
+	GRPCServices []GRPCService `yaml:"grpc_services"`
+	RefreshDelay Duration      `yaml:"refresh_delay"`
+}
+
+// GRPCService describes a management server endpoint.
+type GRPCService struct {
+	EnvoyGRPC *EnvoyGRPC `yaml:"envoy_grpc"`
+}
+
+// EnvoyGRPC is the management server cluster name.
+type EnvoyGRPC struct {
+	ClusterName string `yaml:"cluster_name"`
+}
+
+// TypedConfig wraps an extension configuration. The raw YAML is decoded into
+// a concrete config struct once the extension name is known.
+type TypedConfig struct {
+	Raw yaml.Node `yaml:"-"`
+}
+
+// Decode decodes the wrapped config into v.
+func (c *TypedConfig) Decode(v any) error {
+	if c == nil || c.Raw.Kind == 0 {
+		return nil
+	}
+	return c.Raw.Decode(v)
+}
+
+// Listener is a static listener definition.
+type Listener struct {
+	Name         string        `yaml:"name"`
+	Address      string        `yaml:"address"`
+	FilterChains []FilterChain `yaml:"filter_chains"`
+}
+
+// FilterChain is a list of network filters and the match conditions that
+// select it. Matching conditions (TLS SNI, ALPN, destination port) are
+// intentionally left for a later phase; the default chain is always used.
+type FilterChain struct {
+	Name    string         `yaml:"name"`
+	Filters []FilterConfig `yaml:"filters"`
+}
+
+// FilterConfig is one named extension with an opaque typed_config.
+type FilterConfig struct {
+	Name        string    `yaml:"name"`
+	TypedConfig yaml.Node `yaml:"typed_config"`
+}
+
+// Decode decodes TypedConfig into v.
+func (f *FilterConfig) Decode(v any) error {
+	if f.TypedConfig.Kind == 0 {
+		return nil
+	}
+	return f.TypedConfig.Decode(v)
+}
+
+// Cluster is a static upstream cluster.
+type Cluster struct {
+	Name                     string         `yaml:"name"`
+	Type                     string         `yaml:"type"`
+	LBPolicy                 string         `yaml:"lb_policy"`
+	ConnectTimeout           Duration       `yaml:"connect_timeout"`
+	LoadAssignment           LoadAssignment `yaml:"load_assignment"`
+	HealthChecks             []HealthCheck  `yaml:"health_checks"`
+	MaxRequestsPerConnection int            `yaml:"max_requests_per_connection"`
+	MaxConnections           int            `yaml:"max_connections"`
+	IdleTimeout              Duration       `yaml:"idle_timeout"`
+}
+
+// LoadAssignment contains inline endpoints for a static cluster. In the EDS
+// phase this will be replaced by a dynamic endpoint set.
+type LoadAssignment struct {
+	ClusterName string              `yaml:"cluster_name"`
+	Endpoints   []LocalityEndpoints `yaml:"endpoints"`
+}
+
+// LocalityEndpoints groups endpoints by locality. Locality aware load
+// balancing is not implemented yet.
+type LocalityEndpoints struct {
+	Locality    Locality     `yaml:"locality"`
+	LBEndpoints []LBEndpoint `yaml:"lb_endpoints"`
+}
+
+// Locality identifies a zone/region/sub-zone.
+type Locality struct {
+	Region  string `yaml:"region"`
+	Zone    string `yaml:"zone"`
+	SubZone string `yaml:"sub_zone"`
+}
+
+// LBEndpoint is one endpoint with optional weight and metadata.
+type LBEndpoint struct {
+	Endpoint Endpoint          `yaml:"endpoint"`
+	Weight   uint32            `yaml:"load_balancing_weight"`
+	Metadata map[string]string `yaml:"metadata"`
+}
+
+// Endpoint is an upstream address.
+type Endpoint struct {
+	Address Address `yaml:"address"`
+}
+
+// Address wraps a socket address.
+type Address struct {
+	SocketAddress SocketAddress `yaml:"socket_address"`
+}
+
+// SocketAddress is host:port.
+type SocketAddress struct {
+	Address   string `yaml:"address"`
+	PortValue uint32 `yaml:"port_value"`
+}
+
+// HealthCheck configures active health checking for a cluster.
+type HealthCheck struct {
+	Timeout            Duration         `yaml:"timeout"`
+	Interval           Duration         `yaml:"interval"`
+	UnhealthyThreshold uint32           `yaml:"unhealthy_threshold"`
+	HealthyThreshold   uint32           `yaml:"healthy_threshold"`
+	HTTPHealthCheck    *HTTPHealthCheck `yaml:"http_health_check"`
+	TCPHealthCheck     *TCPHealthCheck  `yaml:"tcp_health_check"`
+}
+
+// HTTPHealthCheck performs a GET request and treats 2xx as healthy.
+type HTTPHealthCheck struct {
+	Path string `yaml:"path"`
+	Host string `yaml:"host"`
+}
+
+// TCPHealthCheck considers a successful TCP connect healthy.
+type TCPHealthCheck struct{}
+
+// RouteConfig is the static route table used by the router filter.
+type RouteConfig struct {
+	Name         string        `yaml:"name"`
+	VirtualHosts []VirtualHost `yaml:"virtual_hosts"`
+}
+
+// VirtualHost matches requests by Host/Authority.
+type VirtualHost struct {
+	Name    string   `yaml:"name"`
+	Domains []string `yaml:"domains"`
+	Routes  []Route  `yaml:"routes"`
+}
+
+// Route is one match/action pair.
+type Route struct {
+	Name  string      `yaml:"name"`
+	Match RouteMatch  `yaml:"match"`
+	Route RouteAction `yaml:"route"`
+}
+
+// RouteMatch selects a route. Prefix, Path and Regex are mutually optional;
+// an empty match matches everything.
+type RouteMatch struct {
+	Prefix  string          `yaml:"prefix"`
+	Path    string          `yaml:"path"`
+	Regex   string          `yaml:"regex"`
+	Headers []HeaderMatcher `yaml:"headers"`
+}
+
+// HeaderMatcher matches one request header.
+type HeaderMatcher struct {
+	Name         string `yaml:"name"`
+	ExactMatch   string `yaml:"exact_match"`
+	PrefixMatch  string `yaml:"prefix_match"`
+	SuffixMatch  string `yaml:"suffix_match"`
+	RegexMatch   string `yaml:"regex_match"`
+	PresentMatch *bool  `yaml:"present_match"`
+}
+
+// RouteAction describes how a matched request is forwarded.
+type RouteAction struct {
+	Cluster     string       `yaml:"cluster"`
+	Timeout     Duration     `yaml:"timeout"`
+	RetryPolicy *RetryPolicy `yaml:"retry_policy"`
+
+	PrefixRewrite string `yaml:"prefix_rewrite"`
+	HostRewrite   string `yaml:"host_rewrite"`
+
+	RequestHeadersToAdd     map[string]string `yaml:"request_headers_to_add"`
+	RequestHeadersToRemove  []string          `yaml:"request_headers_to_remove"`
+	ResponseHeadersToAdd    map[string]string `yaml:"response_headers_to_add"`
+	ResponseHeadersToRemove []string          `yaml:"response_headers_to_remove"`
+}
+
+// RetryPolicy configures upstream retries.
+type RetryPolicy struct {
+	RetryOn       string   `yaml:"retry_on"`
+	NumRetries    uint32   `yaml:"num_retries"`
+	PerTryTimeout Duration `yaml:"per_try_timeout"`
+}
+
+// HTTPFilterConfig is one HTTP filter in the connection manager chain.
+type HTTPFilterConfig struct {
+	Name        string    `yaml:"name"`
+	TypedConfig yaml.Node `yaml:"typed_config"`
+}
+
+// Decode decodes TypedConfig into v.
+func (f *HTTPFilterConfig) Decode(v any) error {
+	if f.TypedConfig.Kind == 0 {
+		return nil
+	}
+	return f.TypedConfig.Decode(v)
+}
+
+// AccessLogConfig is one access logger extension.
+type AccessLogConfig struct {
+	Name        string    `yaml:"name"`
+	TypedConfig yaml.Node `yaml:"typed_config"`
+}
+
+// Decode decodes TypedConfig into v.
+func (f *AccessLogConfig) Decode(v any) error {
+	if f.TypedConfig.Kind == 0 {
+		return nil
+	}
+	return f.TypedConfig.Decode(v)
+}

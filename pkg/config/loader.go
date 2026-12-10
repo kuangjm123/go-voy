@@ -1,0 +1,157 @@
+package config
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Load reads, decodes, defaults and validates a bootstrap file.
+func Load(path string) (*Bootstrap, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read bootstrap %q: %w", path, err)
+	}
+	return Parse(data)
+}
+
+// Parse decodes, defaults and validates a bootstrap document.
+func Parse(data []byte) (*Bootstrap, error) {
+	cfg := &Bootstrap{}
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("decode bootstrap: %w", err)
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// ApplyDefaults fills in values that Envoy normally derives from proto
+// defaults. Keeping defaults here makes the runtime constructors simple.
+func (b *Bootstrap) ApplyDefaults() {
+	if b.Admin.Address == "" {
+		b.Admin.Address = "127.0.0.1:9901"
+	}
+	for i := range b.StaticResources.Clusters {
+		c := &b.StaticResources.Clusters[i]
+		if c.Type == "" {
+			c.Type = "STATIC"
+		}
+		if c.LBPolicy == "" {
+			c.LBPolicy = "ROUND_ROBIN"
+		}
+		if c.ConnectTimeout == 0 {
+			c.ConnectTimeout = Duration(time.Second)
+		}
+		if c.MaxConnections <= 0 {
+			c.MaxConnections = 1024
+		}
+		if c.IdleTimeout == 0 {
+			c.IdleTimeout = Duration(60 * time.Second)
+		}
+		for j := range c.HealthChecks {
+			h := &c.HealthChecks[j]
+			if h.Timeout == 0 {
+				h.Timeout = Duration(time.Second)
+			}
+			if h.Interval == 0 {
+				h.Interval = Duration(5 * time.Second)
+			}
+			if h.UnhealthyThreshold == 0 {
+				h.UnhealthyThreshold = 3
+			}
+			if h.HealthyThreshold == 0 {
+				h.HealthyThreshold = 2
+			}
+			if h.HTTPHealthCheck != nil && h.HTTPHealthCheck.Path == "" {
+				h.HTTPHealthCheck.Path = "/"
+			}
+		}
+	}
+	for i := range b.StaticResources.Listeners {
+		l := &b.StaticResources.Listeners[i]
+		for j := range l.FilterChains {
+			fc := &l.FilterChains[j]
+			if fc.Name == "" {
+				fc.Name = fmt.Sprintf("%s-chain-%d", l.Name, j)
+			}
+		}
+	}
+}
+
+// Validate performs structural validation. Extension specific validation is
+// done by the server while constructing factories.
+func (b *Bootstrap) Validate() error {
+	if len(b.StaticResources.Listeners) == 0 && b.DynamicResources.LDSConfig == nil {
+		return fmt.Errorf("bootstrap has no listeners and no LDS config")
+	}
+
+	clusterNames := make(map[string]struct{}, len(b.StaticResources.Clusters))
+	for i, c := range b.StaticResources.Clusters {
+		if c.Name == "" {
+			return fmt.Errorf("static_resources.clusters[%d]: name is required", i)
+		}
+		if _, ok := clusterNames[c.Name]; ok {
+			return fmt.Errorf("duplicate cluster %q", c.Name)
+		}
+		clusterNames[c.Name] = struct{}{}
+		switch strings.ToUpper(c.Type) {
+		case "STATIC", "STRICT_DNS":
+		default:
+			return fmt.Errorf("cluster %q: unsupported type %q (supported: STATIC, STRICT_DNS)", c.Name, c.Type)
+		}
+		if strings.EqualFold(c.Type, "STATIC") && len(c.LoadAssignment.Endpoints) == 0 {
+			return fmt.Errorf("cluster %q: static cluster has no endpoints", c.Name)
+		}
+		switch strings.ToUpper(c.LBPolicy) {
+		case "ROUND_ROBIN", "LEAST_REQUEST", "RANDOM":
+		default:
+			return fmt.Errorf("cluster %q: unsupported lb_policy %q", c.Name, c.LBPolicy)
+		}
+		for j, locality := range c.LoadAssignment.Endpoints {
+			for k, ep := range locality.LBEndpoints {
+				addr := ep.Endpoint.Address.SocketAddress
+				if addr.Address == "" {
+					return fmt.Errorf("cluster %q: endpoints[%d].lb_endpoints[%d]: address is required", c.Name, j, k)
+				}
+				if addr.PortValue == 0 || addr.PortValue > 65535 {
+					return fmt.Errorf("cluster %q: endpoints[%d].lb_endpoints[%d]: invalid port %d", c.Name, j, k, addr.PortValue)
+				}
+			}
+		}
+	}
+
+	listenerNames := make(map[string]struct{}, len(b.StaticResources.Listeners))
+	for i, l := range b.StaticResources.Listeners {
+		if l.Name == "" {
+			return fmt.Errorf("static_resources.listeners[%d]: name is required", i)
+		}
+		if _, ok := listenerNames[l.Name]; ok {
+			return fmt.Errorf("duplicate listener %q", l.Name)
+		}
+		listenerNames[l.Name] = struct{}{}
+		if _, _, err := net.SplitHostPort(l.Address); err != nil {
+			return fmt.Errorf("listener %q: invalid address %q: %w", l.Name, l.Address, err)
+		}
+		if len(l.FilterChains) == 0 {
+			return fmt.Errorf("listener %q: at least one filter chain is required", l.Name)
+		}
+		for j, fc := range l.FilterChains {
+			if len(fc.Filters) == 0 {
+				return fmt.Errorf("listener %q: filter_chains[%d] has no filters", l.Name, j)
+			}
+			for k, f := range fc.Filters {
+				if f.Name == "" {
+					return fmt.Errorf("listener %q: filter_chains[%d].filters[%d]: name is required", l.Name, j, k)
+				}
+			}
+		}
+	}
+	return nil
+}

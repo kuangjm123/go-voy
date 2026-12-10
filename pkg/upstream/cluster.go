@@ -1,0 +1,203 @@
+package upstream
+
+import (
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go-voy/pkg/config"
+	"go-voy/pkg/stats"
+)
+
+type clusterStats struct {
+	upstreamCxTotal    *stats.Counter
+	upstreamRqTotal    *stats.Counter
+	upstreamRqError    *stats.Counter
+	upstreamRqActive   *stats.Gauge
+	upstreamRqTime     *stats.Histogram
+	membershipTotal    *stats.Gauge
+	membershipHealthy  *stats.Gauge
+	healthCheckAttempt *stats.Counter
+	healthCheckSuccess *stats.Counter
+	healthCheckFailure *stats.Counter
+}
+
+// Cluster is a static set of endpoints plus a load balancer and optional
+// active health checking. It maps to Envoy's Upstream::ClusterImplBase.
+type Cluster struct {
+	name string
+	cfg  config.Cluster
+	lb   LoadBalancer
+
+	mu    sync.RWMutex
+	hosts []*Host
+
+	scope *stats.Scope
+	stats *clusterStats
+
+	healthCheckers []*healthChecker
+	closed         atomic.Bool
+}
+
+// NewCluster builds a cluster from static config. STRICT_DNS resolves endpoint
+// hostnames once at construction time; dynamic DNS refresh is a later phase.
+func NewCluster(cfg config.Cluster, root *stats.Scope) (*Cluster, error) {
+	scope := root.Scope("cluster." + cfg.Name + ".")
+	c := &Cluster{
+		name:  cfg.Name,
+		cfg:   cfg,
+		lb:    NewLoadBalancer(cfg.LBPolicy),
+		scope: scope,
+		stats: &clusterStats{
+			upstreamCxTotal:    scope.Counter("upstream_cx_total"),
+			upstreamRqTotal:    scope.Counter("upstream_rq_total"),
+			upstreamRqError:    scope.Counter("upstream_rq_error"),
+			upstreamRqActive:   scope.Gauge("upstream_rq_active"),
+			upstreamRqTime:     scope.Histogram("upstream_rq_time"),
+			membershipTotal:    scope.Gauge("membership_total"),
+			membershipHealthy:  scope.Gauge("membership_healthy"),
+			healthCheckAttempt: scope.Counter("health_check.attempt"),
+			healthCheckSuccess: scope.Counter("health_check.success"),
+			healthCheckFailure: scope.Counter("health_check.failure"),
+		},
+	}
+
+	poolCfg := PoolConfig{
+		ConnectTimeout: cfg.ConnectTimeout.Std(),
+		IdleTimeout:    cfg.IdleTimeout.Std(),
+		MaxConnections: cfg.MaxConnections,
+	}
+	for _, locality := range cfg.LoadAssignment.Endpoints {
+		for _, ep := range locality.LBEndpoints {
+			addrs, err := resolveEndpoint(ep.Endpoint.Address.SocketAddress)
+			if err != nil {
+				c.Close()
+				return nil, fmt.Errorf("cluster %q: %w", cfg.Name, err)
+			}
+			for _, addr := range addrs {
+				hostScope := scope.Scope("host." + sanitizeStatName(addr) + ".")
+				c.hosts = append(c.hosts, newHost(addr, ep.Weight, ep.Metadata, poolCfg, hostScope))
+			}
+		}
+	}
+	if len(c.hosts) == 0 {
+		return nil, fmt.Errorf("cluster %q: no endpoints", cfg.Name)
+	}
+	c.stats.membershipTotal.Set(int64(len(c.hosts)))
+	c.updateHealthyGauge()
+
+	for i := range cfg.HealthChecks {
+		hc := newHealthChecker(c, cfg.HealthChecks[i])
+		c.healthCheckers = append(c.healthCheckers, hc)
+		hc.start()
+	}
+	return c, nil
+}
+
+func resolveEndpoint(addr config.SocketAddress) ([]string, error) {
+	host := addr.Address
+	port := strconv.Itoa(int(addr.PortValue))
+	if net.ParseIP(host) == nil {
+		ips, err := net.LookupHost(host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %s: %w", host, err)
+		}
+		out := make([]string, 0, len(ips))
+		for _, ip := range ips {
+			out = append(out, net.JoinHostPort(ip, port))
+		}
+		return out, nil
+	}
+	return []string{net.JoinHostPort(host, port)}, nil
+}
+
+func sanitizeStatName(s string) string {
+	return strings.NewReplacer(":", "_", ".", "_", "[", "", "]", "").Replace(s)
+}
+
+// Name returns the cluster name.
+func (c *Cluster) Name() string { return c.name }
+
+// LBPolicy returns the configured load balancer name.
+func (c *Cluster) LBPolicy() string { return c.lb.Name() }
+
+// ConnectTimeout returns the configured upstream connect timeout.
+func (c *Cluster) ConnectTimeout() time.Duration { return c.cfg.ConnectTimeout.Std() }
+
+// PickHost selects a healthy host. It returns nil when every endpoint is
+// unhealthy; the router turns that into a 503.
+func (c *Cluster) PickHost(lbCtx *LBContext) *Host {
+	c.mu.RLock()
+	healthy := make([]*Host, 0, len(c.hosts))
+	for _, h := range c.hosts {
+		if h.Healthy() {
+			healthy = append(healthy, h)
+		}
+	}
+	c.mu.RUnlock()
+	if len(healthy) == 0 {
+		return nil
+	}
+	return c.lb.ChooseHost(healthy, lbCtx)
+}
+
+func (c *Cluster) updateHealthyGauge() {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	healthy := int64(0)
+	for _, h := range c.hosts {
+		if h.Healthy() {
+			healthy++
+		}
+	}
+	c.stats.membershipHealthy.Set(healthy)
+}
+
+// ClusterSnapshot is the admin/debug view of a cluster.
+type ClusterSnapshot struct {
+	Name     string         `json:"name"`
+	Type     string         `json:"type"`
+	LBPolicy string         `json:"lb_policy"`
+	Hosts    []HostSnapshot `json:"hosts"`
+}
+
+// Snapshot returns a copy of the cluster state.
+func (c *Cluster) Snapshot() ClusterSnapshot {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := ClusterSnapshot{
+		Name:     c.name,
+		Type:     c.cfg.Type,
+		LBPolicy: c.lb.Name(),
+		Hosts:    make([]HostSnapshot, 0, len(c.hosts)),
+	}
+	for _, h := range c.hosts {
+		out.Hosts = append(out.Hosts, HostSnapshot{
+			Address:        h.Address,
+			Healthy:        h.Healthy(),
+			Weight:         h.Weight,
+			Metadata:       h.Metadata,
+			ActiveRequests: h.ActiveRequests(),
+		})
+	}
+	return out
+}
+
+// Close stops health checking and closes idle upstream connections.
+func (c *Cluster) Close() {
+	if !c.closed.CompareAndSwap(false, true) {
+		return
+	}
+	for _, hc := range c.healthCheckers {
+		hc.stop()
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, h := range c.hosts {
+		h.close()
+	}
+}

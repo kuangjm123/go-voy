@@ -1,0 +1,70 @@
+node:
+  id: go-voy-local
+  cluster: go-voy
+
+admin:
+  address: 127.0.0.1:9901
+
+static_resources:
+  clusters:
+    - name: backend
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      connect_timeout: 1s
+      idle_timeout: 60s
+      max_connections: 512
+      load_assignment:
+        cluster_name: backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: 8080
+      health_checks:
+        - timeout: 1s
+          interval: 5s
+          unhealthy_threshold: 3
+          healthy_threshold: 2
+          http_health_check:
+            path: /healthz
+
+  listeners:
+    - name: http_ingress
+      address: 0.0.0.0:10080
+      filter_chains:
+        - name: default
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: ingress_http
+                server_name: go-voy
+                request_timeout: 15s
+                max_request_bytes: 1048576
+                route_config:
+                  name: local_route
+                  virtual_hosts:
+                    - name: backend_vhost
+                      domains: ["*"]
+                      routes:
+                        - name: backend_route
+                          match:
+                            prefix: "/"
+                          route:
+                            cluster: backend
+                            timeout: 15s
+                            retry_policy:
+                              retry_on: "5xx,connect-failure"
+                              num_retries: 2
+                              per_try_timeout: 5s
+                            request_headers_to_add:
+                              x-govoy-demo: "true"
+                http_filters:
+                  - name: envoy.filters.http.router
+                access_log:
+                  - name: envoy.access_loggers.file
+                    typed_config:
+                      path: logs/access.log
+                      format: |
+                        [%START_TIME%] "%REQ(:METHOD)% %REQ(:PATH)% %PROTOCOL%" %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_RECEIVED% %BYTES_SENT% %DURATION%ms "%DOWNSTREAM_REMOTE_ADDRESS%" "%UPSTREAM_HOST%" "%REQ(X-REQUEST-ID)%"
