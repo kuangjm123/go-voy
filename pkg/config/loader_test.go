@@ -94,3 +94,92 @@ func TestDurationUnmarshal(t *testing.T) {
 func scalarNode(value string) *yaml.Node {
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value}
 }
+
+func TestParseIstioADSBootstrap(t *testing.T) {
+	valid := []byte(`
+node:
+  id: govoy-01
+  cluster: prod
+admin:
+  address: 127.0.0.1:9901
+istio:
+  ads:
+    address: 127.0.0.1:18010
+    insecure: true
+    initial_fetch_timeout: 10s
+    backoff_base: 500ms
+    backoff_max: 5s
+    required_types: [CDS, RDS]
+static_resources:
+  listeners:
+    - name: ingress
+      address: 127.0.0.1:10080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: ingress
+                rds:
+                  route_config_name: ai_routes
+                  ads: true
+                http_filters:
+                  - name: envoy.filters.http.router
+`)
+	cfg, err := Parse(valid)
+	if err != nil {
+		t.Fatalf("Parse valid ADS bootstrap: %v", err)
+	}
+	if cfg.Istio.ADS == nil || cfg.Istio.ADS.Address != "127.0.0.1:18010" || !cfg.Istio.ADS.Insecure {
+		t.Fatalf("unexpected istio.ads: %+v", cfg.Istio.ADS)
+	}
+
+	// Reject neither tls nor insecure.
+	noSecurity := []byte(`
+node:
+  id: govoy-01
+  cluster: prod
+istio:
+  ads:
+    address: 127.0.0.1:18010
+static_resources:
+  listeners:
+    - name: ingress
+      address: 127.0.0.1:10080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+`)
+	if _, err := Parse(noSecurity); err == nil {
+		t.Fatal("expected error when neither tls nor insecure is configured")
+	}
+
+	// Reject invalid required_types.
+	badRequired := []byte(`
+node:
+  id: govoy-01
+  cluster: prod
+istio:
+  ads:
+    address: 127.0.0.1:18010
+    insecure: true
+    required_types: [UNKNOWN]
+static_resources:
+  listeners:
+    - name: ingress
+      address: 127.0.0.1:10080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+`)
+	if _, err := Parse(badRequired); err == nil {
+		t.Fatal("expected error for unsupported required_types")
+	}
+}
+
+func TestLoadExampleConfigs(t *testing.T) {
+	for _, rel := range []string{"../../configs/bootstrap.yaml", "../../configs/ads-bootstrap.yaml", "../../configs/tcp-proxy.yaml"} {
+		if _, err := Load(rel); err != nil {
+			t.Fatalf("Load(%s): %v", rel, err)
+		}
+	}
+}

@@ -60,6 +60,7 @@ type Provider struct {
 }
 
 // NewProvider compiles a static route config.
+// 路由的是入站的 HTTP 请求（L7 流量），最终把一个请求映射到某个 upstream cluster（后端服务集群）
 func NewProvider(cfg *config.RouteConfig) (*Provider, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("router: route_config is required")

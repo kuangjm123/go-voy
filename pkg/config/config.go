@@ -61,8 +61,33 @@ func (d Duration) MarshalYAML() (any, error) {
 type Bootstrap struct {
 	Node             Node             `yaml:"node"`
 	Admin            Admin            `yaml:"admin"`
+	Istio            IstioConfig      `yaml:"istio"`
 	StaticResources  StaticResources  `yaml:"static_resources"`
 	DynamicResources DynamicResources `yaml:"dynamic_resources"`
+}
+
+// IstioConfig configures dynamic xDS/ADS connectivity for the data plane.
+type IstioConfig struct {
+	ADS *ADSConfig `yaml:"ads"`
+}
+
+// ADSConfig configures the SotW ADS management server connection.
+type ADSConfig struct {
+	Address             string        `yaml:"address"`
+	ServerName          string        `yaml:"server_name"`
+	TLS                 *ADSTLSConfig `yaml:"tls"`
+	Insecure            bool          `yaml:"insecure"`
+	InitialFetchTimeout Duration      `yaml:"initial_fetch_timeout"`
+	BackoffBase         Duration      `yaml:"backoff_base"`
+	BackoffMax          Duration      `yaml:"backoff_max"`
+	RequiredTypes       []string      `yaml:"required_types"`
+}
+
+// ADSTLSConfig holds local file paths for ADS TLS / mTLS authentication.
+type ADSTLSConfig struct {
+	CAFile   string `yaml:"ca_file"`
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
 }
 
 // Node identifies this proxy instance to a management server.

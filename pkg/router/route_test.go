@@ -6,6 +6,7 @@ import (
 
 	"go-voy/pkg/config"
 	voyhttp "go-voy/pkg/http"
+	"go-voy/pkg/stats"
 	"go-voy/pkg/upstream"
 )
 
@@ -107,5 +108,46 @@ func TestRemoveHopByHopHeaders(t *testing.T) {
 	}
 	if h.Get("Keep") != "2" {
 		t.Fatalf("end-to-end header removed: %v", h)
+	}
+}
+
+func TestDynamicProviderHandleWarmingAndSwap(t *testing.T) {
+	reg := stats.NewRegistry()
+	handle := NewProviderHandle(nil)
+	factory := NewDynamicFactory(upstream.NewManager(reg.Scope("")), handle, reg.Scope("http.test.router."), 0)
+
+	// Before any route config is loaded, requests get 503 warming (not 404).
+	f := factory()
+	ctx := &voyhttp.StreamContext{
+		Request:  &voyhttp.Request{Method: "GET", Path: "/hello", Host: "example.com", Headers: voyhttp.HeaderMap{}},
+		Metadata: make(voyhttp.Metadata),
+	}
+	if status := f.DecodeHeaders(ctx, ctx.Request.Headers, true); status != voyhttp.StopIterationHeaders {
+		t.Fatalf("expected StopIterationHeaders while warming, got %v", status)
+	}
+	if ctx.Response == nil || ctx.Response.StatusCode != 503 {
+		t.Fatalf("expected 503 warming response, got %+v", ctx.Response)
+	}
+
+	// Swap in a compiled Provider and verify Match works.
+	p1, err := NewProvider(&config.RouteConfig{
+		Name: "r",
+		VirtualHosts: []config.VirtualHost{{
+			Name:    "vh",
+			Domains: []string{"*"},
+			Routes: []config.Route{{
+				Name:  "v1",
+				Match: config.RouteMatch{Prefix: "/v1"},
+				Route: config.RouteAction{Cluster: "c1"},
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	handle.Swap(p1)
+
+	if route := handle.Get().Match(&voyhttp.Request{Path: "/v1/a", Headers: voyhttp.HeaderMap{}}); route == nil || route.Cluster != "c1" {
+		t.Fatalf("expected c1 after swap, got %+v", route)
 	}
 }

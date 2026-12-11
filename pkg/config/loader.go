@@ -92,6 +92,10 @@ func (b *Bootstrap) Validate() error {
 		return fmt.Errorf("bootstrap has no listeners and no LDS config")
 	}
 
+	if err := validateIstio(b); err != nil {
+		return err
+	}
+
 	clusterNames := make(map[string]struct{}, len(b.StaticResources.Clusters))
 	for i, c := range b.StaticResources.Clusters {
 		if c.Name == "" {
@@ -151,6 +155,57 @@ func (b *Bootstrap) Validate() error {
 					return fmt.Errorf("listener %q: filter_chains[%d].filters[%d]: name is required", l.Name, j, k)
 				}
 			}
+		}
+	}
+	return nil
+}
+
+func validateIstio(b *Bootstrap) error {
+	if b.Istio.ADS == nil {
+		return nil
+	}
+	adsCfg := b.Istio.ADS
+	if b.Node.ID == "" || b.Node.Cluster == "" {
+		return fmt.Errorf("istio.ads: node.id and node.cluster are required")
+	}
+	if adsCfg.Address == "" {
+		return fmt.Errorf("istio.ads: address is required")
+	}
+	if _, _, err := net.SplitHostPort(adsCfg.Address); err != nil {
+		return fmt.Errorf("istio.ads: invalid address %q: %w", adsCfg.Address, err)
+	}
+	if adsCfg.TLS != nil {
+		if adsCfg.Insecure {
+			return fmt.Errorf("istio.ads: tls and insecure cannot both be set")
+		}
+		if adsCfg.TLS.CAFile == "" {
+			return fmt.Errorf("istio.ads.tls: ca_file is required")
+		}
+		if (adsCfg.TLS.CertFile == "") != (adsCfg.TLS.KeyFile == "") {
+			return fmt.Errorf("istio.ads.tls: cert_file and key_file must be set together")
+		}
+	} else if !adsCfg.Insecure {
+		return fmt.Errorf("istio.ads: either tls or insecure: true is required")
+	}
+	if adsCfg.InitialFetchTimeout < 0 {
+		return fmt.Errorf("istio.ads: initial_fetch_timeout must be >= 0")
+	}
+	if (adsCfg.BackoffBase == 0) != (adsCfg.BackoffMax == 0) {
+		return fmt.Errorf("istio.ads: backoff_base and backoff_max must be set together")
+	}
+	if adsCfg.BackoffBase < 0 || adsCfg.BackoffMax < 0 {
+		return fmt.Errorf("istio.ads: backoff durations must be >= 0")
+	}
+	if adsCfg.BackoffBase > 0 && adsCfg.BackoffMax < adsCfg.BackoffBase {
+		return fmt.Errorf("istio.ads: backoff_max (%s) must be >= backoff_base (%s)", adsCfg.BackoffMax.Std(), adsCfg.BackoffBase.Std())
+	}
+	for i, rt := range adsCfg.RequiredTypes {
+		switch strings.ToUpper(rt) {
+		case "CDS", "RDS",
+			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.CLUSTER.V3.CLUSTER",
+			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.ROUTE.V3.ROUTECONFIGURATION":
+		default:
+			return fmt.Errorf("istio.ads: required_types[%d]: unsupported type %q", i, rt)
 		}
 	}
 	return nil

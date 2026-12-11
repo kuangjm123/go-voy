@@ -1,0 +1,278 @@
+syntax = "proto3";
+
+package govoy.aigw.v1;
+
+option go_package = "go-voy/api/aigw/v1;aigwv1";
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+// AI Gateway 上报通道：go-voy 数据面发往 aigw-control-plane 的调用明细
+// 与账务事件。
+//
+// 通道契约（已冻结，见 docs/AIGW_M0_DECISIONS.md）：
+//
+//   * 本文件的消息不是 xDS 资源。它们绝不出现在 DiscoveryResponse 里，
+//     也没有 TypeURL。xDS 通道（订阅、ACK/NACK、版本与 nonce）就是标准
+//     envoy.service.discovery.v3 的 DiscoveryRequest/Response，不在本
+//     文件重定义。
+//   * Usage 与 Billing 是两条独立逻辑通道：不同 RPC、不同队列、不同
+//     故障域。审计洪峰不得拖慢账务事件，反之亦然。v1 两者都走 gRPC；
+//     批量消息与传输无关，之后 MQ adapter 可以原样复用。
+//   * 投递是 AT-LEAST-ONCE。控制面通过唯一键实现"逻辑上的恰好一次
+//     入账"，而不是靠传输层保证：
+//       - event_id 全局唯一，是幂等键；
+//       - 同一 UsageReport 重发不得产生第二笔账；
+//       - 同一 SETTLE 重发不得二次解冻；
+//       - 同一 reservation_id 的状态迁移由控制面串行化。
+//   * 不保证顺序，同一 batch 内也不保证。同一请求的 Usage 与 Billing
+//     事件可能乱序到达，仍必须能通过 request_uuid / event_id 关联。
+//   * Ack 表示"已持久接收或此前已见过"，不表示"已处理完毕"。被拒条目
+//     会说明发送方是否应当重试。
+//
+// 隐私基线由数据面强制执行，下面的任何字段都不得违反：
+//
+//   * 不含 prompt 或 completion 正文；
+//   * 不含 Authorization 头、不含 VirtualKey 明文、不含厂商 API key；
+//   * 不含未脱敏的 base_url query 或任意请求头；
+//   * 模型名尽量截断并保持低基数。
+
+// UsageReport 中的 token 数字是怎么得到的。
+enum TokenUsageSource {
+  TOKEN_USAGE_SOURCE_UNSPECIFIED = 0;
+  // 从上游响应解析得到（OpenAI 风格的 usage 块）。
+  TOKEN_USAGE_UPSTREAM = 1;
+  // 上游没有上报 usage，由数据面估算。
+  TOKEN_USAGE_ESTIMATED = 2;
+  // 未知：客户端断开或响应无法解析。结算不得假设成本为零。
+  TOKEN_USAGE_UNKNOWN = 3;
+}
+
+// 一个 reservation 的账本状态迁移。数据面产生 RESERVE、SETTLE、RELEASE
+// 和 UNKNOWN；EXPIRE 与 ADJUST 由控制面产生（预留过期清扫、对账、人工
+// 修正），复用同一消息。
+enum BillingEventType {
+  BILLING_EVENT_UNSPECIFIED = 0;
+  // 按估算预扣。
+  BILLING_RESERVE = 1;
+  // 按实际 usage 结算，差额多退少补。
+  BILLING_SETTLE = 2;
+  // 确定未调用上游，或按明确业务规则解冻预留。
+  BILLING_RELEASE = 3;
+  // 结果不确定（超时/断连；上游仍可能已计费）。预留保留等待对账，
+  // 不得自动全额解冻。
+  BILLING_UNKNOWN = 4;
+  // 控制面对过期 reservation 或并发 lease 的兜底清扫。它是清理标记，
+  // 绝不代表成本为零。
+  BILLING_EXPIRE = 5;
+  // 人工或对账驱动的修正。
+  BILLING_ADJUST = 6;
+}
+
+// RequestIdentity 把上报与鉴权上下文关联。ID 取自 TeamMemberConfig /
+// VirtualKeyConfig 的稳定标识，不是显示名，也绝不是 key secret。
+message RequestIdentity {
+  string team_id = 1;
+  string member_id = 2;
+  string virtual_key_id = 3;
+}
+
+// AttemptReport 是一次上游 attempt。fallback 和 retry 链会为一个下游请求
+// 产生多个 attempt；所有 attempt 共享该请求创建的唯一 reservation。
+message AttemptReport {
+  // 取自 ProviderClusterConfig.provider 的 provider 名。
+  string provider = 1;
+
+  // CDS cluster 名。
+  string cluster = 2;
+
+  // 池内的稳定 target 名（"pool/<pool>/target/<name>"）。
+  string target = 3;
+
+  // 稳定凭证标识（如 SDS secret 名，或其旁边配置的凭证 id）。
+  // 绝不是 API key 本身。
+  string credential_id = 4;
+
+  // HTTP 状态码；没有收到响应时为 0。
+  uint32 status_code = 5;
+
+  // 本次 attempt 的端到端时延。
+  google.protobuf.Duration latency = 6;
+
+  // 已脱敏的错误原因（connect failure、reset、deadline 等）。不含头、
+  // 不含 body 片段、不含 secret。
+  string error = 7;
+
+  // 已知时本次 attempt 消耗的 token；未知时为 0。失败但仍可能被上游
+  // 计费的 attempt 要置 billable。
+  uint64 prompt_tokens = 8;
+  uint64 completion_tokens = 9;
+
+  // 为 true 表示上游可能已对这次失败的 attempt 计费（例如请求发出后
+  // 才超时）。结算不得把"可能未计费"当成"免费"。
+  bool billable = 10;
+}
+
+// UsageReport 是一个下游请求最终生成的唯一一份汇总上报，包括本地拒绝的
+// 请求。本地拒绝（401/403/429）同样要出 UsageReport；成功路径并不特殊。
+message UsageReport {
+  // 全局唯一，是本上报的幂等键。注意：重发同一份逻辑上报时复用同一个
+  // event_id，而不是重新生成。
+  string event_id = 1;
+
+  // 数据面生成的全局唯一请求 UUID。进程内递增的 X-Request-Id 和客户端
+  // 提供的 id 都不能作为记账安全键；那些进 request_id。
+  string request_uuid = 2;
+
+  // 下游的 X-Request-Id（存在时），否则用进程内 id。仅用于与访问日志
+  // 对账。
+  string request_id = 3;
+
+  string node_id = 4;
+
+  google.protobuf.Timestamp occurred_at = 5;
+
+  // 含全部 attempt 的下游请求总时长。
+  google.protobuf.Duration duration = 6;
+
+  // 向下游写出首个响应字节的时延；本地响应为 0。
+  google.protobuf.Duration ttfb = 7;
+
+  RequestIdentity identity = 8;
+
+  // 客户端在 JSON body 中请求的模型。
+  string requested_model = 9;
+
+  // 最后一次 attempt 实际发往上游的模型。
+  string upstream_model = 10;
+
+  // RDS 匹配到的请求路径，如 "/v1/chat/completions"。
+  string api_path = 11;
+
+  // 返回给客户端的状态码。连接在写出状态之前断开时为 0。
+  uint32 response_code = 12;
+
+  // 机器可读的失败原因（auth_failure、rate_limited、quota_exceeded、
+  // upstream_429、client_canceled 等）。
+  string failure_reason = 13;
+
+  TokenUsageSource token_usage_source = 14;
+
+  // 可聚合时跨全部 attempt 汇总。这里没有"零值兜底"语义：当
+  // token_usage_source 为 UNKNOWN 时这些字段保持 0，结算必须把成本当作
+  // 未知，而不是免费。
+  uint64 prompt_tokens = 15;
+  uint64 completion_tokens = 16;
+  uint64 total_tokens = 17;
+
+  // 服务本请求的 AI RuntimeSnapshot 代际。控制面借此把行为与某次配置
+  // 推送关联起来。
+  string config_generation = 18;
+
+  // 请求发生时生效的价格表版本。价格由控制面计算；数据面只上报事实。
+  string pricing_version = 19;
+
+  // 每次上游 attempt 一条，按 attempt 顺序。
+  repeated AttemptReport attempts = 20;
+
+  // 已有任何响应字节流式发给客户端时为 true。流式请求的结算之后不能再
+  // 上游重试。
+  bool streamed = 21;
+}
+
+// BillingEvent 驱动控制面侧的预留状态机。一个下游请求恰好产生一个
+// RESERVE，以及 SETTLE / RELEASE / UNKNOWN 三者之一（之后控制面可能再补
+// EXPIRE / ADJUST）。该请求的所有 attempt 共用同一个 reservation_id。
+message BillingEvent {
+  // 全局唯一，幂等键。消费端必须对 (event_id) 以及对 reservation_id 的
+  // 状态迁移同时做唯一性约束。
+  string event_id = 1;
+
+  // 与 UsageReport.request_uuid 关联。
+  string request_uuid = 2;
+
+  string request_id = 3;
+
+  // 每个下游请求一个；该请求的每个 attempt、每个事件都复用它。
+  string reservation_id = 4;
+
+  // 面向支持幂等的厂商的附加幂等键，重放的 SETTLE 不得二次扣费。可为空。
+  string idempotency_key = 5;
+
+  google.protobuf.Timestamp occurred_at = 6;
+
+  RequestIdentity identity = 7;
+
+  BillingEventType event_type = 8;
+
+  // micros 字段的 ISO-4217 币种。不携带金额的事件（如 token 计额度的
+  // RELEASE）此字段为空。
+  string currency = 9;
+
+  // RESERVE 预扣的金额，单位为币种的 1e-6。只允许 int64：记账禁止
+  // float。预留向上取整。
+  optional int64 estimated_amount_micros = 10;
+
+  // 结算路径得到的最终成本，1e-6 单位，四舍五入。除 BILLING_ADJUST 的
+  // 修正可能为负外，必须 >= 0。
+  optional int64 actual_amount_micros = 11;
+
+  // 金额所依据的汇总 usage。
+  uint64 prompt_tokens = 12;
+  uint64 completion_tokens = 13;
+  uint64 total_tokens = 14;
+
+  TokenUsageSource token_usage_source = 15;
+
+  string pricing_version = 16;
+
+  // 支撑本事件的 attempt 明细；账本可据此审计哪个 provider 可能收了
+  // 什么钱。
+  repeated AttemptReport attempts = 17;
+
+  // 事件原因（fallback_exhausted、client_canceled、reservation_swept、
+  // manual_adjustment 等）。
+  string reason = 18;
+
+  string config_generation = 19;
+
+  // 控制面产生的 EXPIRE / ADJUST 事件此字段为空。
+  string node_id = 20;
+}
+
+message UsageBatch {
+  repeated UsageReport reports = 1;
+}
+
+message BillingBatch {
+  repeated BillingEvent events = 1;
+}
+
+// 单条事件的拒绝。retryable=false 表示事件格式非法或永久不可接受；发送方
+// 必须丢弃并计数。retryable=true 表示暂时性故障（后端不可用、schema 迁移
+// 中）；发送方留在 outbox 里退避重试。
+message Rejection {
+  string event_id = 1;
+  string reason = 2;
+  bool retryable = 3;
+}
+
+// 两个 ingest 服务共用的 Ack。accepted 计入已持久存储或此前已见过
+// （幂等重复）的事件。
+message Ack {
+  uint32 accepted = 1;
+  repeated Rejection rejected = 2;
+}
+
+// Usage 摄入。批量有上限：发送方按"条数或时间间隔先到者"flush。本通道是
+// 审计/可观测性输入，绝不允许阻塞代理请求路径。
+service UsageIngest {
+  rpc Report(UsageBatch) returns (Ack);
+}
+
+// Billing 摄入。可靠性要求高于 usage：发送方先写入有界 outbox 再本地确认，
+// 并在 shutdown 时限时 flush。摄入变慢或不可用时必须退化为 outbox 背压，
+// 绝不允许丢弃账务事件。
+service BillingIngest {
+  rpc Publish(BillingBatch) returns (Ack);
+}

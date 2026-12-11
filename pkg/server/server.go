@@ -10,12 +10,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"go-voy/pkg/accesslog"
 	"go-voy/pkg/admin"
 	"go-voy/pkg/config"
 	qfilter "go-voy/pkg/filter/network/tcpproxy"
 	"go-voy/pkg/hcm"
 	voyhttp "go-voy/pkg/http"
+	"go-voy/pkg/istio"
 	"go-voy/pkg/listener"
 	"go-voy/pkg/network"
 	"go-voy/pkg/router"
@@ -26,23 +29,46 @@ import (
 // Version is reported by the admin server.
 const Version = "0.1.0"
 
+// Option customizes server construction (used for testing/embedding).
+type Option func(*options)
+
+type options struct {
+	adsDialOptions []grpc.DialOption
+}
+
+// WithADSDialOptions injects additional gRPC dial options into the ADS client
+// (for example, a bufconn dialer in tests).
+func WithADSDialOptions(dialOpts ...grpc.DialOption) Option {
+	return func(o *options) {
+		o.adsDialOptions = append(o.adsDialOptions, dialOpts...)
+	}
+}
+
 // Server is the composed data plane.
 type Server struct {
 	cfg       *config.Bootstrap
 	registry  *stats.Registry
 	clusters  *upstream.Manager // 负责整个进程里「后端服务器组」的登记、查找和生命周期
 	listeners *listener.Manager
+	istio     *istio.Module
 	admin     *admin.Server
 	startTime time.Time
 	draining  atomic.Bool
 }
 
-// New builds clusters, listeners and the admin server. Listener sockets are
-// bound here so configuration errors fail fast.
-func New(cfg *config.Bootstrap) (*Server, error) {
+// New builds clusters, listeners, optional ADS/xDS module and the admin server.
+// Listener sockets are bound here so configuration errors fail fast.
+func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	var o options
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+
 	s := &Server{
 		cfg:       cfg,
 		registry:  stats.NewRegistry(),
@@ -50,15 +76,16 @@ func New(cfg *config.Bootstrap) (*Server, error) {
 	}
 	s.clusters = upstream.NewManager(s.registry.Scope("")) //scope是隔离域，前缀为空说明是根隔离域
 	for i, clusterCfg := range cfg.StaticResources.Clusters {
-		if err := s.clusters.AddOrUpdate(clusterCfg); err != nil {
+		if err := s.clusters.AddStatic(clusterCfg); err != nil {
 			s.clusters.Close()
 			return nil, fmt.Errorf("static_resources.clusters[%d]: %w", i, err)
 		}
 	}
 
+	routeHandles := make(map[string]*router.ProviderHandle)
 	s.listeners = listener.NewManager(s.registry)
-	for i, listenerCfg := range cfg.StaticResources.Listeners { // 实例化yaml里的每个cluster
-		runtimeCfg, err := buildListenerConfig(listenerCfg, s.clusters, s.registry)
+	for i, listenerCfg := range cfg.StaticResources.Listeners { // 实例化yaml里的每个listener
+		runtimeCfg, err := buildListenerConfig(listenerCfg, s.clusters, s.registry, cfg.Istio.ADS != nil, routeHandles)
 		if err != nil {
 			s.clusters.Close()
 			s.listeners.Close()
@@ -71,32 +98,53 @@ func New(cfg *config.Bootstrap) (*Server, error) {
 		}
 	}
 
+	if cfg.Istio.ADS != nil {
+		mod, err := istio.New(istio.Options{
+			Node:         cfg.Node,
+			ADS:          cfg.Istio.ADS,
+			Clusters:     s.clusters,
+			RouteHandles: routeHandles,
+			Registry:     s.registry,
+			DialOptions:  o.adsDialOptions,
+		})
+		if err != nil {
+			s.clusters.Close()
+			s.listeners.Close()
+			return nil, err
+		}
+		s.istio = mod
+	}
+
 	s.admin = admin.New(admin.Dependencies{
 		Address:    cfg.Admin.Address,
-		Ready:      func() bool { return !s.draining.Load() },
+		Ready:      s.ready,
 		Stats:      func() any { return s.registry.Snapshot() },
 		Clusters:   func() any { return s.clusters.Snapshot() },
 		Listeners:  func() any { return s.listeners.Snapshot() },
 		ConfigDump: s.configDump,
 		ServerInfo: s.serverInfo,
+		XDS:        s.xdsStatus,
 	})
 	return s, nil
 }
 
-// Start starts the admin server. Data plane listeners are already accepting
-// after New.
+// Start starts the admin server and (if configured) the ADS client loop.
+// Data plane listeners are already accepting after New.
 func (s *Server) Start() error {
 	if err := s.admin.Start(); err != nil { //启动admin服务器
 		s.listeners.Close()
 		s.clusters.Close()
 		return err
 	}
-	log.Printf("go-voy %s started: node=%s listeners=%d clusters=%d admin=%s",
-		Version, s.cfg.Node.ID, len(s.cfg.StaticResources.Listeners), len(s.cfg.StaticResources.Clusters), s.cfg.Admin.Address)
+	if s.istio != nil {
+		s.istio.Start()
+	}
+	log.Printf("go-voy %s started: node=%s listeners=%d clusters=%d admin=%s ads=%v",
+		Version, s.cfg.Node.ID, len(s.cfg.StaticResources.Listeners), len(s.cfg.StaticResources.Clusters), s.cfg.Admin.Address, s.istio != nil)
 	return nil
 }
 
-// Shutdown drains listeners, closes clusters and stops the admin server.
+// Shutdown drains listeners, stops ADS, closes clusters and stops the admin server.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if !s.draining.CompareAndSwap(false, true) {
 		return nil
@@ -114,6 +162,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.listeners.Close()
 	}
 
+	if s.istio != nil {
+		s.istio.Close()
+	}
 	s.clusters.Close()
 
 	adminCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -132,18 +183,45 @@ func (s *Server) Listeners() *listener.Manager { return s.listeners }
 // Stats exposes the metric registry (tests and embedding).
 func (s *Server) Stats() *stats.Registry { return s.registry }
 
+// Ready reports whether the data plane is live and all required xDS resources
+// have completed initial sync and warming.
+func (s *Server) Ready() bool { return s.ready() }
+
+func (s *Server) ready() bool {
+	if s.draining.Load() {
+		return false
+	}
+	if s.istio != nil && !s.istio.Ready() {
+		return false
+	}
+	return true
+}
+
+func (s *Server) xdsStatus() any {
+	if s.istio == nil {
+		return nil
+	}
+	return s.istio.Status()
+}
+
 func (s *Server) configDump() any {
-	return map[string]any{
+	dump := map[string]any{
 		"bootstrap": s.cfg,
 		"clusters":  s.clusters.Snapshot(),
 		"listeners": s.listeners.Snapshot(),
 	}
+	if s.istio != nil {
+		dump["xds"] = s.istio.Status()
+	}
+	return dump
 }
 
 func (s *Server) serverInfo() any {
 	state := "LIVE"
 	if s.draining.Load() {
 		state = "DRAINING"
+	} else if !s.ready() {
+		state = "WARMING"
 	}
 	return map[string]any{
 		"version":        Version,
@@ -152,16 +230,16 @@ func (s *Server) serverInfo() any {
 		"node_id":        s.cfg.Node.ID,
 		"node_cluster":   s.cfg.Node.Cluster,
 		"listener_count": len(s.cfg.StaticResources.Listeners),
-		"cluster_count":  len(s.cfg.StaticResources.Clusters),
+		"cluster_count":  len(s.clusters.Names()),
 	}
 }
 
-func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *stats.Registry) (listener.ListenerConfig, error) {
+func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *stats.Registry, hasADS bool, routeHandles map[string]*router.ProviderHandle) (listener.ListenerConfig, error) {
 	out := listener.ListenerConfig{Name: cfg.Name, Address: cfg.Address}
 	for _, chainCfg := range cfg.FilterChains {
 		chain := listener.FilterChainConfig{Name: chainCfg.Name}
 		for _, filterCfg := range chainCfg.Filters {
-			factory, err := buildNetworkFilter(filterCfg, cm, registry)
+			factory, err := buildNetworkFilter(filterCfg, cm, registry, hasADS, routeHandles)
 			if err != nil {
 				return listener.ListenerConfig{}, fmt.Errorf("filter_chain %q: %w", chainCfg.Name, err)
 			}
@@ -172,10 +250,10 @@ func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *st
 	return out, nil
 }
 
-func buildNetworkFilter(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry) (network.FilterFactory, error) {
+func buildNetworkFilter(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, hasADS bool, routeHandles map[string]*router.ProviderHandle) (network.FilterFactory, error) {
 	switch cfg.Name {
 	case "envoy.filters.network.http_connection_manager":
-		return buildHCM(cfg, cm, registry)
+		return buildHCM(cfg, cm, registry, hasADS, routeHandles)
 	case "envoy.filters.network.tcp_proxy":
 		var proxyCfg qfilter.Config
 		if err := cfg.Decode(&proxyCfg); err != nil {
@@ -193,33 +271,53 @@ func buildNetworkFilter(cfg config.FilterConfig, cm *upstream.Manager, registry 
 	}
 }
 
-func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry) (network.FilterFactory, error) {
+func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, hasADS bool, routeHandles map[string]*router.ProviderHandle) (network.FilterFactory, error) {
 	var hcmCfg hcm.Config
 	if err := cfg.Decode(&hcmCfg); err != nil {
 		return nil, fmt.Errorf("decode http_connection_manager config: %w", err)
 	}
 	hcmCfg.ApplyDefaults()
-	if hcmCfg.RDS != nil && hcmCfg.RouteConfig == nil {
-		return nil, fmt.Errorf("http_connection_manager: rds is not implemented; use route_config")
+	if hcmCfg.RDS != nil && hcmCfg.RouteConfig != nil {
+		return nil, fmt.Errorf("http_connection_manager: rds and route_config are mutually exclusive")
 	}
-	if hcmCfg.RouteConfig == nil {
-		return nil, fmt.Errorf("http_connection_manager: route_config is required")
-	}
-	if err := validateRouteClusters(hcmCfg.RouteConfig, cm); err != nil {
-		return nil, err
-	}
-	provider, err := router.NewProvider(hcmCfg.RouteConfig)
-	if err != nil {
-		return nil, err
+
+	var handle *router.ProviderHandle
+	if hcmCfg.RDS != nil {
+		if hcmCfg.RDS.RouteConfigName == "" {
+			return nil, fmt.Errorf("http_connection_manager: rds.route_config_name is required")
+		}
+		if !bool(hcmCfg.RDS.ADS) {
+			return nil, fmt.Errorf("http_connection_manager: rds.ads must be enabled")
+		}
+		if !hasADS {
+			return nil, fmt.Errorf("http_connection_manager: rds requires istio.ads in bootstrap")
+		}
+		handle = routeHandles[hcmCfg.RDS.RouteConfigName]
+		if handle == nil {
+			handle = router.NewProviderHandle(nil)
+			routeHandles[hcmCfg.RDS.RouteConfigName] = handle
+		}
+	} else {
+		if hcmCfg.RouteConfig == nil {
+			return nil, fmt.Errorf("http_connection_manager: route_config or rds is required")
+		}
+		if err := validateRouteClusters(hcmCfg.RouteConfig, cm); err != nil {
+			return nil, err
+		}
+		provider, err := router.NewProvider(hcmCfg.RouteConfig)
+		if err != nil {
+			return nil, err
+		}
+		handle = router.NewProviderHandle(provider)
 	}
 
 	factories := make([]voyhttp.FilterFactory, 0, len(hcmCfg.HTTPFilters))
 	for _, filterCfg := range hcmCfg.HTTPFilters {
 		switch filterCfg.Name {
 		case "envoy.filters.http.router":
-			factories = append(factories, router.NewFactory(
+			factories = append(factories, router.NewDynamicFactory(
 				cm,
-				provider,
+				handle,
 				registry.Scope("http."+hcmCfg.StatPrefix+".router."),
 				hcmCfg.RequestTimeout.Std(),
 			))

@@ -40,6 +40,8 @@ type Cluster struct {
 	stats *clusterStats
 
 	healthCheckers []*healthChecker
+	hcStopOnce     sync.Once
+	active         atomic.Int64
 	closed         atomic.Bool
 }
 
@@ -128,6 +130,39 @@ func (c *Cluster) LBPolicy() string { return c.lb.Name() }
 // ConnectTimeout returns the configured upstream connect timeout.
 func (c *Cluster) ConnectTimeout() time.Duration { return c.cfg.ConnectTimeout.Std() }
 
+// Config returns the configuration this cluster was built from.
+func (c *Cluster) Config() config.Cluster { return c.cfg }
+
+// BeginUse marks an in-flight request using this cluster so retiring does not
+// close its pools while the request is executing. Call the returned release
+// function when done.
+func (c *Cluster) BeginUse() func() {
+	c.active.Add(1)
+	return func() {
+		c.active.Add(-1)
+	}
+}
+
+// ActiveRequests reports the total number of in-flight requests on this
+// cluster (including both cluster-level refs and host round-trips).
+func (c *Cluster) ActiveRequests() int64 {
+	total := c.active.Load()
+	c.mu.RLock()
+	for _, h := range c.hosts {
+		total += h.ActiveRequests()
+	}
+	c.mu.RUnlock()
+	return total
+}
+
+func (c *Cluster) stopHealthCheckers() {
+	c.hcStopOnce.Do(func() {
+		for _, hc := range c.healthCheckers {
+			hc.stop()
+		}
+	})
+}
+
 // PickHost selects a healthy host. It returns nil when every endpoint is
 // unhealthy; the router turns that into a 503.
 func (c *Cluster) PickHost(lbCtx *LBContext) *Host {
@@ -192,9 +227,7 @@ func (c *Cluster) Close() {
 	if !c.closed.CompareAndSwap(false, true) {
 		return
 	}
-	for _, hc := range c.healthCheckers {
-		hc.stop()
-	}
+	c.stopHealthCheckers()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, h := range c.hosts {

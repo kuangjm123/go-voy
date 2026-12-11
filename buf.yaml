@@ -1,0 +1,25 @@
+version: v2
+modules:
+  - path: api
+lint:
+  use:
+    - STANDARD
+  except:
+    # 目录按 Go 的 go_package（api/aigw/v1）组织，proto package 是
+    # govoy.aigw.v1；两者刻意不一一对应，避免生成路径跟着 proto 目录走。
+    - PACKAGE_DIRECTORY_MATCH
+    # 枚举值不加类型名前缀：这些名字已冻结在 docs/AIGW_M0_DECISIONS.md 与
+    # 既有讨论中，重命名只会制造无意义的 API 变动。
+    - ENUM_VALUE_PREFIX
+    # ingest service 名不带 Service 后缀，与 RPC 全名 /govoy.aigw.v1.
+    # UsageIngest/Report 保持一致。
+    - SERVICE_SUFFIX
+    # UsageBatch/BillingBatch/Ack 是两条通道共用的批量消息载体。
+    - RPC_REQUEST_RESPONSE_UNIQUE
+    # ingest RPC 的请求/响应类型刻意命名为 UsageBatch/BillingBatch/Ack，
+    # 它们同时是批量消息的公共载体，不按 RpcRequest/RpcResponse 命名。
+    - RPC_REQUEST_STANDARD_NAME
+    - RPC_RESPONSE_STANDARD_NAME
+breaking:
+  use:
+    - FILE

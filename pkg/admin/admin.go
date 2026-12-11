@@ -22,6 +22,7 @@ type Dependencies struct {
 	Listeners  func() any
 	ConfigDump func() any
 	ServerInfo func() any
+	XDS        func() any
 }
 
 // Server is the admin HTTP server.
@@ -44,7 +45,7 @@ func New(deps Dependencies) *Server {
 			return
 		}
 		w.WriteHeader(nethttp.StatusServiceUnavailable)
-		_, _ = w.Write([]byte("DRAINING\n"))
+		_, _ = w.Write([]byte("NOT READY\n"))
 	})
 	mux.HandleFunc("/stats", func(w nethttp.ResponseWriter, _ *nethttp.Request) {
 		writeJSON(w, deps.Stats)
@@ -61,10 +62,13 @@ func New(deps Dependencies) *Server {
 	mux.HandleFunc("/server_info", func(w nethttp.ResponseWriter, _ *nethttp.Request) {
 		writeJSON(w, deps.ServerInfo)
 	})
+	mux.HandleFunc("/xds", func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		writeJSON(w, deps.XDS)
+	})
 	mux.HandleFunc("/", func(w nethttp.ResponseWriter, _ *nethttp.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "go-voy admin")
-		fmt.Fprintln(w, "  /ready /stats /clusters /listeners /config_dump /server_info")
+		fmt.Fprintln(w, "  /ready /stats /clusters /listeners /config_dump /server_info /xds")
 	})
 
 	s.srv = &nethttp.Server{

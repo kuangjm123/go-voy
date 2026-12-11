@@ -1,0 +1,538 @@
+syntax = "proto3";
+
+package govoy.aigw.v1;
+
+option go_package = "go-voy/api/aigw/v1;aigwv1";
+
+import "google/protobuf/duration.proto";
+
+// AI Gateway 配置资源：由 aigw-control-plane 经 ADS SotW
+// （envoy.service.discovery.v3）下发给 go-voy 数据面。
+//
+// 本文件包含两类消息。
+//
+// 1. xDS 根资源：TeamMemberConfig、VirtualKeyConfig、ProviderPool、
+//    FallbackPolicy、RateLimitPolicy、QuotaPolicy。每类资源都带 `name`
+//    字段，以 google.protobuf.Any 包装后出现在 DiscoveryResponse 中，
+//    TypeURL 为：
+//
+//      type.googleapis.com/govoy.aigw.v1.TeamMemberConfig
+//      type.googleapis.com/govoy.aigw.v1.VirtualKeyConfig
+//      type.googleapis.com/govoy.aigw.v1.ProviderPool
+//      type.googleapis.com/govoy.aigw.v1.FallbackPolicy
+//      type.googleapis.com/govoy.aigw.v1.RateLimitPolicy
+//      type.googleapis.com/govoy.aigw.v1.QuotaPolicy
+//
+//    订阅与删除语义（已冻结的契约，见 docs/AIGW_M0_DECISIONS.md）：
+//
+//      * 每类资源都以 wildcard 订阅（resource_names 为空）；
+//      * 每个 DiscoveryResponse 都是该节点此类型的权威全量集合——没有
+//        tombstone，也没有增量更新；
+//      * 集合中缺席的资源，只有在新 RuntimeSnapshot 完整编译并原子切换
+//        之后才会被删除；
+//      * 仍被活跃 route/pool 引用的资源（secret、policy）在旧快照退休
+//        之前不得销毁。
+//
+//    `name` 字段就是 xDS 资源名。go-control-plane 用 proto 反射读取名为
+//    `name` 的字段来推导资源名；自定义的 FullStateCache 必须遵守同一规则，
+//    否则服务端和客户端会对资源名各执一词，而且无从发现。
+//
+// 2. 附加在标准 Envoy 资源上的扩展载荷。它们不是 xDS 根资源，没有自己的
+//    TypeURL：
+//
+//      CDS  Cluster.metadata.filter_metadata["go_voy.aigw"] = ProviderClusterConfig
+//      RDS  Route.typed_per_filter_config["go_voy.filters.http.aigw"] = AiRouteConfig
+//
+//    标准资源保持 Envoy proto 原样：Listener/HCM 留在本地 bootstrap，
+//    RDS/CDS/SDS 是标准 Envoy 消息，连接池、TLS 和超时都留在标准
+//    Cluster/Route 字段里。LDS、EDS、VHDS、Delta xDS 与 CRD 不在 v1
+//    范围内。
+//
+// 任何 secret 都不经由本文件的消息下发。对 secret 的引用一律是 SDS
+// 资源名：
+//
+//   * 厂商 API key：由 ProviderTarget.credential_secret 引用的
+//     Secret.generic_secret；
+//   * VirtualKey HMAC key：由 VirtualKeyVerifier.secret_name 引用的
+//     Secret.generic_secret；
+//   * mTLS 材料：标准 Secret.tls_certificate / validation_context。
+//
+// generic secret 的载荷就是按原样发往上游的裸字节，不要包一层 JSON：
+// 那等于制造第二个没有文档的 schema，每个 adapter 都得再解析一遍。
+
+// ---------------------------------------------------------------------------
+// 公共枚举
+// ---------------------------------------------------------------------------
+
+// Status 是团队成员或 VirtualKey 的管理状态。
+// DISABLED 在新快照生效后立即对新请求生效；在途请求继续使用其开始时的
+// 快照。
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_ACTIVE = 1;
+  STATUS_DISABLED = 2;
+}
+
+// Role 是成员在团队内的角色。鉴权本身由控制面完成；数据面只把它写进
+// usage 上报。
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_OWNER = 1;
+  ROLE_ADMIN = 2;
+  ROLE_MEMBER = 3;
+  ROLE_VIEWER = 4;
+}
+
+// FailureMode 是策略后端（Redis）不可达或超过操作超时的显式行为。
+// 绝不允许留成 UNSPECIFIED：fail-open 和 fail-closed 都是合法选择，但必须
+// 是有意为之，对涉及资金或硬额度的策略尤其如此。
+enum FailureMode {
+  FAILURE_MODE_UNSPECIFIED = 0;
+  FAIL_OPEN = 1;
+  FAIL_CLOSED = 2;
+}
+
+// FallbackTrigger 枚举允许开启下一次 attempt 的条件。触发条件集合必须
+// 非空且显式；不存在隐式的"什么都重试"。
+enum FallbackTrigger {
+  TRIGGER_UNSPECIFIED = 0;
+  // 上游返回了 429 Too Many Requests。
+  TRIGGER_RATE_LIMITED = 1;
+  // 上游返回了 FallbackPolicy.retriable_status_codes 之一。
+  TRIGGER_SERVER_ERROR = 2;
+  // 收到响应前 TCP/TLS 连接失败。
+  TRIGGER_CONNECT_FAILURE = 3;
+  // 等待响应期间连接被 reset。
+  TRIGGER_RESET = 4;
+  // per-try 或总预算到期。
+  TRIGGER_TIMEOUT = 5;
+}
+
+// TokenEstimationStrategy 选择数据面在发出上游请求前如何估算 prompt
+// token，用于 TPM 预留和额度预扣。在拿到真实 usage 之前，估算值始终以
+// token_usage_source=ESTIMATED 标记。
+enum TokenEstimationStrategy {
+  ESTIMATION_UNSPECIFIED = 0;
+  // ceil(UTF-8 prompt 字节数 / 4)，completion 按 max_tokens 预留。
+  ESTIMATION_CHARS_DIV_4 = 1;
+  // 选中 api_style 的厂商 tokenizer。v1 不实现。
+  ESTIMATION_PROVIDER_TOKENIZER = 2;
+  // 只按 max_tokens 预留；prompt token 在响应后结算。
+  ESTIMATION_MAX_TOKENS_ONLY = 3;
+}
+
+// TargetSelectionPolicy 是 ProviderPool 为一次 attempt 挑选 target 的
+// 方式。Cluster 内的 host 级负载均衡仍由标准 Cluster lb_policy 决定；
+// 本策略只负责选 provider + credential。
+enum TargetSelectionPolicy {
+  TARGET_SELECTION_UNSPECIFIED = 0;
+  // 对启用 target 的确定性加权轮转。
+  TARGET_SELECTION_WEIGHTED_ROUND_ROBIN = 1;
+  // 对启用 target 的加权随机。
+  TARGET_SELECTION_WEIGHTED_RANDOM = 2;
+}
+
+// CooldownScope 定义响应命中后把什么对象放入冷却。默认是
+// provider + credential：一把 key 撞到 429 不应让整个 provider 不可用，
+// 网络健康问题也不能与凭证耗竭混为一谈。
+enum CooldownScope {
+  COOLDOWN_SCOPE_UNSPECIFIED = 0;
+  COOLDOWN_PROVIDER_CREDENTIAL = 1;
+  COOLDOWN_PROVIDER = 2;
+  COOLDOWN_CREDENTIAL = 3;
+  COOLDOWN_MODEL = 4;
+}
+
+// ---------------------------------------------------------------------------
+// xDS 根资源：团队、成员与 VirtualKey
+// ---------------------------------------------------------------------------
+
+// TeamMemberConfig 把一个稳定成员 ID 绑定到一个稳定团队 ID。
+//
+// 资源名："tm/<team_id>/<member_id>"。
+message TeamMemberConfig {
+  // xDS 资源名；必须是 "tm/<team_id>/<member_id>"。
+  string name = 1;
+
+  // 稳定团队标识，不用显示名。
+  string team_id = 2;
+
+  // 稳定成员标识，不用邮箱或显示名。
+  string member_id = 3;
+
+  Role role = 4;
+
+  Status status = 5;
+}
+
+// VirtualKeyVerifier 保存一个 VirtualKey 的不可逆校验器。
+//
+// Token 格式（已冻结）："<key_id>.<secret>"，其中 key_id 匹配
+// [a-z0-9_]{8,32} 且以 "vk_" 开头。数据面解析出 key_id，按 key_id 索引到
+// VirtualKeyConfig，对完整呈现的 token 重新计算 MAC，并与 digest 常量
+// 时间比较。
+//
+// digest = HMAC-SHA256(hmac_key, "<key_id>.<secret>")
+//
+// 把 key_id 绑进 MAC，可以防止把一个 digest 挪用到别的 key_id 上。
+// HMAC key 经 SDS 下发，绝不出现在本资源中。
+message VirtualKeyVerifier {
+  enum Algorithm {
+    ALGORITHM_UNSPECIFIED = 0;
+    ALGORITHM_HMAC_SHA256 = 1;
+  }
+
+  Algorithm algorithm = 1;
+
+  // 校验器版本，单调递增。轮换时发布同 key_id 的新版本；已通过校验的请求
+  // 继续使用其校验时的版本。
+  uint32 version = 2;
+
+  // 持有 HMAC key 的 SDS GenericSecret 名。禁止写入日志。
+  string secret_name = 3;
+
+  // HMAC-SHA256 输出。禁止在日志或 Admin API 中暴露该值。
+  bytes digest = 4;
+}
+
+// VirtualKeyConfig 是单个 key 的授权与策略绑定。
+//
+// 资源名："vk/<key_id>"。资源名不进入 token；token 只携带 key_id。
+message VirtualKeyConfig {
+  // xDS 资源名；必须是 "vk/<key_id>"。
+  string name = 1;
+
+  // token 的前缀组件，"vk_" + [a-z0-9_]{5,29}。必须与 token 内嵌的
+  // key_id 一致，也必须与 `name` 的后缀一致。
+  string key_id = 2;
+
+  VirtualKeyVerifier verifier = 3;
+
+  string team_id = 4;
+  string member_id = 5;
+
+  Status status = 6;
+
+  // 请求模型的显式白名单。单个条目 "*" 表示允许所有模型。
+  // 空列表意味着拒绝所有模型：权限默认失败关闭。
+  repeated string allowed_models = 7;
+
+  // 路由名的显式白名单（RDS 的 route `name`，不是路径）。
+  // 单个条目 "*" 表示允许所有路由；空列表意味着拒绝所有路由。
+  repeated string allowed_routes = 8;
+
+  // 引用 "ratelimit/<name>"。为空表示不限流。
+  string rate_limit_policy = 9;
+
+  // 引用 "quota/<name>"。为空表示不设额度。
+  string quota_policy = 10;
+}
+
+// ---------------------------------------------------------------------------
+// xDS 根资源：ProviderPool 与 Fallback
+// ---------------------------------------------------------------------------
+
+// ModelMapping 为一个 provider target 重命名请求模型，例如
+// "gpt-4o" -> "claude-3-5-sonnet"。构造上游请求时的优先级是：
+// target 的 ModelMapping > AiRouteConfig.upstream_model > 原样透传请求
+// 模型。
+message ModelMapping {
+  // 精确匹配的请求模型名，"*" 表示兜底。
+  string requested_model = 1;
+
+  // 发往上游的模型名。必须非空。
+  string upstream_model = 2;
+}
+
+// ProviderTarget 是一个可服务 attempt 的 (cluster, credential) 组合。
+// 多个 target 可以共用同一 cluster、持有不同 credential_secret；这就是
+// 多个厂商 key 做负载均衡以及单个 key 轮换的方式。
+message ProviderTarget {
+  // 池内唯一的稳定 target 名。被 FallbackPolicy 以
+  // "pool/<pool>/target/<name>" 引用。必须匹配 [a-z0-9_][a-z0-9_.-]{0,63}。
+  string name = 1;
+
+  // CDS cluster 名。该 cluster 必须存在于同一快照中。
+  string cluster = 2;
+
+  // 持有厂商 API key 的 SDS GenericSecret 名。key 按 attempt 注入，
+  // 绝不从下游请求透传。
+  string credential_secret = 3;
+
+  // target 选择的相对权重。0 归一为 1。
+  uint32 weight = 4;
+
+  // 可选的按 target 模型支持范围与重命名。为空表示该 target 接受路由
+  // 解析出的任意模型，且不改名。
+  repeated ModelMapping models = 5;
+
+  // 禁用的 target 不参与选择，但可以留在快照里，让凭证在不删除资源的
+  // 情况下被排空。
+  bool enabled = 6;
+}
+
+// Cooldown 在上游响应命中后，把 provider/credential（或模型）暂时移出
+// target 选择。
+message Cooldown {
+  // 冷却持续时长。消息存在时必须 > 0。
+  google.protobuf.Duration duration = 1;
+
+  // 触发冷却的 HTTP 状态码。为空表示 {429}。
+  repeated uint32 status_codes = 2;
+
+  // 冷却键的粒度。UNSPECIFIED 表示 COOLDOWN_PROVIDER_CREDENTIAL。
+  CooldownScope scope = 3;
+}
+
+// ProviderPool 汇聚可服务同一逻辑模型路由的全部 target。
+//
+// 资源名："pool/<name>"。
+message ProviderPool {
+  // xDS 资源名；必须是 "pool/<name>"。
+  string name = 1;
+
+  // 非空的有序 target 集合。选择使用 `selection`；其余 target 仍可能被
+  // retry / 凭证切换使用。
+  repeated ProviderTarget targets = 2;
+
+  TargetSelectionPolicy selection = 3;
+
+  Cooldown cooldown = 4;
+}
+
+// FallbackPolicy 是主 pool 用尽之后使用的逐路由 attempt 链。它与标准
+// Envoy retry 是两回事，这是有意为之：
+//
+//   * Retry           —— 同一 target，可能换 host（标准
+//                        RouteAction.retry_policy 仍可用于此）；
+//   * 凭证切换        —— 同 pool 的另一个 target（例如同一 provider 的
+//                        另一把厂商 key）；
+//   * Provider fallback —— 换另一个 pool/cluster/provider，由本资源
+//                        表达。
+//
+// 一个下游请求只创建一个 reservation；所有 attempt 共享它，结算前汇总。
+//
+// 资源名："fallback/<name>"。
+message FallbackPolicy {
+  // xDS 资源名；必须是 "fallback/<name>"。
+  string name = 1;
+
+  // 必须非空。
+  repeated FallbackTrigger triggers = 2;
+
+  // 主 pool 的 target 用尽或被跳过之后，按序尝试的额外 attempt。每个条目
+  // 是以下两种形式之一：
+  //   "pool/<pool>"                从该 pool 中选一个 target
+  //   "pool/<pool>/target/<name>"  固定为该 target
+  repeated string target_refs = 3;
+
+  // 整个下游请求的 attempt 上限，不是每段链各自的上限。必须 >= 1。
+  // 含 primary attempt。
+  uint32 max_attempts = 4;
+
+  // 覆盖全部 attempt、退避和 Retry-After 等待的总预算。为空表示沿用标准
+  // RouteAction.timeout。
+  google.protobuf.Duration total_timeout = 5;
+
+  // 单次 attempt 的上限。不得超过剩余总预算。为空表示不设单独的
+  // per-try 上限。
+  google.protobuf.Duration per_try_timeout = 6;
+
+  // 为 true 时，下一次 attempt 前尊重有上限的上游 Retry-After 头。
+  // 等待时间始终计入 total_timeout。
+  bool respect_retry_after = 7;
+
+  // Retry-After 的上限钳制。respect_retry_after 为 true 时必须 > 0。
+  google.protobuf.Duration max_retry_after = 8;
+
+  // POST 等非幂等请求默认不重试，除非显式开启。开启后 adapter 必须跨
+  // attempt 复用同一个厂商 idempotency key，避免重复扣费。
+  bool allow_retry_non_idempotent = 9;
+
+  // 计入 TRIGGER_SERVER_ERROR 的状态码。为空表示 {500, 502, 503, 504}。
+  repeated uint32 retriable_status_codes = 10;
+}
+
+// ---------------------------------------------------------------------------
+// xDS 根资源：限流与额度
+// ---------------------------------------------------------------------------
+
+// RateLimitPolicy 限制短窗口流量。窗口是对齐 Unix epoch（UTC）的固定
+// 60 秒桶，所有副本因此无需携带时区就能对窗口边界达成一致。
+//
+// 资源名："ratelimit/<name>"。
+message RateLimitPolicy {
+  // 计数器以什么为键。身份本身来自请求上下文（virtual key、成员、团队、
+  // 模型或 provider）。
+  enum Scope {
+    SCOPE_UNSPECIFIED = 0;
+    SCOPE_KEY = 1;
+    SCOPE_MEMBER = 2;
+    SCOPE_TEAM = 3;
+    SCOPE_MODEL = 4;
+    SCOPE_PROVIDER = 5;
+  }
+
+  // 计数器所在的后端。LOCAL 是单进程限流器，不得对外宣称为全局限流。
+  enum Backend {
+    BACKEND_UNSPECIFIED = 0;
+    BACKEND_REDIS = 1;
+    BACKEND_LOCAL = 2;
+  }
+
+  // xDS 资源名；必须是 "ratelimit/<name>"。
+  string name = 1;
+
+  Scope scope = 2;
+
+  // 每分钟请求数。未设置表示不限 QPM；填 0 会被校验拒绝。
+  optional uint64 qpm = 3;
+
+  // 每分钟 token 数。未设置表示不限 TPM；填 0 会被校验拒绝。
+  optional uint64 tpm = 4;
+
+  // 此作用域内的并发在途请求数。未设置表示不限。
+  optional uint32 concurrency = 5;
+
+  // 策略后端故障时的行为。必填，不允许 UNSPECIFIED。
+  FailureMode failure_mode = 6;
+
+  // 单次后端操作的上限。要短（几十毫秒量级），避免慢 Redis 拖住代理
+  // 请求。
+  google.protobuf.Duration operation_timeout = 7;
+
+  // TPM 预留时 prompt token 的估算方式。
+  TokenEstimationStrategy estimation = 8;
+
+  Backend backend = 9;
+}
+
+// QuotaPolicy 限制长窗口用量，按 token 或按金额计。
+//
+// 周期边界跟随 `timezone`（IANA 名）。请求归属到其 reservation 创建时
+// 所在的周期；过了零点才结算的请求仍记入原周期。金额永远是 int64
+// micros，禁止 float。
+//
+// 资源名："quota/<name>"。
+message QuotaPolicy {
+  enum Period {
+    PERIOD_UNSPECIFIED = 0;
+    PERIOD_DAILY = 1;
+    PERIOD_MONTHLY = 2;
+  }
+
+  enum Unit {
+    UNIT_UNSPECIFIED = 0;
+    // 额度以 token 计；`currency` 必须为空。
+    UNIT_TOKENS = 1;
+    // 额度以金额计；`currency` 必须是 ISO-4217 代码。
+    UNIT_MICROS = 2;
+  }
+
+  // xDS 资源名；必须是 "quota/<name>"。
+  string name = 1;
+
+  Period period = 2;
+
+  // 用于计算周期边界的 IANA 时区名。为空表示 "UTC"。
+  string timezone = 3;
+
+  Unit unit = 4;
+
+  // ISO-4217 代码，如 "USD"。UNIT_MICROS 时必填，UNIT_TOKENS 时禁止。
+  string currency = 5;
+
+  // 周期硬上限。预留会导致超限的请求在预留时即被 429 拒绝。必须 > 0。
+  uint64 hard_limit = 6;
+
+  // 可选的提前告警阈值，只出指标/告警，不拒绝请求。
+  optional uint64 soft_limit = 7;
+
+  // 单个请求最大可预留的量。必须 > 0 且 <= hard_limit。
+  uint64 max_reservation = 8;
+
+  // 额度后端故障时的行为。必填，不允许 UNSPECIFIED。
+  FailureMode failure_mode = 9;
+}
+
+// ---------------------------------------------------------------------------
+// 标准 Envoy 资源的扩展载荷
+// ---------------------------------------------------------------------------
+
+// ApiStyle 选择 provider 的请求/响应 adapter。adapter 负责 URL 布局、
+// 认证头名和 usage 解析；这里不配置任何 per-provider 代码。
+enum ApiStyle {
+  API_STYLE_UNSPECIFIED = 0;
+  // OpenAI 兼容的 POST /v1/chat/completions。
+  API_STYLE_OPENAI_CHAT_COMPLETIONS = 1;
+  // OpenAI Responses API。adapter 在 v1 之后提供。
+  API_STYLE_OPENAI_RESPONSES = 2;
+  // Anthropic Messages API。adapter 在 v1 之后提供。
+  API_STYLE_ANTHROPIC_MESSAGES = 3;
+}
+
+// ProviderClusterConfig 附加在标准 CDS Cluster 的
+//
+//   metadata.filter_metadata["go_voy.aigw"]
+//
+// 连接池、TLS、SNI、connect 超时和 host LB 都留在标准 Envoy Cluster
+// 字段里。本消息只承载 Envoy 没有对应字段的 AI 信息。
+message ProviderClusterConfig {
+  // 用于指标和 UsageReport.attempts[].provider 的稳定 provider 名，
+  // 如 "openai"、"self-hosted-vllm"。保持低基数。
+  string provider = 1;
+
+  // 只允许 origin："scheme://host[:port]"，scheme 为 "https"。不得在此
+  // 配置路径；路径改写归 RDS 路由管。控制面必须对该值做白名单校验
+  // （防 SSRF）。
+  string base_url = 2;
+
+  // 请求/响应 adapter。UNSPECIFIED 会被校验拒绝。
+  ApiStyle api_style = 3;
+
+  // 该 cluster 是否支持 stream:true。为 false 时，数据面必须以明确的 400
+  // 拒绝流式请求，而不是缓冲完整响应后假装流式成功。
+  bool supports_streaming = 4;
+}
+
+// ModelRoute 为某个请求模型选择 provider pool。
+message ModelRoute {
+  // 精确匹配的请求模型名，"*" 为兜底。先看精确条目，全部不中才考虑 "*"。
+  string model = 1;
+
+  // 引用 "pool/<name>"。为空表示"使用 AiRouteConfig.provider_pool"。
+  string provider_pool = 2;
+}
+
+// AiRouteConfig 附加在标准 RDS Route 的
+//
+//   typed_per_filter_config["go_voy.filters.http.aigw"]
+//
+// 路径/头匹配、prefix_rewrite、超时和标准重试都留在 Route/RouteAction
+// 字段里。模型路由、凭证选择和 AI 策略引用放在这里，因为它们依赖 JSON
+// body，必须在 body 完整之后才能解析。
+message AiRouteConfig {
+  // 本路由的默认 pool。仅当每个请求都预期通过 model_routes 或
+  // fallback_policy 解析出 pool 时，才允许为空。
+  string provider_pool = 1;
+
+  // 引用 "fallback/<name>"。为空表示不做跨 provider 回退。
+  string fallback_policy = 2;
+
+  // 引用 "ratelimit/<name>"。为空表示不限流。
+  string rate_limit_policy = 3;
+
+  // 引用 "quota/<name>"。为空表示不设额度。
+  string quota_policy = 4;
+
+  // 按模型的 pool 覆盖，在 body 解析完之后才求值。
+  repeated ModelRoute model_routes = 5;
+
+  // target 的 ModelMapping 与本路由都没有映射请求模型时使用的默认上游
+  // 模型。为空表示原样透传请求模型。
+  string upstream_model = 6;
+
+  // 是否接受 stream:true。v1 只支持非流式；为 false 时数据面必须显式
+  // 拒绝该请求。
+  bool allow_streaming = 7;
+}

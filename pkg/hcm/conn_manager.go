@@ -95,7 +95,7 @@ func (h *HCM) OnData(data *buffer.Buffer, endStream bool) network.FilterStatus {
 		h.buf = h.buf[consumed:]
 
 		keepAlive := h.handleRequest(req)
-		if !keepAlive {
+		if !keepAlive || h.closed {
 			h.close()
 			return network.StopIteration
 		}
@@ -140,6 +140,7 @@ func (h *HCM) handleRequest(req *voyhttp.Request) bool {
 	h.stats.rxBytes.Add(uint64(len(req.Body)))
 
 	filters := h.chain.NewFilters()
+	defer voyhttp.DestroyFilters(filters)
 	ctx := &voyhttp.StreamContext{
 		Request:    req,
 		StreamInfo: si,
@@ -167,7 +168,6 @@ func (h *HCM) handleRequest(req *voyhttp.Request) bool {
 	for _, sink := range h.sinks {
 		sink.Log(si, req.Headers, ctx.Response.Headers)
 	}
-	voyhttp.DestroyFilters(filters)
 	return keepAlive
 }
 

@@ -37,13 +37,15 @@ type connPool struct {
 	address string
 	cfg     PoolConfig
 
-	idle  chan *pooledConn
-	slots chan struct{}
+	mu     sync.Mutex
+	idle   []*pooledConn
+	open   int
+	wakeup chan struct{}
+	closed bool
 
 	onConnect      func()
 	onConnectError func()
 
-	closed    atomic.Bool
 	closeOnce sync.Once
 }
 
@@ -54,41 +56,69 @@ func newConnPool(address string, cfg PoolConfig) *connPool {
 	return &connPool{
 		address: address,
 		cfg:     cfg,
-		idle:    make(chan *pooledConn, cfg.MaxConnections),
-		slots:   make(chan struct{}, cfg.MaxConnections),
+		wakeup:  make(chan struct{}),
 	}
 }
 
-func (p *connPool) acquire(ctx context.Context) (*pooledConn, error) {
-	select {
-	case p.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if p.closed.Load() {
-		<-p.slots
-		return nil, errPoolClosed
-	}
+func (p *connPool) broadcastLocked() {
+	close(p.wakeup)
+	p.wakeup = make(chan struct{})
+}
 
+func (p *connPool) acquire(ctx context.Context) (*pooledConn, error) {
 	for {
-		select {
-		case pc := <-p.idle:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, errPoolClosed
+		}
+
+		for len(p.idle) > 0 {
+			last := len(p.idle) - 1
+			pc := p.idle[last]
+			p.idle = p.idle[:last]
 			if p.cfg.IdleTimeout > 0 && time.Since(pc.lastUsed) > p.cfg.IdleTimeout {
+				p.open--
+				p.broadcastLocked()
+				p.mu.Unlock()
 				_ = pc.conn.Close()
+				p.mu.Lock()
+				if p.closed {
+					p.mu.Unlock()
+					return nil, errPoolClosed
+				}
 				continue
 			}
+			p.mu.Unlock()
 			return pc, nil
-		default:
 		}
-		break
-	}
 
-	pc, err := p.dial(ctx)
-	if err != nil {
-		<-p.slots
-		return nil, err
+		if p.open < p.cfg.MaxConnections {
+			p.open++
+			p.mu.Unlock()
+			pc, err := p.dial(ctx)
+			if err != nil {
+				p.mu.Lock()
+				p.open--
+				p.broadcastLocked()
+				p.mu.Unlock()
+				return nil, err
+			}
+			return pc, nil
+		}
+
+		waitCh := p.wakeup
+		p.mu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	return pc, nil
 }
 
 func (p *connPool) dial(ctx context.Context) (*pooledConn, error) {
@@ -116,18 +146,18 @@ func (p *connPool) release(pc *pooledConn, reusable bool) {
 	if pc == nil {
 		return
 	}
-	if !reusable || p.closed.Load() {
+	p.mu.Lock()
+	if !reusable || p.closed || len(p.idle) >= p.cfg.MaxConnections {
+		p.open--
+		p.broadcastLocked()
+		p.mu.Unlock()
 		_ = pc.conn.Close()
-		<-p.slots
 		return
 	}
 	pc.lastUsed = time.Now()
-	select {
-	case p.idle <- pc:
-	default:
-		_ = pc.conn.Close()
-		<-p.slots
-	}
+	p.idle = append(p.idle, pc)
+	p.broadcastLocked()
+	p.mu.Unlock()
 }
 
 // roundTrip performs exactly one HTTP/1.1 exchange. The response body is
@@ -159,15 +189,24 @@ func (p *connPool) roundTrip(ctx context.Context, req *nethttp.Request) (*nethtt
 
 	req.Close = false
 	if err := req.Write(pc.conn); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	resp, err := nethttp.ReadResponse(pc.reader, req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	body, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
@@ -178,15 +217,16 @@ func (p *connPool) roundTrip(ctx context.Context, req *nethttp.Request) (*nethtt
 
 func (p *connPool) close() {
 	p.closeOnce.Do(func() {
-		p.closed.Store(true)
-		for {
-			select {
-			case pc := <-p.idle:
-				_ = pc.conn.Close()
-				<-p.slots
-			default:
-				return
-			}
+		p.mu.Lock()
+		p.closed = true
+		idle := p.idle
+		p.idle = nil
+		p.open -= len(idle)
+		p.broadcastLocked()
+		p.mu.Unlock()
+
+		for _, pc := range idle {
+			_ = pc.conn.Close()
 		}
 	})
 }

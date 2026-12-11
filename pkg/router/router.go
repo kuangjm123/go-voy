@@ -12,6 +12,7 @@ import (
 	"net"
 	nethttp "net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -28,9 +29,16 @@ type filterStats struct {
 	upstreamRqTime  *stats.Histogram
 }
 
-// NewFactory creates a router filter factory. defaultTimeout is used when the
-// matched route does not configure a timeout.
+// NewFactory creates a router filter factory for a static route provider.
+// defaultTimeout is used when the matched route does not configure a timeout.
 func NewFactory(cm *upstream.Manager, provider *Provider, scope *stats.Scope, defaultTimeout time.Duration) voyhttp.FilterFactory {
+	return NewDynamicFactory(cm, NewProviderHandle(provider), scope, defaultTimeout)
+}
+
+// NewDynamicFactory creates a router filter factory backed by an atomically
+// swappable ProviderHandle. Each request captures one snapshot at DecodeHeaders
+// and keeps it for the lifetime of the request.
+func NewDynamicFactory(cm *upstream.Manager, handle *ProviderHandle, scope *stats.Scope, defaultTimeout time.Duration) voyhttp.FilterFactory {
 	if defaultTimeout <= 0 {
 		defaultTimeout = 15 * time.Second
 	}
@@ -41,7 +49,7 @@ func NewFactory(cm *upstream.Manager, provider *Provider, scope *stats.Scope, de
 		upstreamRqTime:  scope.Histogram("upstream_rq_time"),
 	}
 	return func() voyhttp.StreamFilter {
-		return &filter{cm: cm, provider: provider, defaultTimeout: defaultTimeout, stats: st}
+		return &filter{cm: cm, handle: handle, defaultTimeout: defaultTimeout, stats: st}
 	}
 }
 
@@ -49,7 +57,7 @@ type filter struct {
 	voyhttp.PassThroughFilter
 
 	cm             *upstream.Manager
-	provider       *Provider
+	handle         *ProviderHandle
 	defaultTimeout time.Duration
 	stats          *filterStats
 
@@ -63,7 +71,12 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 	if f.forwarded {
 		return voyhttp.StopIterationHeaders
 	}
-	f.route = f.provider.Match(ctx.Request)
+	provider := f.handle.Get()
+	if provider == nil {
+		f.localReply(ctx, 503, "route configuration warming")
+		return voyhttp.StopIterationHeaders
+	}
+	f.route = provider.Match(ctx.Request)
 	if f.route == nil {
 		f.localReply(ctx, 404, "no route match")
 		return voyhttp.StopIterationHeaders
@@ -103,6 +116,7 @@ func (f *filter) DecodeTrailers(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap)
 	return voyhttp.StopIterationTrailers
 }
 
+// 转发编排
 func (f *filter) forward(ctx *voyhttp.StreamContext) {
 	if f.forwarded || ctx.Response != nil {
 		return
@@ -118,6 +132,8 @@ func (f *filter) forward(ctx *voyhttp.StreamContext) {
 		f.localReply(ctx, 503, "no cluster "+f.route.Cluster)
 		return
 	}
+	releaseCluster := cluster.BeginUse()
+	defer releaseCluster()
 
 	timeout := f.route.Timeout.Std()
 	if timeout <= 0 {
@@ -209,7 +225,7 @@ func (f *filter) forward(ctx *voyhttp.StreamContext) {
 	}
 	code := 502
 	reason := "upstream connect error"
-	if errors.Is(lastErr, context.DeadlineExceeded) {
+	if errors.Is(lastErr, context.DeadlineExceeded) || errors.Is(lastErr, os.ErrDeadlineExceeded) || errors.Is(baseCtx.Err(), context.DeadlineExceeded) {
 		code = 504
 		reason = "upstream request timeout"
 	} else if lastStatus >= 500 {
