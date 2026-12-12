@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	nethttp "net/http"
@@ -143,6 +144,119 @@ func TestConnPoolIdleExpiry(t *testing.T) {
 	}
 	if dials.Load() != 2 {
 		t.Fatalf("dials = %d, want 2 after idle expiry", dials.Load())
+	}
+}
+
+func TestConnPoolConcurrentCancelAndClose(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		if r.URL.Path == "/block" {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	addr := srv.Listener.Addr().String()
+	pool := newConnPool(addr, PoolConfig{
+		ConnectTimeout: time.Second,
+		IdleTimeout:    5 * time.Second,
+		MaxConnections: 1,
+	})
+	defer pool.close()
+
+	// Occupy the single slot with an in-flight /block request.
+	inFlightDone := make(chan error, 1)
+	inFlightCtx, cancelInFlight := context.WithCancel(context.Background())
+	go func() {
+		req, _ := nethttp.NewRequest(nethttp.MethodGet, srv.URL+"/block", nil)
+		req.Host = addr
+		resp, err := pool.roundTrip(inFlightCtx, req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		inFlightDone <- err
+	}()
+	<-started
+
+	// Waiter canceled while blocked in acquire must return context.Canceled without leaking slots.
+	waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+	waiterDone := make(chan error, 1)
+	go func() {
+		req, _ := nethttp.NewRequest(nethttp.MethodGet, srv.URL+"/wait", nil)
+		req.Host = addr
+		resp, err := pool.roundTrip(waiterCtx, req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		waiterDone <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancelWaiter()
+	if err := <-waiterDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
+	}
+
+	// Cancel the in-flight request itself: roundTrip must unblock promptly and release its slot.
+	cancelInFlight()
+	select {
+	case err := <-inFlightDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled in-flight err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight roundTrip did not unblock on context cancel")
+	}
+
+	// Slot must be usable again after both cancellations.
+	req, _ := nethttp.NewRequest(nethttp.MethodGet, srv.URL+"/ok", nil)
+	req.Host = addr
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	resp, err := pool.roundTrip(ctx, req)
+	cancel()
+	if err != nil {
+		t.Fatalf("post-cancel roundTrip failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// Close path: close() must unblock any waiter and reject subsequent acquires.
+	close(release)
+	pool2 := newConnPool(addr, PoolConfig{
+		ConnectTimeout: time.Second,
+		IdleTimeout:    5 * time.Second,
+		MaxConnections: 1,
+	})
+	pc, err := pool2.acquire(context.Background())
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	blockedAcquire := make(chan error, 1)
+	go func() {
+		_, err := pool2.acquire(context.Background())
+		blockedAcquire <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	pool2.close()
+	select {
+	case err := <-blockedAcquire:
+		if !errors.Is(err, errPoolClosed) {
+			t.Fatalf("blocked acquire after close = %v, want errPoolClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked acquire did not wake on pool.close()")
+	}
+	pool2.release(pc, true)
+	if _, err := pool2.acquire(context.Background()); !errors.Is(err, errPoolClosed) {
+		t.Fatalf("acquire on closed pool = %v, want errPoolClosed", err)
 	}
 }
 

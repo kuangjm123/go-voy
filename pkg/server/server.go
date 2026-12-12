@@ -15,6 +15,7 @@ import (
 	"go-voy/pkg/accesslog"
 	"go-voy/pkg/admin"
 	"go-voy/pkg/config"
+	aigwfilter "go-voy/pkg/filter/http/aigw"
 	qfilter "go-voy/pkg/filter/network/tcpproxy"
 	"go-voy/pkg/hcm"
 	voyhttp "go-voy/pkg/http"
@@ -48,6 +49,7 @@ func WithADSDialOptions(dialOpts ...grpc.DialOption) Option {
 type Server struct {
 	cfg       *config.Bootstrap
 	registry  *stats.Registry
+	runtime   *GatewayRuntime
 	clusters  *upstream.Manager // 负责整个进程里「后端服务器组」的登记、查找和生命周期
 	listeners *listener.Manager
 	istio     *istio.Module
@@ -74,10 +76,17 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 		registry:  stats.NewRegistry(),
 		startTime: time.Now(),
 	}
+	rt, err := newGatewayRuntime(cfg, s.registry)
+	if err != nil {
+		return nil, err
+	}
+	s.runtime = rt
 	s.clusters = upstream.NewManager(s.registry.Scope("")) //scope是隔离域，前缀为空说明是根隔离域
+	s.clusters.SetSecretStore(s.runtime.Secrets)
 	for i, clusterCfg := range cfg.StaticResources.Clusters {
 		if err := s.clusters.AddStatic(clusterCfg); err != nil {
 			s.clusters.Close()
+			_ = s.runtime.Close()
 			return nil, fmt.Errorf("static_resources.clusters[%d]: %w", i, err)
 		}
 	}
@@ -85,31 +94,37 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 	routeHandles := make(map[string]*router.ProviderHandle)
 	s.listeners = listener.NewManager(s.registry)
 	for i, listenerCfg := range cfg.StaticResources.Listeners { // 实例化yaml里的每个listener
-		runtimeCfg, err := buildListenerConfig(listenerCfg, s.clusters, s.registry, cfg.Istio.ADS != nil, routeHandles)
+		runtimeCfg, err := buildListenerConfig(listenerCfg, s.clusters, s.registry, s.runtime, cfg.Istio.ADS != nil, routeHandles)
 		if err != nil {
 			s.clusters.Close()
 			s.listeners.Close()
+			_ = s.runtime.Close()
 			return nil, fmt.Errorf("static_resources.listeners[%d]: %w", i, err)
 		}
 		if err := s.listeners.AddOrUpdate(runtimeCfg); err != nil {
 			s.clusters.Close()
 			s.listeners.Close()
+			_ = s.runtime.Close()
 			return nil, err
 		}
 	}
 
 	if cfg.Istio.ADS != nil {
 		mod, err := istio.New(istio.Options{
-			Node:         cfg.Node,
-			ADS:          cfg.Istio.ADS,
-			Clusters:     s.clusters,
-			RouteHandles: routeHandles,
-			Registry:     s.registry,
-			DialOptions:  o.adsDialOptions,
+			Node:              cfg.Node,
+			ADS:               cfg.Istio.ADS,
+			Clusters:          s.clusters,
+			RouteHandles:      routeHandles,
+			Secrets:           s.runtime.Secrets,
+			AIGW:              s.runtime.Snapshots,
+			EnableM3Resources: cfg.AIGateway != nil,
+			Registry:          s.registry,
+			DialOptions:       o.adsDialOptions,
 		})
 		if err != nil {
 			s.clusters.Close()
 			s.listeners.Close()
+			_ = s.runtime.Close()
 			return nil, err
 		}
 		s.istio = mod
@@ -166,6 +181,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.istio.Close()
 	}
 	s.clusters.Close()
+	_ = s.runtime.Close()
 
 	adminCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -206,7 +222,7 @@ func (s *Server) xdsStatus() any {
 
 func (s *Server) configDump() any {
 	dump := map[string]any{
-		"bootstrap": s.cfg,
+		"bootstrap": s.cfg.Redacted(),
 		"clusters":  s.clusters.Snapshot(),
 		"listeners": s.listeners.Snapshot(),
 	}
@@ -234,12 +250,12 @@ func (s *Server) serverInfo() any {
 	}
 }
 
-func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *stats.Registry, hasADS bool, routeHandles map[string]*router.ProviderHandle) (listener.ListenerConfig, error) {
+func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *stats.Registry, rt *GatewayRuntime, hasADS bool, routeHandles map[string]*router.ProviderHandle) (listener.ListenerConfig, error) {
 	out := listener.ListenerConfig{Name: cfg.Name, Address: cfg.Address}
 	for _, chainCfg := range cfg.FilterChains {
 		chain := listener.FilterChainConfig{Name: chainCfg.Name}
 		for _, filterCfg := range chainCfg.Filters {
-			factory, err := buildNetworkFilter(filterCfg, cm, registry, hasADS, routeHandles)
+			factory, err := buildNetworkFilter(filterCfg, cm, registry, rt, hasADS, routeHandles)
 			if err != nil {
 				return listener.ListenerConfig{}, fmt.Errorf("filter_chain %q: %w", chainCfg.Name, err)
 			}
@@ -250,10 +266,10 @@ func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *st
 	return out, nil
 }
 
-func buildNetworkFilter(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, hasADS bool, routeHandles map[string]*router.ProviderHandle) (network.FilterFactory, error) {
+func buildNetworkFilter(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, rt *GatewayRuntime, hasADS bool, routeHandles map[string]*router.ProviderHandle) (network.FilterFactory, error) {
 	switch cfg.Name {
 	case "envoy.filters.network.http_connection_manager":
-		return buildHCM(cfg, cm, registry, hasADS, routeHandles)
+		return buildHCM(cfg, cm, registry, rt, hasADS, routeHandles)
 	case "envoy.filters.network.tcp_proxy":
 		var proxyCfg qfilter.Config
 		if err := cfg.Decode(&proxyCfg); err != nil {
@@ -271,7 +287,7 @@ func buildNetworkFilter(cfg config.FilterConfig, cm *upstream.Manager, registry 
 	}
 }
 
-func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, hasADS bool, routeHandles map[string]*router.ProviderHandle) (network.FilterFactory, error) {
+func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, rt *GatewayRuntime, hasADS bool, routeHandles map[string]*router.ProviderHandle) (network.FilterFactory, error) {
 	var hcmCfg hcm.Config
 	if err := cfg.Decode(&hcmCfg); err != nil {
 		return nil, fmt.Errorf("decode http_connection_manager config: %w", err)
@@ -312,9 +328,21 @@ func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Reg
 	}
 
 	factories := make([]voyhttp.FilterFactory, 0, len(hcmCfg.HTTPFilters))
+	hasRouter := false
 	for _, filterCfg := range hcmCfg.HTTPFilters {
 		switch filterCfg.Name {
+		case aigwfilter.FilterName:
+			factories = append(factories, aigwfilter.NewFactory(aigwfilter.Dependencies{
+				RouteHandle: handle,
+				Snapshots:   rt.Snapshots,
+				Secrets:     rt.Secrets,
+				Selector:    rt.Selector,
+				Cooldown:    rt.Cooldown,
+				Policy:      rt.Policy,
+				Metrics:     rt.Metrics,
+			}))
 		case "envoy.filters.http.router":
+			hasRouter = true
 			factories = append(factories, router.NewDynamicFactory(
 				cm,
 				handle,
@@ -325,7 +353,7 @@ func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Reg
 			return nil, fmt.Errorf("unsupported HTTP filter %q", filterCfg.Name)
 		}
 	}
-	if len(factories) == 0 {
+	if !hasRouter {
 		return nil, fmt.Errorf("http_connection_manager: envoy.filters.http.router is required")
 	}
 
@@ -339,6 +367,9 @@ func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Reg
 func validateRouteClusters(cfg *config.RouteConfig, cm *upstream.Manager) error {
 	for _, vh := range cfg.VirtualHosts {
 		for _, route := range vh.Routes {
+			if route.Route.AI != nil {
+				continue
+			}
 			if route.Route.Cluster == "" {
 				return fmt.Errorf("route %q: cluster is required", route.Name)
 			}

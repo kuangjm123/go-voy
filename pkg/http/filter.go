@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"time"
 
 	"go-voy/pkg/streaminfo"
@@ -105,12 +106,22 @@ type Metadata map[string]any
 
 // StreamContext is the per request state passed through the HTTP filter chain.
 type StreamContext struct {
+	Context    context.Context
 	Request    *Request
 	Response   *Response
 	StreamInfo *streaminfo.StreamInfo
 	RouteMeta  *RouteMeta
 	Route      any
 	Metadata   Metadata
+}
+
+// RequestContext returns the stream's cancelable context, defaulting to
+// context.Background() when unset (such as in direct unit tests).
+func (c *StreamContext) RequestContext() context.Context {
+	if c != nil && c.Context != nil {
+		return c.Context
+	}
+	return context.Background()
 }
 
 // SendLocalReply generates a response without contacting an upstream.
@@ -121,6 +132,23 @@ func (c *StreamContext) SendLocalReply(statusCode int, body string) {
 		StatusCode: statusCode,
 		Headers:    headers,
 		Body:       []byte(body),
+	}
+}
+
+// SendLocalReplyWithHeaders generates a structured local response (e.g. OpenAI
+// JSON error payloads with custom headers).
+func (c *StreamContext) SendLocalReplyWithHeaders(statusCode int, contentType string, body []byte, extra HeaderMap) {
+	headers := make(HeaderMap)
+	for k, vals := range extra {
+		headers[k] = append([]string(nil), vals...)
+	}
+	if contentType != "" {
+		headers.Set("Content-Type", contentType)
+	}
+	c.Response = &Response{
+		StatusCode: statusCode,
+		Headers:    headers,
+		Body:       append([]byte(nil), body...),
 	}
 }
 

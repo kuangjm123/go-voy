@@ -695,3 +695,91 @@ func TestShutdownNoLeak(t *testing.T) {
 		t.Errorf("goroutines after shutdown = %d, baseline was %d (leak)", after, baseline)
 	}
 }
+
+// TestConfigRequiredSyncsToSubscriptions verifies that specifying Config.Required
+// alone (without duplicating Subscription.Required) gates Ready().
+func TestConfigRequiredSyncsToSubscriptions(t *testing.T) {
+	applier := &recordingApplier{}
+	srv, client, _ := startClientCfg(t, applier, nil, func(cfg *ads.Config) {
+		cfg.Subs = []ads.Subscription{
+			{TypeURL: xds.ClusterType}, // Required intentionally left false
+			{TypeURL: xds.RouteType, Names: []string{"ai_routes"}},
+		}
+		cfg.Required = []xds.TypeURL{xds.ClusterType, xds.RouteType}
+	})
+	srv.WaitRequestCount(t, 2)
+
+	if client.Ready() {
+		t.Fatal("Ready() = true before required types synced via Config.Required")
+	}
+	srv.Push(xds.ClusterType, "v1", &clusterv3.Cluster{Name: "backend"})
+	srv.WaitACK(t, xds.ClusterType, "v1")
+	if client.Ready() {
+		t.Fatal("Ready() = true while RDS in Config.Required is still missing")
+	}
+	srv.Push(xds.RouteType, "v1", &routev3.RouteConfiguration{Name: "ai_routes"})
+	srv.WaitACK(t, xds.RouteType, "v1")
+	waitFor(t, client.Ready, 2*time.Second, "Ready() after Config.Required types ACKed")
+}
+
+// TestApplyFailureMetricSeparatedFromDecodeNACK verifies apply_failure_total
+// increments on Applier errors and stays unchanged on wire decode errors.
+func TestApplyFailureMetricSeparatedFromDecodeNACK(t *testing.T) {
+	applier := &recordingApplier{}
+	registry := stats.NewRegistry()
+	srv, _, _ := startClientCfg(t, applier, registry, nil)
+	srv.WaitRequestCount(t, 2)
+
+	const nackMetric = "xds.envoy_config_cluster_v3_Cluster.nack_total"
+	const applyFailMetric = "xds.envoy_config_cluster_v3_Cluster.apply_failure_total"
+
+	// Wire decode error -> nack_total increments, apply_failure_total stays 0.
+	srv.PushRaw(xds.ClusterType, "v1", mustAny(t, &routev3.RouteConfiguration{Name: "wrong"}))
+	srv.WaitNACK(t, xds.ClusterType, "")
+	if got := metricValue(t, registry, nackMetric); got != 1 {
+		t.Fatalf("%s = %v, want 1", nackMetric, got)
+	}
+	if got := metricValue(t, registry, applyFailMetric); got != 0 {
+		t.Fatalf("%s = %v, want 0 after wire decode NACK", applyFailMetric, got)
+	}
+
+	// Applier error -> both nack_total and apply_failure_total increment.
+	applier.setFail(func(recordedApply) error { return errors.New("apply rejected") })
+	srv.Push(xds.ClusterType, "v2", &clusterv3.Cluster{Name: "backend"})
+	waitFor(t, func() bool {
+		return metricValue(t, registry, applyFailMetric) == 1
+	}, 2*time.Second, "apply_failure_total=1")
+	if got := metricValue(t, registry, nackMetric); got != 2 {
+		t.Fatalf("%s = %v, want 2", nackMetric, got)
+	}
+}
+
+// TestBackoffResetsAfterHealthyStream verifies backoff returns to BackoffBase
+// after a stream successfully processes a response.
+func TestBackoffResetsAfterHealthyStream(t *testing.T) {
+	applier := &recordingApplier{}
+	srv, _, _ := startClientCfg(t, applier, nil, func(cfg *ads.Config) {
+		cfg.BackoffBase = 50 * time.Millisecond
+		cfg.BackoffMax = 400 * time.Millisecond
+	})
+	srv.WaitRequestCount(t, 2)
+
+	// Ramp backoff up to cap (50 -> 100 -> 200 -> 400ms).
+	for i := int64(2); i <= 4; i++ {
+		srv.KillStream()
+		srv.WaitStreamCount(t, i)
+	}
+	srv.WaitActiveStreams(t, 1)
+
+	// Healthy traffic on stream 4 must reset backoff back to 50ms.
+	srv.Push(xds.ClusterType, "v1", &clusterv3.Cluster{Name: "backend"})
+	srv.WaitACK(t, xds.ClusterType, "v1")
+
+	start := time.Now()
+	srv.KillStream()
+	srv.WaitStreamCount(t, 5)
+	elapsed := time.Since(start)
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("reconnect after healthy stream took %s, expected reset near BackoffBase (50ms)", elapsed)
+	}
+}

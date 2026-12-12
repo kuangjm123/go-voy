@@ -1,8 +1,11 @@
 package upstream
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"go-voy/pkg/config"
+	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 )
 
@@ -45,9 +49,14 @@ type Cluster struct {
 	closed         atomic.Bool
 }
 
-// NewCluster builds a cluster from static config. STRICT_DNS resolves endpoint
-// hostnames once at construction time; dynamic DNS refresh is a later phase.
+// NewCluster builds a cluster from static or dynamic config without an SDS store.
 func NewCluster(cfg config.Cluster, root *stats.Scope) (*Cluster, error) {
+	return NewClusterWithSecrets(cfg, root, nil)
+}
+
+// NewClusterWithSecrets builds a cluster with optional SDS secret resolution
+// for upstream TLS/mTLS.
+func NewClusterWithSecrets(cfg config.Cluster, root *stats.Scope, secrets *secret.Store) (*Cluster, error) {
 	scope := root.Scope("cluster." + cfg.Name + ".")
 	c := &Cluster{
 		name:  cfg.Name,
@@ -68,10 +77,20 @@ func NewCluster(cfg config.Cluster, root *stats.Scope) (*Cluster, error) {
 		},
 	}
 
+	tlsProvider, err := buildTLSProvider(cfg.TLS, secrets)
+	if err != nil {
+		return nil, fmt.Errorf("cluster %q: %w", cfg.Name, err)
+	}
+
 	poolCfg := PoolConfig{
-		ConnectTimeout: cfg.ConnectTimeout.Std(),
-		IdleTimeout:    cfg.IdleTimeout.Std(),
-		MaxConnections: cfg.MaxConnections,
+		ConnectTimeout:   cfg.ConnectTimeout.Std(),
+		IdleTimeout:      cfg.IdleTimeout.Std(),
+		MaxConnections:   cfg.MaxConnections,
+		MaxResponseBytes: cfg.MaxResponseBytes,
+		TLSProvider:      tlsProvider,
+	}
+	if cfg.TLS != nil {
+		poolCfg.ServerName = cfg.TLS.SNI
 	}
 	for _, locality := range cfg.LoadAssignment.Endpoints {
 		for _, ep := range locality.LBEndpoints {
@@ -81,8 +100,8 @@ func NewCluster(cfg config.Cluster, root *stats.Scope) (*Cluster, error) {
 				return nil, fmt.Errorf("cluster %q: %w", cfg.Name, err)
 			}
 			for _, addr := range addrs {
-				hostScope := scope.Scope("host." + sanitizeStatName(addr) + ".")
-				c.hosts = append(c.hosts, newHost(addr, ep.Weight, ep.Metadata, poolCfg, hostScope))
+				hostScope := scope.Scope("host." + sanitizeStatName(addr.dialAddr) + ".")
+				c.hosts = append(c.hosts, newHost(addr.dialAddr, addr.originalHost, addr.port, ep.Weight, ep.Metadata, poolCfg, hostScope))
 			}
 		}
 	}
@@ -93,14 +112,20 @@ func NewCluster(cfg config.Cluster, root *stats.Scope) (*Cluster, error) {
 	c.updateHealthyGauge()
 
 	for i := range cfg.HealthChecks {
-		hc := newHealthChecker(c, cfg.HealthChecks[i])
+		hc := newHealthChecker(c, cfg.HealthChecks[i], tlsProvider)
 		c.healthCheckers = append(c.healthCheckers, hc)
 		hc.start()
 	}
 	return c, nil
 }
 
-func resolveEndpoint(addr config.SocketAddress) ([]string, error) {
+type resolvedEndpoint struct {
+	dialAddr     string
+	originalHost string
+	port         uint32
+}
+
+func resolveEndpoint(addr config.SocketAddress) ([]resolvedEndpoint, error) {
 	host := addr.Address
 	port := strconv.Itoa(int(addr.PortValue))
 	if net.ParseIP(host) == nil {
@@ -108,13 +133,90 @@ func resolveEndpoint(addr config.SocketAddress) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("resolve %s: %w", host, err)
 		}
-		out := make([]string, 0, len(ips))
+		out := make([]resolvedEndpoint, 0, len(ips))
 		for _, ip := range ips {
-			out = append(out, net.JoinHostPort(ip, port))
+			out = append(out, resolvedEndpoint{
+				dialAddr:     net.JoinHostPort(ip, port),
+				originalHost: host,
+				port:         addr.PortValue,
+			})
 		}
 		return out, nil
 	}
-	return []string{net.JoinHostPort(host, port)}, nil
+	return []resolvedEndpoint{{
+		dialAddr:     net.JoinHostPort(host, port),
+		originalHost: host,
+		port:         addr.PortValue,
+	}}, nil
+}
+
+func buildTLSProvider(cfg *config.UpstreamTLSConfig, secrets *secret.Store) (TLSConfigProvider, error) {
+	if cfg == nil || !cfg.Enabled {
+		return nil, nil
+	}
+
+	var staticRootCAs *x509.CertPool
+	if cfg.CAFile != "" {
+		pemBytes, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("tls ca_file %q: %w", cfg.CAFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("tls ca_file %q: invalid PEM", cfg.CAFile)
+		}
+		staticRootCAs = pool
+	}
+
+	var staticCert *tls.Certificate
+	if cfg.CertFile != "" || cfg.KeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("tls client keypair: %w", err)
+		}
+		staticCert = &cert
+	}
+
+	return func() (*tls.Config, uint64, error) {
+		tlsCfg := &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: cfg.SNI,
+		}
+		var gen uint64 = 1
+
+		switch {
+		case cfg.ValidationContextSecret != "":
+			if secrets == nil {
+				return nil, 0, fmt.Errorf("validation_context_secret %q requires secret store", cfg.ValidationContextSecret)
+			}
+			pool, vGen, ok := secrets.GetValidationContext(cfg.ValidationContextSecret)
+			if !ok {
+				return nil, 0, fmt.Errorf("validation_context_secret %q not found", cfg.ValidationContextSecret)
+			}
+			tlsCfg.RootCAs = pool
+			gen ^= vGen
+		case staticRootCAs != nil:
+			tlsCfg.RootCAs = staticRootCAs
+		case !cfg.UseSystemRoots:
+			return nil, 0, fmt.Errorf("tls enabled without root CAs")
+		}
+
+		if cfg.ClientCertificateSecret != "" {
+			if secrets == nil {
+				return nil, 0, fmt.Errorf("client_certificate_secret %q requires secret store", cfg.ClientCertificateSecret)
+			}
+			cert, cGen, ok := secrets.GetTLSCertificate(cfg.ClientCertificateSecret)
+			if !ok {
+				return nil, 0, fmt.Errorf("client_certificate_secret %q not found", cfg.ClientCertificateSecret)
+			}
+			tlsCfg.Certificates = []tls.Certificate{cert}
+			gen ^= cGen << 16
+		} else if staticCert != nil {
+			tlsCfg.Certificates = []tls.Certificate{*staticCert}
+		}
+
+		return tlsCfg, gen, nil
+	}, nil
 }
 
 func sanitizeStatName(s string) string {

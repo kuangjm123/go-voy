@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -15,6 +16,9 @@ type FilterManager struct {
 	filters      []Filter
 	writeFilters []WriteFilter
 
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	writeMu   sync.Mutex
 	closeOnce sync.Once
 	closed    atomic.Bool
@@ -22,7 +26,12 @@ type FilterManager struct {
 
 // NewFilterManager creates the per-connection filter instances.
 func NewFilterManager(conn Connection, factories []FilterFactory) *FilterManager {
-	fm := &FilterManager{conn: conn}
+	ctx, cancel := context.WithCancel(context.Background())
+	fm := &FilterManager{
+		conn:   conn,
+		ctx:    ctx,
+		cancel: cancel,
+	}
 	for _, factory := range factories {
 		if factory == nil {
 			continue
@@ -39,6 +48,9 @@ func NewFilterManager(conn Connection, factories []FilterFactory) *FilterManager
 
 // Connection implements FilterCallbacks.
 func (fm *FilterManager) Connection() Connection { return fm.conn }
+
+// Context implements FilterCallbacks. It is canceled when the connection closes.
+func (fm *FilterManager) Context() context.Context { return fm.ctx }
 
 // Write implements FilterCallbacks. Bytes are passed through the write filter
 // chain before hitting the socket.
@@ -65,6 +77,7 @@ func (fm *FilterManager) Close() error {
 	var err error
 	fm.closeOnce.Do(func() {
 		fm.closed.Store(true)
+		fm.cancel()
 		for i := len(fm.filters) - 1; i >= 0; i-- {
 			fm.filters[i].OnDestroy()
 		}

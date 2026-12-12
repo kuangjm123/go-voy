@@ -1,6 +1,8 @@
 package upstream
 
 import (
+	"context"
+	"crypto/tls"
 	"net"
 	nethttp "net/http"
 	"sync"
@@ -18,27 +20,29 @@ type hostHealthState struct {
 // in a cluster. Hosts start healthy; state changes only after the configured
 // threshold is reached.
 type healthChecker struct {
-	cluster *Cluster
-	cfg     config.HealthCheck
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	client  *nethttp.Client
+	cluster     *Cluster
+	cfg         config.HealthCheck
+	tlsProvider TLSConfigProvider
+	stopCh      chan struct{}
+	wg          sync.WaitGroup
+	client      *nethttp.Client
 
 	mu     sync.Mutex
 	states map[*Host]*hostHealthState
 }
 
-func newHealthChecker(cluster *Cluster, cfg config.HealthCheck) *healthChecker {
+func newHealthChecker(cluster *Cluster, cfg config.HealthCheck, tlsProvider TLSConfigProvider) *healthChecker {
 	states := make(map[*Host]*hostHealthState, len(cluster.hosts))
 	for _, host := range cluster.hosts {
 		states[host] = &hostHealthState{}
 	}
 	return &healthChecker{
-		cluster: cluster,
-		cfg:     cfg,
-		stopCh:  make(chan struct{}),
-		client:  &nethttp.Client{Timeout: cfg.Timeout.Std()},
-		states:  states,
+		cluster:     cluster,
+		cfg:         cfg,
+		tlsProvider: tlsProvider,
+		stopCh:      make(chan struct{}),
+		client:      &nethttp.Client{Timeout: cfg.Timeout.Std()},
+		states:      states,
 	}
 }
 
@@ -108,15 +112,42 @@ func (h *healthChecker) runCheck(host *Host) {
 func (h *healthChecker) check(host *Host) bool {
 	timeout := h.cfg.Timeout.Std()
 	if h.cfg.HTTPHealthCheck != nil {
-		url := "http://" + host.Address + h.cfg.HTTPHealthCheck.Path
-		req, err := nethttp.NewRequest(nethttp.MethodGet, url, nil)
+		scheme := "http"
+		client := h.client
+		if h.tlsProvider != nil {
+			scheme = "https"
+			tlsCfg, _, err := h.tlsProvider()
+			if err != nil {
+				return false
+			}
+			cloned := tlsCfg.Clone()
+			if cloned.MinVersion == 0 {
+				cloned.MinVersion = tls.VersionTLS12
+			}
+			if cloned.ServerName == "" {
+				cloned.ServerName = host.OriginalHost
+			}
+			tr := &nethttp.Transport{
+				TLSClientConfig: cloned,
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, host.Address)
+				},
+			}
+			defer tr.CloseIdleConnections()
+			client = &nethttp.Client{Timeout: timeout, Transport: tr}
+		}
+
+		reqHost := host.Authority
+		if h.cfg.HTTPHealthCheck.Host != "" {
+			reqHost = h.cfg.HTTPHealthCheck.Host
+		}
+		targetURL := scheme + "://" + reqHost + h.cfg.HTTPHealthCheck.Path
+		req, err := nethttp.NewRequest(nethttp.MethodGet, targetURL, nil)
 		if err != nil {
 			return false
 		}
-		if h.cfg.HTTPHealthCheck.Host != "" {
-			req.Host = h.cfg.HTTPHealthCheck.Host
-		}
-		resp, err := h.client.Do(req)
+		req.Host = reqHost
+		resp, err := client.Do(req)
 		if err != nil {
 			return false
 		}

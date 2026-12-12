@@ -19,6 +19,7 @@ type Route struct {
 	Timeout     config.Duration
 
 	RetryPolicy *config.RetryPolicy
+	AI          *config.AIRouteConfig
 
 	PrefixRewrite string
 	HostRewrite   string
@@ -29,6 +30,14 @@ type Route struct {
 	ResponseHeadersToRemove []string
 
 	match routeMatch
+}
+
+// MatchedPrefix returns the configured prefix matcher string for this route.
+func (r *Route) MatchedPrefix() string {
+	if r == nil {
+		return ""
+	}
+	return r.match.prefix
 }
 
 type routeMatch struct {
@@ -90,6 +99,7 @@ func compileRoute(virtualHost string, cfg config.Route) (*Route, error) {
 		Cluster:                 cfg.Route.Cluster,
 		Timeout:                 cfg.Route.Timeout,
 		RetryPolicy:             cfg.Route.RetryPolicy,
+		AI:                      cfg.Route.AI,
 		PrefixRewrite:           cfg.Route.PrefixRewrite,
 		HostRewrite:             cfg.Route.HostRewrite,
 		RequestHeadersToAdd:     cfg.Route.RequestHeadersToAdd,

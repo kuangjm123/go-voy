@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -16,19 +17,28 @@ import (
 	"go-voy/pkg/stats"
 )
 
+const defaultMaxResponseBytes = 16 * 1024 * 1024
+
 var errPoolClosed = errors.New("connection pool closed")
+
+// TLSConfigProvider supplies the current TLS config and its rotation generation.
+type TLSConfigProvider func() (*tls.Config, uint64, error)
 
 // PoolConfig controls the per-host HTTP/1.1 connection pool.
 type PoolConfig struct {
-	ConnectTimeout time.Duration
-	IdleTimeout    time.Duration
-	MaxConnections int
+	ConnectTimeout   time.Duration
+	IdleTimeout      time.Duration
+	MaxConnections   int
+	MaxResponseBytes int
+	ServerName       string
+	TLSProvider      TLSConfigProvider
 }
 
 type pooledConn struct {
 	conn     net.Conn
 	reader   *bufio.Reader
 	lastUsed time.Time
+	tlsGen   uint64
 }
 
 // connPool is a bounded HTTP/1.1 pool. One request owns a connection at a
@@ -71,6 +81,13 @@ func (p *connPool) acquire(ctx context.Context) (*pooledConn, error) {
 			return nil, err
 		}
 
+		var curTLSGen uint64
+		if p.cfg.TLSProvider != nil {
+			if _, gen, err := p.cfg.TLSProvider(); err == nil {
+				curTLSGen = gen
+			}
+		}
+
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
@@ -81,7 +98,9 @@ func (p *connPool) acquire(ctx context.Context) (*pooledConn, error) {
 			last := len(p.idle) - 1
 			pc := p.idle[last]
 			p.idle = p.idle[:last]
-			if p.cfg.IdleTimeout > 0 && time.Since(pc.lastUsed) > p.cfg.IdleTimeout {
+			expired := p.cfg.IdleTimeout > 0 && time.Since(pc.lastUsed) > p.cfg.IdleTimeout
+			staleTLS := p.cfg.TLSProvider != nil && pc.tlsGen != curTLSGen
+			if expired || staleTLS {
 				p.open--
 				p.broadcastLocked()
 				p.mu.Unlock()
@@ -136,10 +155,40 @@ func (p *connPool) dial(ctx context.Context) (*pooledConn, error) {
 		}
 		return nil, fmt.Errorf("dial %s: %w", p.address, err)
 	}
+
+	var tlsGen uint64
+	if p.cfg.TLSProvider != nil {
+		tlsCfg, gen, err := p.cfg.TLSProvider()
+		if err != nil {
+			_ = conn.Close()
+			if p.onConnectError != nil {
+				p.onConnectError()
+			}
+			return nil, fmt.Errorf("tls config %s: %w", p.address, err)
+		}
+		cloned := tlsCfg.Clone()
+		if cloned.MinVersion == 0 {
+			cloned.MinVersion = tls.VersionTLS12
+		}
+		if cloned.ServerName == "" {
+			cloned.ServerName = p.cfg.ServerName
+		}
+		tlsConn := tls.Client(conn, cloned)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			if p.onConnectError != nil {
+				p.onConnectError()
+			}
+			return nil, fmt.Errorf("tls handshake %s: %w", p.address, err)
+		}
+		conn = tlsConn
+		tlsGen = gen
+	}
+
 	if p.onConnect != nil {
 		p.onConnect()
 	}
-	return &pooledConn{conn: conn, reader: bufio.NewReader(conn)}, nil
+	return &pooledConn{conn: conn, reader: bufio.NewReader(conn), tlsGen: tlsGen}, nil
 }
 
 func (p *connPool) release(pc *pooledConn, reusable bool) {
@@ -201,13 +250,20 @@ func (p *connPool) roundTrip(ctx context.Context, req *nethttp.Request) (*nethtt
 		}
 		return nil, err
 	}
-	body, err := io.ReadAll(resp.Body)
+	maxResp := p.cfg.MaxResponseBytes
+	if maxResp <= 0 {
+		maxResp = defaultMaxResponseBytes
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxResp)+1))
 	_ = resp.Body.Close()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, err
+	}
+	if len(body) > maxResp {
+		return nil, fmt.Errorf("upstream response exceeds max_response_bytes (%d)", maxResp)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
@@ -243,9 +299,12 @@ type hostStats struct {
 
 // Host is one upstream endpoint.
 type Host struct {
-	Address  string
-	Weight   uint32
-	Metadata map[string]string
+	Address      string
+	OriginalHost string
+	Port         uint32
+	Authority    string
+	Weight       uint32
+	Metadata     map[string]string
 
 	healthy atomic.Bool
 	active  atomic.Int64
@@ -254,15 +313,28 @@ type Host struct {
 	stats *hostStats
 }
 
-func newHost(address string, weight uint32, metadata map[string]string, poolCfg PoolConfig, scope *stats.Scope) *Host {
+func newHost(address, originalHost string, port uint32, weight uint32, metadata map[string]string, poolCfg PoolConfig, scope *stats.Scope) *Host {
 	if weight == 0 {
 		weight = 1
 	}
+	if originalHost == "" {
+		originalHost = address
+	}
+	authority := originalHost
+	if port > 0 && port != 80 && port != 443 {
+		authority = net.JoinHostPort(originalHost, fmt.Sprintf("%d", port))
+	}
+	if poolCfg.ServerName == "" {
+		poolCfg.ServerName = originalHost
+	}
 	h := &Host{
-		Address:  address,
-		Weight:   weight,
-		Metadata: metadata,
-		pool:     newConnPool(address, poolCfg),
+		Address:      address,
+		OriginalHost: originalHost,
+		Port:         port,
+		Authority:    authority,
+		Weight:       weight,
+		Metadata:     metadata,
+		pool:         newConnPool(address, poolCfg),
 		stats: &hostStats{
 			cxTotal:       scope.Counter("upstream_cx_total"),
 			cxConnectFail: scope.Counter("upstream_cx_connect_fail"),

@@ -1,6 +1,8 @@
 package network
 
 import (
+	"context"
+
 	"go-voy/pkg/buffer"
 )
 
@@ -19,6 +21,8 @@ const (
 // FilterCallbacks lets a filter interact with the owning connection.
 type FilterCallbacks interface {
 	Connection() Connection
+	// Context returns a context canceled when the downstream connection closes.
+	Context() context.Context
 	// Write sends bytes through the write filter chain and then the socket.
 	Write(data []byte) error
 	Close() error

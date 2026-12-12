@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go-voy/pkg/config"
+	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 )
 
@@ -25,6 +26,7 @@ type Manager struct {
 	static   map[string]struct{}
 	retiring map[*Cluster]struct{}
 	scope    *stats.Scope
+	secrets  *secret.Store
 
 	retireGrace   time.Duration
 	retireMaxWait time.Duration
@@ -47,6 +49,20 @@ func NewManager(root *stats.Scope) *Manager {
 	}
 }
 
+// SetSecretStore attaches the shared SDS secret store used for upstream TLS.
+func (m *Manager) SetSecretStore(s *secret.Store) {
+	m.mu.Lock()
+	m.secrets = s
+	m.mu.Unlock()
+}
+
+func (m *Manager) secretStore() *secret.Store {
+	m.mu.RLock()
+	s := m.secrets
+	m.mu.RUnlock()
+	return s
+}
+
 // SetRetireTiming overrides the grace period and max drain wait for retiring
 // replaced or removed clusters. Intended for tests.
 func (m *Manager) SetRetireTiming(grace, maxWait time.Duration) {
@@ -66,7 +82,7 @@ func (m *Manager) AddStatic(cfg config.Cluster) error {
 	}
 	m.mu.Unlock()
 
-	cluster, err := NewCluster(cfg, m.scope)
+	cluster, err := NewClusterWithSecrets(cfg, m.scope, m.secretStore())
 	if err != nil {
 		return err
 	}
@@ -82,7 +98,7 @@ func (m *Manager) AddStatic(cfg config.Cluster) error {
 // cluster enters retiring and is closed after its grace period and in-flight
 // requests complete.
 func (m *Manager) AddOrUpdate(cfg config.Cluster) error {
-	cluster, err := NewCluster(cfg, m.scope)
+	cluster, err := NewClusterWithSecrets(cfg, m.scope, m.secretStore())
 	if err != nil {
 		return err
 	}
@@ -139,7 +155,7 @@ func (m *Manager) SyncDynamic(cfgs []config.Cluster) error {
 			next[cfg.Name] = existing
 			continue
 		}
-		c, err := NewCluster(cfg, m.scope)
+		c, err := NewClusterWithSecrets(cfg, m.scope, m.secretStore())
 		if err != nil {
 			for _, b := range built {
 				b.Close()

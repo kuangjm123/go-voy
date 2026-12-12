@@ -88,11 +88,14 @@ func (b *Bootstrap) ApplyDefaults() {
 // Validate performs structural validation. Extension specific validation is
 // done by the server while constructing factories.
 func (b *Bootstrap) Validate() error {
-	if len(b.StaticResources.Listeners) == 0 && b.DynamicResources.LDSConfig == nil {
-		return fmt.Errorf("bootstrap has no listeners and no LDS config")
+	if len(b.StaticResources.Listeners) == 0 {
+		return fmt.Errorf("bootstrap has no static listeners")
 	}
 
 	if err := validateIstio(b); err != nil {
+		return err
+	}
+	if err := validateAIGateway(b); err != nil {
 		return err
 	}
 
@@ -201,12 +204,40 @@ func validateIstio(b *Bootstrap) error {
 	}
 	for i, rt := range adsCfg.RequiredTypes {
 		switch strings.ToUpper(rt) {
-		case "CDS", "RDS",
+		case "CDS", "RDS", "SDS",
+			"TEAM_MEMBER", "VIRTUAL_KEY", "PROVIDER_POOL", "FALLBACK", "RATE_LIMIT", "QUOTA",
 			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.CLUSTER.V3.CLUSTER",
-			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.ROUTE.V3.ROUTECONFIGURATION":
+			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.ROUTE.V3.ROUTECONFIGURATION",
+			"TYPE.GOOGLEAPIS.COM/ENVOY.EXTENSIONS.TRANSPORT_SOCKETS.TLS.V3.SECRET",
+			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.TEAMMEMBERCONFIG",
+			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.VIRTUALKEYCONFIG",
+			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.PROVIDERPOOL",
+			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.FALLBACKPOLICY",
+			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.RATELIMITPOLICY",
+			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.QUOTAPOLICY":
 		default:
 			return fmt.Errorf("istio.ads: required_types[%d]: unsupported type %q", i, rt)
 		}
+	}
+	return nil
+}
+
+func validateAIGateway(b *Bootstrap) error {
+	if b.AIGateway == nil || b.AIGateway.PolicyStore == nil || b.AIGateway.PolicyStore.Redis == nil {
+		return nil
+	}
+	r := b.AIGateway.PolicyStore.Redis
+	if r.Address == "" {
+		return fmt.Errorf("ai_gateway.policy_store.redis: address is required")
+	}
+	if _, _, err := net.SplitHostPort(r.Address); err != nil {
+		return fmt.Errorf("ai_gateway.policy_store.redis: invalid address %q: %w", r.Address, err)
+	}
+	if r.DB < 0 {
+		return fmt.Errorf("ai_gateway.policy_store.redis: db must be >= 0")
+	}
+	if r.OperationTimeout < 0 {
+		return fmt.Errorf("ai_gateway.policy_store.redis: operation_timeout must be >= 0")
 	}
 	return nil
 }

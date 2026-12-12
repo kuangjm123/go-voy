@@ -4,6 +4,7 @@ package decode
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -12,10 +13,15 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/structpb"
 
+	aigwv1 "go-voy/api/aigw/v1"
 	"go-voy/pkg/config"
 )
 
@@ -68,6 +74,31 @@ func Cluster(msg proto.Message) (config.Cluster, error) {
 		}
 	}
 
+	tlsCfg, err := decodeTransportSocket(c.GetTransportSocket())
+	if err != nil {
+		return config.Cluster{}, fmt.Errorf("cds cluster %q: %w", c.GetName(), err)
+	}
+
+	providerMeta, err := decodeProviderClusterMeta(c.GetMetadata())
+	if err != nil {
+		return config.Cluster{}, fmt.Errorf("cds cluster %q: %w", c.GetName(), err)
+	}
+	if providerMeta != nil {
+		u, err := url.Parse(providerMeta.BaseURL)
+		if err != nil {
+			return config.Cluster{}, fmt.Errorf("cds cluster %q: base_url: %w", c.GetName(), err)
+		}
+		if tlsCfg == nil {
+			tlsCfg = &config.UpstreamTLSConfig{
+				Enabled:        true,
+				UseSystemRoots: true,
+				SNI:            u.Hostname(),
+			}
+		} else if tlsCfg.SNI == "" {
+			tlsCfg.SNI = u.Hostname()
+		}
+	}
+
 	return config.Cluster{
 		Name:                     c.GetName(),
 		Type:                     clusterType,
@@ -78,6 +109,94 @@ func Cluster(msg proto.Message) (config.Cluster, error) {
 		MaxRequestsPerConnection: int(c.GetMaxRequestsPerConnection().GetValue()),
 		MaxConnections:           maxConns,
 		IdleTimeout:              config.Duration(60 * time.Second),
+		TLS:                      tlsCfg,
+		Provider:                 providerMeta,
+	}, nil
+}
+
+func decodeTransportSocket(ts *corev3.TransportSocket) (*config.UpstreamTLSConfig, error) {
+	if ts == nil {
+		return nil, nil
+	}
+	if ts.GetName() != "" && ts.GetName() != "envoy.transport_sockets.tls" {
+		return nil, fmt.Errorf("unsupported transport_socket %q", ts.GetName())
+	}
+	tc, ok := ts.GetConfigType().(*corev3.TransportSocket_TypedConfig)
+	if !ok || tc.TypedConfig == nil {
+		return nil, fmt.Errorf("transport_socket typed_config is required")
+	}
+	var utc tlsv3.UpstreamTlsContext
+	if err := anypb.UnmarshalTo(tc.TypedConfig, &utc, proto.UnmarshalOptions{}); err != nil {
+		return nil, fmt.Errorf("decode UpstreamTlsContext: %w", err)
+	}
+	out := &config.UpstreamTLSConfig{
+		Enabled:        true,
+		SNI:            utc.GetSni(),
+		UseSystemRoots: true,
+	}
+	if common := utc.GetCommonTlsContext(); common != nil {
+		certs := common.GetTlsCertificateSdsSecretConfigs()
+		if len(certs) > 1 {
+			return nil, fmt.Errorf("at most one tls_certificate_sds_secret_config is supported")
+		}
+		if len(certs) == 1 {
+			if certs[0].GetName() == "" {
+				return nil, fmt.Errorf("tls_certificate_sds_secret_config.name is required")
+			}
+			out.ClientCertificateSecret = certs[0].GetName()
+		}
+		switch vc := common.GetValidationContextType().(type) {
+		case *tlsv3.CommonTlsContext_ValidationContextSdsSecretConfig:
+			if vc.ValidationContextSdsSecretConfig != nil && vc.ValidationContextSdsSecretConfig.GetName() != "" {
+				out.ValidationContextSecret = vc.ValidationContextSdsSecretConfig.GetName()
+				out.UseSystemRoots = false
+			}
+		case *tlsv3.CommonTlsContext_CombinedValidationContext:
+			if vc.CombinedValidationContext != nil && vc.CombinedValidationContext.GetValidationContextSdsSecretConfig() != nil {
+				name := vc.CombinedValidationContext.GetValidationContextSdsSecretConfig().GetName()
+				if name != "" {
+					out.ValidationContextSecret = name
+					out.UseSystemRoots = false
+				}
+			}
+		case nil:
+		default:
+			return nil, fmt.Errorf("unsupported validation_context_type %T", vc)
+		}
+	}
+	return out, nil
+}
+
+func decodeProviderClusterMeta(md *corev3.Metadata) (*config.ProviderClusterMeta, error) {
+	if md == nil {
+		return nil, nil
+	}
+	st, ok := md.GetFilterMetadata()["go_voy.aigw"]
+	if !ok || st == nil {
+		return nil, nil
+	}
+	return ProviderClusterStruct(st)
+}
+
+// ProviderClusterStruct decodes and validates the go_voy.aigw structpb payload
+// attached to CDS Cluster.metadata.filter_metadata["go_voy.aigw"].
+func ProviderClusterStruct(st *structpb.Struct) (*config.ProviderClusterMeta, error) {
+	raw, err := st.MarshalJSON()
+	if err != nil {
+		return nil, fmt.Errorf("marshal go_voy.aigw metadata: %w", err)
+	}
+	var pb aigwv1.ProviderClusterConfig
+	if err := protojson.Unmarshal(raw, &pb); err != nil {
+		return nil, fmt.Errorf("decode ProviderClusterConfig: %w", err)
+	}
+	if err := aigwv1.ValidateProviderClusterConfig(&pb); err != nil {
+		return nil, err
+	}
+	return &config.ProviderClusterMeta{
+		Provider:          pb.GetProvider(),
+		BaseURL:           pb.GetBaseUrl(),
+		APIStyle:          pb.GetApiStyle().String(),
+		SupportsStreaming: pb.GetSupportsStreaming(),
 	}, nil
 }
 
@@ -304,7 +423,14 @@ func decodeRoute(r *routev3.Route) (config.Route, error) {
 	if !ok || actionWrap.Route == nil {
 		return config.Route{}, fmt.Errorf("only route action is supported (got %T)", r.GetAction())
 	}
-	action, err := decodeRouteAction(actionWrap.Route, r)
+	var aiCfg *config.AIRouteConfig
+	if raw, ok := r.GetTypedPerFilterConfig()["go_voy.filters.http.aigw"]; ok && raw != nil {
+		aiCfg, err = AiRouteConfigAny(raw)
+		if err != nil {
+			return config.Route{}, fmt.Errorf("typed_per_filter_config[go_voy.filters.http.aigw]: %w", err)
+		}
+	}
+	action, err := decodeRouteAction(actionWrap.Route, r, aiCfg)
 	if err != nil {
 		return config.Route{}, fmt.Errorf("route: %w", err)
 	}
@@ -411,10 +537,20 @@ func decodeStringMatcher(sm *matcherv3.StringMatcher, out *config.HeaderMatcher)
 	return nil
 }
 
-func decodeRouteAction(ra *routev3.RouteAction, parent *routev3.Route) (config.RouteAction, error) {
-	cs, ok := ra.GetClusterSpecifier().(*routev3.RouteAction_Cluster)
-	if !ok || cs.Cluster == "" {
+func decodeRouteAction(ra *routev3.RouteAction, parent *routev3.Route, aiCfg *config.AIRouteConfig) (config.RouteAction, error) {
+	var clusterName string
+	switch cs := ra.GetClusterSpecifier().(type) {
+	case *routev3.RouteAction_Cluster:
+		clusterName = cs.Cluster
+	case nil:
+		if aiCfg == nil {
+			return config.RouteAction{}, fmt.Errorf("cluster is required (got <nil>)")
+		}
+	default:
 		return config.RouteAction{}, fmt.Errorf("cluster is required (got %T)", ra.GetClusterSpecifier())
+	}
+	if clusterName == "" && aiCfg == nil {
+		return config.RouteAction{}, fmt.Errorf("cluster is required")
 	}
 	timeout, err := decodeDuration(ra.GetTimeout(), 0, "timeout")
 	if err != nil {
@@ -444,9 +580,10 @@ func decodeRouteAction(ra *routev3.RouteAction, parent *routev3.Route) (config.R
 	}
 
 	return config.RouteAction{
-		Cluster:                 cs.Cluster,
+		Cluster:                 clusterName,
 		Timeout:                 config.Duration(timeout),
 		RetryPolicy:             retry,
+		AI:                      aiCfg,
 		PrefixRewrite:           ra.GetPrefixRewrite(),
 		HostRewrite:             hostRewrite,
 		RequestHeadersToAdd:     reqAdd,

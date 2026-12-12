@@ -1,0 +1,72 @@
+package aigw
+
+import (
+	"net/http"
+	"time"
+)
+
+// RequestContextKey is the fixed StreamContext.Metadata key holding *RequestContext.
+const RequestContextKey = "go_voy.aigw.request_context"
+
+// AttemptRecord records the outcome of one upstream attempt without ever storing
+// raw credential material.
+type AttemptRecord struct {
+	Attempt      int
+	Provider     string
+	Cluster      string
+	Pool         string
+	Target       string
+	CredentialID string // SDS secret name, never the secret bytes
+	StatusCode   int
+	Latency      time.Duration
+	Error        string
+	Billable     bool
+}
+
+// AttemptCandidate is one pre-planned upstream target for a downstream request.
+type AttemptCandidate struct {
+	Pool              string
+	Target            string
+	Cluster           string
+	Provider          string
+	BaseURL           string
+	APIStyle          string
+	CredentialSecret  string
+	UpstreamModel     string
+	SupportsStreaming bool
+}
+
+// RequestContext carries strongly-typed AI Gateway state for a single request.
+type RequestContext struct {
+	Snapshot          *RuntimeSnapshot
+	Identity          *RequestIdentity
+	VirtualKey        *VirtualKey
+	RouteName         string
+	RequestedModel    string
+	StreamRequested   bool
+	PrimaryPool       string
+	FallbackPolicy    *FallbackPolicy
+	Plan              []AttemptCandidate
+	AllowRetryPost    bool
+	IdempotencyKey    string
+	ReservationID     string
+	EstimatedTokens   int64
+	Usage             Usage
+	SoftLimitBreached bool
+	FinalizeState     string
+	ConfigGeneration  uint64
+	FallbackReason    string
+	Attempts          []AttemptRecord
+
+	// Executor is invoked by the router when present in Metadata.
+	Executor AttemptExecutor
+}
+
+// AttemptExecutor executes an AI Attempt Plan inside the router.
+type AttemptExecutor interface {
+	BuildRequest(candidate AttemptCandidate, attempt int, idempotencyKey string, hostAuthority string) (*http.Request, error)
+	ShouldCooldown(candidate AttemptCandidate, statusCode int) (bool, time.Duration, CooldownScope)
+	RecordCooldown(candidate AttemptCandidate, upstreamModel string, scope CooldownScope, d time.Duration)
+	RecordAttemptResult(provider string, statusCode int, err error)
+	RecordFallback(fromProvider, toProvider, reason string)
+}

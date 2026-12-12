@@ -18,8 +18,10 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"go-voy/pkg/aigw"
 	"go-voy/pkg/config"
 	"go-voy/pkg/router"
+	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 	"go-voy/pkg/upstream"
 	"go-voy/pkg/xds"
@@ -29,12 +31,15 @@ import (
 
 // Options configures the Istio/ADS module.
 type Options struct {
-	Node         config.Node
-	ADS          *config.ADSConfig
-	Clusters     *upstream.Manager
-	RouteHandles map[string]*router.ProviderHandle
-	Registry     *stats.Registry
-	DialOptions  []grpc.DialOption
+	Node              config.Node
+	ADS               *config.ADSConfig
+	Clusters          *upstream.Manager
+	RouteHandles      map[string]*router.ProviderHandle
+	Secrets           *secret.Store
+	AIGW              *aigw.SnapshotStore
+	EnableM3Resources bool
+	Registry          *stats.Registry
+	DialOptions       []grpc.DialOption
 }
 
 // Status is the admin-facing snapshot of ADS subscriptions and coordinator
@@ -93,8 +98,56 @@ func New(opts Options) (*Module, error) {
 			Required: requiredSet[xds.RouteType],
 		})
 	}
+	if opts.Secrets != nil || requiredSet[xds.SecretType] {
+		subs = append(subs, ads.Subscription{
+			TypeURL:  xds.SecretType,
+			Names:    []string{"__none__"}, // replaced dynamically via SetResourceNames as CDS/Pool references arrive
+			Required: requiredSet[xds.SecretType],
+		})
+	}
+	if opts.AIGW != nil || requiredSet[xds.ProviderPoolType] {
+		subs = append(subs, ads.Subscription{
+			TypeURL:  xds.ProviderPoolType,
+			Required: requiredSet[xds.ProviderPoolType],
+		})
+	}
+	if opts.AIGW != nil || requiredSet[xds.FallbackPolicyType] {
+		subs = append(subs, ads.Subscription{
+			TypeURL:  xds.FallbackPolicyType,
+			Required: requiredSet[xds.FallbackPolicyType],
+		})
+	}
+	if opts.EnableM3Resources || requiredSet[xds.TeamMemberType] {
+		subs = append(subs, ads.Subscription{
+			TypeURL:  xds.TeamMemberType,
+			Required: requiredSet[xds.TeamMemberType],
+		})
+	}
+	if opts.EnableM3Resources || requiredSet[xds.VirtualKeyType] {
+		subs = append(subs, ads.Subscription{
+			TypeURL:  xds.VirtualKeyType,
+			Required: requiredSet[xds.VirtualKeyType],
+		})
+	}
+	if opts.EnableM3Resources || requiredSet[xds.RateLimitPolicyType] {
+		subs = append(subs, ads.Subscription{
+			TypeURL:  xds.RateLimitPolicyType,
+			Required: requiredSet[xds.RateLimitPolicyType],
+		})
+	}
+	if opts.EnableM3Resources || requiredSet[xds.QuotaPolicyType] {
+		subs = append(subs, ads.Subscription{
+			TypeURL:  xds.QuotaPolicyType,
+			Required: requiredSet[xds.QuotaPolicyType],
+		})
+	}
 
-	coord := coordinator.New(opts.Clusters, opts.RouteHandles, nil)
+	coord := coordinator.NewWithOptions(coordinator.Options{
+		Clusters:     opts.Clusters,
+		RouteHandles: opts.RouteHandles,
+		Secrets:      opts.Secrets,
+		AIGW:         opts.AIGW,
+	})
 	client, err := ads.New(ads.Config{
 		Node: &corev3.Node{
 			Id:      opts.Node.ID,
@@ -115,6 +168,14 @@ func New(opts Options) (*Module, error) {
 		return nil, err
 	}
 	coord.SetWarmingObserver(client.SetWarming)
+	if opts.Secrets != nil || requiredSet[xds.SecretType] {
+		coord.SetSecretNamesObserver(func(names []string) error {
+			if len(names) == 0 {
+				return client.SetResourceNames(xds.SecretType, []string{"__none__"})
+			}
+			return client.SetResourceNames(xds.SecretType, names)
+		})
+	}
 
 	return &Module{
 		client: client,
@@ -200,6 +261,20 @@ func resolveRequiredTypes(raw []string, hasRDS bool) (map[xds.TypeURL]bool, []xd
 				return nil, nil, fmt.Errorf("istio.ads: RDS listed in required_types, but no listener configures rds")
 			}
 			add(xds.RouteType)
+		case "SDS", strings.ToUpper(string(xds.SecretType)):
+			add(xds.SecretType)
+		case "PROVIDER_POOL", strings.ToUpper(string(xds.ProviderPoolType)):
+			add(xds.ProviderPoolType)
+		case "FALLBACK", strings.ToUpper(string(xds.FallbackPolicyType)):
+			add(xds.FallbackPolicyType)
+		case "TEAM_MEMBER", strings.ToUpper(string(xds.TeamMemberType)):
+			add(xds.TeamMemberType)
+		case "VIRTUAL_KEY", strings.ToUpper(string(xds.VirtualKeyType)):
+			add(xds.VirtualKeyType)
+		case "RATE_LIMIT", strings.ToUpper(string(xds.RateLimitPolicyType)):
+			add(xds.RateLimitPolicyType)
+		case "QUOTA", strings.ToUpper(string(xds.QuotaPolicyType)):
+			add(xds.QuotaPolicyType)
 		default:
 			return nil, nil, fmt.Errorf("istio.ads: unsupported required_type %q", entry)
 		}

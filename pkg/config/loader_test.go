@@ -177,9 +177,31 @@ static_resources:
 }
 
 func TestLoadExampleConfigs(t *testing.T) {
-	for _, rel := range []string{"../../configs/bootstrap.yaml", "../../configs/ads-bootstrap.yaml", "../../configs/tcp-proxy.yaml"} {
+	for _, rel := range []string{"../../configs/bootstrap.yaml", "../../configs/ads-bootstrap.yaml", "../../configs/tcp-proxy.yaml", "../../configs/aigw-m2-bootstrap.yaml", "../../configs/aigw-m3-bootstrap.yaml"} {
 		if _, err := Load(rel); err != nil {
 			t.Fatalf("Load(%s): %v", rel, err)
 		}
+	}
+}
+
+func TestBootstrapRedacted(t *testing.T) {
+	cfg := &Bootstrap{
+		Istio: IstioConfig{
+			ADS: &ADSConfig{
+				Address: "127.0.0.1:18010",
+				TLS: &ADSTLSConfig{
+					CAFile:   "/etc/govoy/ca.pem",
+					CertFile: "/etc/govoy/cert.pem",
+					KeyFile:  "/etc/govoy/key.pem",
+				},
+			},
+		},
+	}
+	redacted := cfg.Redacted()
+	if redacted.Istio.ADS.TLS.KeyFile != "[REDACTED]" {
+		t.Fatalf("redacted KeyFile = %q, want [REDACTED]", redacted.Istio.ADS.TLS.KeyFile)
+	}
+	if cfg.Istio.ADS.TLS.KeyFile != "/etc/govoy/key.pem" {
+		t.Fatalf("original KeyFile mutated: %q", cfg.Istio.ADS.TLS.KeyFile)
 	}
 }

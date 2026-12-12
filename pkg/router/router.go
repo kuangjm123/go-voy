@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"go-voy/pkg/aigw"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/stats"
 	"go-voy/pkg/upstream"
@@ -126,6 +127,12 @@ func (f *filter) forward(ctx *voyhttp.StreamContext) {
 		f.localReply(ctx, 404, "no route match")
 		return
 	}
+	if raw, ok := ctx.Metadata[aigw.RequestContextKey]; ok {
+		if aiCtx, ok := raw.(*aigw.RequestContext); ok && aiCtx != nil {
+			f.forwardAI(ctx, aiCtx)
+			return
+		}
+	}
 
 	cluster := f.cm.Get(f.route.Cluster)
 	if cluster == nil {
@@ -139,7 +146,8 @@ func (f *filter) forward(ctx *voyhttp.StreamContext) {
 	if timeout <= 0 {
 		timeout = f.defaultTimeout
 	}
-	baseCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	reqCtx := ctx.RequestContext()
+	baseCtx, cancel := context.WithTimeout(reqCtx, timeout)
 	defer cancel()
 
 	retry := f.route.RetryPolicy
@@ -154,10 +162,16 @@ func (f *filter) forward(ctx *voyhttp.StreamContext) {
 
 	var lastErr error
 	var lastStatus int
+	attempts := 0
 	start := time.Now()
 	f.stats.upstreamRqTotal.Inc()
 
 	for attempt := 1; attempt <= maxRetries+1; attempt++ {
+		if baseCtx.Err() != nil {
+			lastErr = baseCtx.Err()
+			break
+		}
+		attempts = attempt
 		if attempt > 1 {
 			f.stats.upstreamRqRetry.Inc()
 		}
@@ -185,6 +199,9 @@ func (f *filter) forward(ctx *voyhttp.StreamContext) {
 		cancelAttempt()
 		if err != nil {
 			lastErr = err
+			if baseCtx.Err() != nil {
+				break
+			}
 			if attempt <= maxRetries && retrySet.connectFailure {
 				continue
 			}
@@ -195,6 +212,9 @@ func (f *filter) forward(ctx *voyhttp.StreamContext) {
 		_ = resp.Body.Close()
 		if err != nil {
 			lastErr = err
+			if baseCtx.Err() != nil {
+				break
+			}
 			if attempt <= maxRetries && retrySet.reset {
 				continue
 			}
@@ -221,11 +241,14 @@ func (f *filter) forward(ctx *voyhttp.StreamContext) {
 	f.stats.upstreamRqError.Inc()
 	f.stats.upstreamRqTime.Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 	if ctx.StreamInfo != nil {
-		ctx.StreamInfo.Attempts = maxRetries + 1
+		ctx.StreamInfo.Attempts = attempts
 	}
 	code := 502
 	reason := "upstream connect error"
-	if errors.Is(lastErr, context.DeadlineExceeded) || errors.Is(lastErr, os.ErrDeadlineExceeded) || errors.Is(baseCtx.Err(), context.DeadlineExceeded) {
+	if errors.Is(reqCtx.Err(), context.Canceled) || errors.Is(lastErr, context.Canceled) {
+		code = 499
+		reason = "downstream request canceled"
+	} else if errors.Is(lastErr, context.DeadlineExceeded) || errors.Is(lastErr, os.ErrDeadlineExceeded) || errors.Is(baseCtx.Err(), context.DeadlineExceeded) {
 		code = 504
 		reason = "upstream request timeout"
 	} else if lastStatus >= 500 {
@@ -233,6 +256,321 @@ func (f *filter) forward(ctx *voyhttp.StreamContext) {
 		reason = fmt.Sprintf("upstream_%d", lastStatus)
 	}
 	f.localReply(ctx, code, reason)
+}
+
+func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContext) {
+	if aiCtx.Executor == nil || len(aiCtx.Plan) == 0 {
+		f.localReply(ctx, 503, "no eligible ai provider target")
+		return
+	}
+
+	timeout := f.route.Timeout.Std()
+	if aiCtx.FallbackPolicy != nil && aiCtx.FallbackPolicy.TotalTimeout > 0 {
+		timeout = aiCtx.FallbackPolicy.TotalTimeout
+	}
+	if timeout <= 0 {
+		timeout = f.defaultTimeout
+	}
+
+	reqCtx := ctx.RequestContext()
+	baseCtx, cancel := context.WithTimeout(reqCtx, timeout)
+	defer cancel()
+
+	var perTry time.Duration
+	if aiCtx.FallbackPolicy != nil {
+		perTry = aiCtx.FallbackPolicy.PerTryTimeout
+	}
+
+	var (
+		lastErr     error
+		lastResp    *nethttp.Response
+		lastBody    []byte
+		lastHost    *upstream.Host
+		lastCluster *upstream.Cluster
+		lastLatency time.Duration
+	)
+	attempts := 0
+	start := time.Now()
+	f.stats.upstreamRqTotal.Inc()
+
+	for i, cand := range aiCtx.Plan {
+		if baseCtx.Err() != nil {
+			lastErr = baseCtx.Err()
+			break
+		}
+		attempt := i + 1
+		attempts = attempt
+		if attempt > 1 {
+			f.stats.upstreamRqRetry.Inc()
+		}
+
+		cluster := f.cm.Get(cand.Cluster)
+		if cluster == nil {
+			lastErr = fmt.Errorf("no cluster %s", cand.Cluster)
+			aiCtx.Attempts = append(aiCtx.Attempts, aigw.AttemptRecord{
+				Attempt:      attempt,
+				Provider:     cand.Provider,
+				Cluster:      cand.Cluster,
+				Pool:         cand.Pool,
+				Target:       cand.Target,
+				CredentialID: cand.CredentialSecret,
+				Error:        "cluster_unavailable",
+			})
+			aiCtx.Executor.RecordAttemptResult(cand.Provider, 0, lastErr)
+			if !aiCanFallbackOnError(aiCtx, attempt, false, false, true) || i == len(aiCtx.Plan)-1 {
+				break
+			}
+			next := aiCtx.Plan[i+1]
+			aiCtx.FallbackReason = "cluster_unavailable"
+			aiCtx.Executor.RecordFallback(cand.Provider, next.Provider, aiCtx.FallbackReason)
+			continue
+		}
+
+		host, resp, body, latency, err := f.runOneAIAttempt(baseCtx, perTry, cluster, cand, aiCtx, attempt)
+		if err != nil {
+			lastErr = err
+			isTimeout := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
+			isCanceled := errors.Is(reqCtx.Err(), context.Canceled) || errors.Is(err, context.Canceled)
+			isReset := resp != nil
+			aiCtx.Attempts = append(aiCtx.Attempts, aigw.AttemptRecord{
+				Attempt:      attempt,
+				Provider:     cand.Provider,
+				Cluster:      cand.Cluster,
+				Pool:         cand.Pool,
+				Target:       cand.Target,
+				CredentialID: cand.CredentialSecret,
+				Latency:      latency,
+				Error:        sanitizeAIError(err),
+				Billable:     isTimeout || isReset,
+			})
+			aiCtx.Executor.RecordAttemptResult(cand.Provider, 0, err)
+			if isCanceled || baseCtx.Err() != nil || i == len(aiCtx.Plan)-1 {
+				break
+			}
+			if !aiCanFallbackOnError(aiCtx, attempt, isTimeout, isReset, !isTimeout && !isReset) {
+				break
+			}
+			next := aiCtx.Plan[i+1]
+			reason := "connect_failure"
+			if isTimeout {
+				reason = "timeout"
+			} else if isReset {
+				reason = "reset"
+			}
+			aiCtx.FallbackReason = reason
+			aiCtx.Executor.RecordFallback(cand.Provider, next.Provider, reason)
+			continue
+		}
+
+		aiCtx.Attempts = append(aiCtx.Attempts, aigw.AttemptRecord{
+			Attempt:      attempt,
+			Provider:     cand.Provider,
+			Cluster:      cand.Cluster,
+			Pool:         cand.Pool,
+			Target:       cand.Target,
+			CredentialID: cand.CredentialSecret,
+			StatusCode:   resp.StatusCode,
+			Latency:      latency,
+			Billable:     resp.StatusCode >= 200 && resp.StatusCode < 300,
+		})
+		aiCtx.Executor.RecordAttemptResult(cand.Provider, resp.StatusCode, nil)
+
+		if cool, d, scope := aiCtx.Executor.ShouldCooldown(cand, resp.StatusCode); cool {
+			aiCtx.Executor.RecordCooldown(cand, cand.UpstreamModel, scope, d)
+		}
+
+		lastResp = resp
+		lastBody = body
+		lastHost = host
+		lastCluster = cluster
+		lastLatency = latency
+
+		if i < len(aiCtx.Plan)-1 && aiCanFallbackOnStatus(aiCtx, ctx.Request.Method, resp.StatusCode) && baseCtx.Err() == nil {
+			reason := fmt.Sprintf("upstream_%d", resp.StatusCode)
+			aiCtx.FallbackReason = reason
+			aiCtx.Executor.RecordFallback(cand.Provider, aiCtx.Plan[i+1].Provider, reason)
+			if !waitRetryAfter(baseCtx, resp.Header.Get("Retry-After"), aiCtx.FallbackPolicy) {
+				break
+			}
+			continue
+		}
+
+		f.setResponse(ctx, resp, body, host, cluster, attempt, latency)
+		f.stats.upstreamRqTime.Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+		if resp.StatusCode >= 500 && ctx.StreamInfo != nil {
+			f.stats.upstreamRqError.Inc()
+			ctx.StreamInfo.FailureReason = fmt.Sprintf("upstream_%d", resp.StatusCode)
+		}
+		return
+	}
+
+	f.stats.upstreamRqTime.Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+	if lastResp != nil {
+		f.setResponse(ctx, lastResp, lastBody, lastHost, lastCluster, attempts, lastLatency)
+		if lastResp.StatusCode >= 500 || lastResp.StatusCode == 429 {
+			f.stats.upstreamRqError.Inc()
+			if ctx.StreamInfo != nil {
+				ctx.StreamInfo.FailureReason = fmt.Sprintf("upstream_%d", lastResp.StatusCode)
+			}
+		}
+		return
+	}
+
+	f.stats.upstreamRqError.Inc()
+	if ctx.StreamInfo != nil {
+		ctx.StreamInfo.Attempts = attempts
+	}
+	code := 502
+	reason := "upstream connect error"
+	if errors.Is(reqCtx.Err(), context.Canceled) || errors.Is(lastErr, context.Canceled) {
+		code = 499
+		reason = "downstream request canceled"
+	} else if errors.Is(lastErr, context.DeadlineExceeded) || errors.Is(lastErr, os.ErrDeadlineExceeded) || errors.Is(baseCtx.Err(), context.DeadlineExceeded) {
+		code = 504
+		reason = "upstream request timeout"
+	}
+	f.localReply(ctx, code, reason)
+}
+
+func (f *filter) runOneAIAttempt(
+	baseCtx context.Context,
+	perTry time.Duration,
+	cluster *upstream.Cluster,
+	cand aigw.AttemptCandidate,
+	aiCtx *aigw.RequestContext,
+	attempt int,
+) (*upstream.Host, *nethttp.Response, []byte, time.Duration, error) {
+	releaseCluster := cluster.BeginUse()
+	defer releaseCluster()
+
+	host := cluster.PickHost(&upstream.LBContext{Attempt: attempt})
+	if host == nil {
+		return nil, nil, nil, 0, fmt.Errorf("no healthy upstream in %s", cand.Cluster)
+	}
+
+	attemptCtx := baseCtx
+	cancelAttempt := func() {}
+	if perTry > 0 {
+		attemptCtx, cancelAttempt = context.WithTimeout(baseCtx, perTry)
+	}
+	defer cancelAttempt()
+
+	outreq, err := aiCtx.Executor.BuildRequest(cand, attempt, aiCtx.IdempotencyKey, host.Authority)
+	if err != nil {
+		return host, nil, nil, 0, err
+	}
+
+	attemptStart := time.Now()
+	resp, err := host.RoundTrip(attemptCtx, outreq)
+	if err != nil {
+		return host, nil, nil, time.Since(attemptStart), err
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return host, resp, nil, time.Since(attemptStart), err
+	}
+	return host, resp, body, time.Since(attemptStart), nil
+}
+
+func aiCanFallbackOnError(aiCtx *aigw.RequestContext, _ int, isTimeout, isReset, isConnect bool) bool {
+	fb := aiCtx.FallbackPolicy
+	if fb == nil {
+		return false
+	}
+	for _, tr := range fb.Triggers {
+		switch tr {
+		case aigw.TriggerTimeout:
+			if isTimeout {
+				return true
+			}
+		case aigw.TriggerReset:
+			if isReset {
+				return true
+			}
+		case aigw.TriggerConnectFailure:
+			if isConnect {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func aiCanFallbackOnStatus(aiCtx *aigw.RequestContext, method string, statusCode int) bool {
+	fb := aiCtx.FallbackPolicy
+	if fb == nil {
+		return false
+	}
+	if isNonIdempotentMethod(method) && !aiCtx.AllowRetryPost {
+		return false
+	}
+	for _, tr := range fb.Triggers {
+		if tr == aigw.TriggerRateLimited && statusCode == 429 {
+			return true
+		}
+		if tr == aigw.TriggerServerError {
+			for _, c := range fb.RetriableStatusCodes {
+				if c == statusCode {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isNonIdempotentMethod(method string) bool {
+	switch strings.ToUpper(method) {
+	case nethttp.MethodPost, nethttp.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func waitRetryAfter(ctx context.Context, header string, fb *aigw.FallbackPolicy) bool {
+	if fb == nil || !fb.RespectRetryAfter || header == "" {
+		return true
+	}
+	secs, err := strconv.Atoi(strings.TrimSpace(header))
+	if err != nil || secs <= 0 {
+		return true
+	}
+	wait := time.Duration(secs) * time.Second
+	if fb.MaxRetryAfter > 0 && wait > fb.MaxRetryAfter {
+		wait = fb.MaxRetryAfter
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		if wait > rem {
+			wait = rem
+		}
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func sanitizeAIError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return "timeout"
+	}
+	return "upstream_error"
 }
 
 func (f *filter) setResponse(ctx *voyhttp.StreamContext, resp *nethttp.Response, body []byte, host *upstream.Host, cluster *upstream.Cluster, attempts int, connectTime time.Duration) {

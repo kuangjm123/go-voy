@@ -1,21 +1,26 @@
-// Package coordinator stages decoded CDS and RDS resources, enforces
-// cross-resource dependency checks, drives warming and last-known-good
-// semantics, and atomically publishes updates into upstream.Manager and
-// router.ProviderHandle.
+// Package coordinator stages decoded CDS, RDS, SDS, ProviderPool, and
+// FallbackPolicy resources, enforces cross-resource dependency checks, drives
+// warming and last-known-good semantics, and atomically publishes updates into
+// upstream.Manager, secret.Store, aigw.SnapshotStore, and router.ProviderHandle.
 package coordinator
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	"google.golang.org/protobuf/proto"
 
+	aigwv1 "go-voy/api/aigw/v1"
+	"go-voy/pkg/aigw"
 	"go-voy/pkg/config"
 	"go-voy/pkg/router"
+	"go-voy/pkg/secret"
 	"go-voy/pkg/upstream"
 	"go-voy/pkg/xds"
 	"go-voy/pkg/xds/ads"
@@ -25,55 +30,125 @@ import (
 // WarmingObserver is notified whenever a type's warming state changes.
 type WarmingObserver func(typeURL xds.TypeURL, warming bool)
 
-// Status is the admin-facing view of coordinator state.
-type Status struct {
-	ActiveGeneration uint64            `json:"active_generation"`
-	WarmingReasons   map[string]string `json:"warming_reasons,omitempty"`
-	LastErrors       map[string]string `json:"last_errors,omitempty"`
-	StagedClusters   []string          `json:"staged_clusters,omitempty"`
-	StagedRoutes     []string          `json:"staged_routes,omitempty"`
+// SecretNamesObserver is notified whenever the set of referenced SDS secret
+// names changes so the ADS client can update its dynamic SDS subscription.
+type SecretNamesObserver func(names []string) error
+
+// Options configures a Coordinator.
+type Options struct {
+	Clusters      *upstream.Manager
+	RouteHandles  map[string]*router.ProviderHandle
+	Secrets       *secret.Store
+	AIGW          *aigw.SnapshotStore
+	OnWarming     WarmingObserver
+	OnSecretNames SecretNamesObserver
 }
 
-// Coordinator implements ads.Applier for standard CDS and RDS resources.
+// Status is the admin-facing view of coordinator state.
+type Status struct {
+	ActiveGeneration uint64                 `json:"active_generation"`
+	WarmingReasons   map[string]string      `json:"warming_reasons,omitempty"`
+	LastErrors       map[string]string      `json:"last_errors,omitempty"`
+	StagedClusters   []string               `json:"staged_clusters,omitempty"`
+	StagedRoutes     []string               `json:"staged_routes,omitempty"`
+	StagedSecrets    []secret.RedactedEntry `json:"staged_secrets,omitempty"`
+	StagedPools      []string               `json:"staged_pools,omitempty"`
+	StagedFallbacks  []string               `json:"staged_fallbacks,omitempty"`
+}
+
+// Coordinator implements ads.Applier for CDS, RDS, SDS, ProviderPool, and FallbackPolicy.
 type Coordinator struct {
-	clusters     *upstream.Manager
-	routeHandles map[string]*router.ProviderHandle
-	onWarming    WarmingObserver
+	clusters      *upstream.Manager
+	routeHandles  map[string]*router.ProviderHandle
+	secrets       *secret.Store
+	aigwStore     *aigw.SnapshotStore
+	onWarming     WarmingObserver
+	onSecretNames SecretNamesObserver
 
 	mu               sync.RWMutex
 	activeGeneration uint64
 	cdsVersion       string
 	rdsVersion       string
-	stagedClusters   []string
-	stagedRoutes     map[string]*config.RouteConfig
-	warmingReasons   map[xds.TypeURL]string
-	lastErrors       map[xds.TypeURL]string
+	sdsVersion       string
+	poolVersion      string
+	fallbackVersion  string
+	tmVersion        string
+	vkVersion        string
+	rlVersion        string
+	quotaVersion     string
+
+	stagedClusters       []string
+	stagedClusterConfigs map[string]config.Cluster
+	stagedRoutes         map[string]*config.RouteConfig
+	stagedPools          map[string]*aigw.ProviderPool
+	stagedFallbacks      map[string]*aigw.FallbackPolicy
+	stagedTeamMembers    map[string]*aigw.TeamMember
+	stagedVirtualKeys    map[string]*aigw.VirtualKey // keyed by key_id
+	stagedRateLimits     map[string]*aigw.RateLimitPolicy
+	stagedQuotas         map[string]*aigw.QuotaPolicy
+	lastSecretNames      []string
+
+	warmingReasons map[xds.TypeURL]string
+	lastErrors     map[xds.TypeURL]string
 }
 
 // New creates a Coordinator wired to the shared upstream.Manager and a map of
 // route_config_name -> *router.ProviderHandle.
 func New(clusters *upstream.Manager, routeHandles map[string]*router.ProviderHandle, onWarming WarmingObserver) *Coordinator {
-	handles := make(map[string]*router.ProviderHandle, len(routeHandles))
-	for k, v := range routeHandles {
+	return NewWithOptions(Options{
+		Clusters:     clusters,
+		RouteHandles: routeHandles,
+		OnWarming:    onWarming,
+	})
+}
+
+// NewWithOptions creates a Coordinator with full M2 dependencies.
+func NewWithOptions(opts Options) *Coordinator {
+	handles := make(map[string]*router.ProviderHandle, len(opts.RouteHandles))
+	for k, v := range opts.RouteHandles {
 		handles[k] = v
 	}
 	return &Coordinator{
-		clusters:       clusters,
-		routeHandles:   handles,
-		onWarming:      onWarming,
-		stagedRoutes:   make(map[string]*config.RouteConfig),
-		warmingReasons: make(map[xds.TypeURL]string),
-		lastErrors:     make(map[xds.TypeURL]string),
+		clusters:             opts.Clusters,
+		routeHandles:         handles,
+		secrets:              opts.Secrets,
+		aigwStore:            opts.AIGW,
+		onWarming:            opts.OnWarming,
+		onSecretNames:        opts.OnSecretNames,
+		stagedClusterConfigs: make(map[string]config.Cluster),
+		stagedRoutes:         make(map[string]*config.RouteConfig),
+		stagedPools:          make(map[string]*aigw.ProviderPool),
+		stagedFallbacks:      make(map[string]*aigw.FallbackPolicy),
+		stagedTeamMembers:    make(map[string]*aigw.TeamMember),
+		stagedVirtualKeys:    make(map[string]*aigw.VirtualKey),
+		stagedRateLimits:     make(map[string]*aigw.RateLimitPolicy),
+		stagedQuotas:         make(map[string]*aigw.QuotaPolicy),
+		warmingReasons:       make(map[xds.TypeURL]string),
+		lastErrors:           make(map[xds.TypeURL]string),
 	}
 }
 
-// Factory implements ads.MessageFactory for M1 standard resources (CDS, RDS).
+// Factory implements ads.MessageFactory for M1/M2 xDS resources.
 func Factory(typeURL xds.TypeURL) proto.Message {
 	switch typeURL {
 	case xds.ClusterType:
 		return &clusterv3.Cluster{}
 	case xds.RouteType:
 		return &routev3.RouteConfiguration{}
+	case xds.SecretType:
+		return &tlsv3.Secret{}
+	case xds.ProviderPoolType:
+		return &aigwv1.ProviderPool{}
+	case xds.FallbackPolicyType:
+		return &aigwv1.FallbackPolicy{}
+	case xds.TeamMemberType:
+		return &aigwv1.TeamMemberConfig{}
+	case xds.VirtualKeyType:
+		return &aigwv1.VirtualKeyConfig{}
+	case xds.RateLimitPolicyType:
+		return &aigwv1.RateLimitPolicy{}
+	case xds.QuotaPolicyType:
+		return &aigwv1.QuotaPolicy{}
 	default:
 		return nil
 	}
@@ -86,6 +161,13 @@ func (c *Coordinator) SetWarmingObserver(fn WarmingObserver) {
 	c.mu.Unlock()
 }
 
+// SetSecretNamesObserver attaches or replaces the dynamic SDS subscription callback.
+func (c *Coordinator) SetSecretNamesObserver(fn SecretNamesObserver) {
+	c.mu.Lock()
+	c.onSecretNames = fn
+	c.mu.Unlock()
+}
+
 // Apply implements ads.Applier. An error return causes ads.Client to send a
 // NACK and leaves active runtime configuration untouched.
 func (c *Coordinator) Apply(typeURL xds.TypeURL, version string, resources []ads.Resource) error {
@@ -94,6 +176,20 @@ func (c *Coordinator) Apply(typeURL xds.TypeURL, version string, resources []ads
 		return c.applyCDS(version, resources)
 	case xds.RouteType:
 		return c.applyRDS(version, resources)
+	case xds.SecretType:
+		return c.applySDS(version, resources)
+	case xds.ProviderPoolType:
+		return c.applyProviderPools(version, resources)
+	case xds.FallbackPolicyType:
+		return c.applyFallbackPolicies(version, resources)
+	case xds.TeamMemberType:
+		return c.applyTeamMembers(version, resources)
+	case xds.VirtualKeyType:
+		return c.applyVirtualKeys(version, resources)
+	case xds.RateLimitPolicyType:
+		return c.applyRateLimits(version, resources)
+	case xds.QuotaPolicyType:
+		return c.applyQuotas(version, resources)
 	default:
 		return fmt.Errorf("coordinator: unsupported type %q", typeURL)
 	}
@@ -101,6 +197,7 @@ func (c *Coordinator) Apply(typeURL xds.TypeURL, version string, resources []ads
 
 func (c *Coordinator) applyCDS(version string, resources []ads.Resource) error {
 	decoded := make([]config.Cluster, 0, len(resources))
+	byName := make(map[string]config.Cluster, len(resources))
 	names := make([]string, 0, len(resources))
 	for _, res := range resources {
 		clusterCfg, err := decode.Cluster(res.Message)
@@ -109,6 +206,7 @@ func (c *Coordinator) applyCDS(version string, resources []ads.Resource) error {
 			return err
 		}
 		decoded = append(decoded, clusterCfg)
+		byName[clusterCfg.Name] = clusterCfg
 		names = append(names, clusterCfg.Name)
 	}
 	sort.Strings(names)
@@ -121,18 +219,169 @@ func (c *Coordinator) applyCDS(version string, resources []ads.Resource) error {
 	c.mu.Lock()
 	c.cdsVersion = version
 	c.stagedClusters = names
+	c.stagedClusterConfigs = byName
 	delete(c.lastErrors, xds.ClusterType)
-	delete(c.warmingReasons, xds.ClusterType)
 	c.activeGeneration++
-	obs := c.onWarming
 	c.mu.Unlock()
 
-	if obs != nil {
-		obs(xds.ClusterType, false)
+	c.syncSecretNames()
+	c.reconcile(nil)
+	return nil
+}
+
+func (c *Coordinator) applySDS(version string, resources []ads.Resource) error {
+	if c.secrets == nil {
+		err := fmt.Errorf("coordinator: secret store is not configured")
+		c.recordError(xds.SecretType, err.Error())
+		return err
+	}
+	entries := make([]secret.Entry, 0, len(resources))
+	for _, res := range resources {
+		entry, err := decode.Secret(res.Message)
+		if err != nil {
+			c.recordError(xds.SecretType, err.Error())
+			return err
+		}
+		entries = append(entries, entry)
+	}
+	if err := c.secrets.Sync(version, entries); err != nil {
+		c.recordError(xds.SecretType, err.Error())
+		return err
 	}
 
-	// Re-evaluate any staged RDS configurations waiting on new clusters.
-	c.reconcileRoutes()
+	c.mu.Lock()
+	c.sdsVersion = version
+	delete(c.lastErrors, xds.SecretType)
+	c.activeGeneration++
+	c.mu.Unlock()
+
+	c.reconcile(nil)
+	return nil
+}
+
+func (c *Coordinator) applyProviderPools(version string, resources []ads.Resource) error {
+	pools := make(map[string]*aigw.ProviderPool, len(resources))
+	for _, res := range resources {
+		pool, err := decode.ProviderPool(res.Message)
+		if err != nil {
+			c.recordError(xds.ProviderPoolType, err.Error())
+			return err
+		}
+		pools[pool.Name] = pool
+	}
+
+	c.mu.Lock()
+	c.poolVersion = version
+	c.stagedPools = pools
+	delete(c.lastErrors, xds.ProviderPoolType)
+	c.mu.Unlock()
+
+	c.syncSecretNames()
+	c.reconcile(nil)
+	return nil
+}
+
+func (c *Coordinator) applyFallbackPolicies(version string, resources []ads.Resource) error {
+	fallbacks := make(map[string]*aigw.FallbackPolicy, len(resources))
+	for _, res := range resources {
+		fb, err := decode.FallbackPolicy(res.Message)
+		if err != nil {
+			c.recordError(xds.FallbackPolicyType, err.Error())
+			return err
+		}
+		fallbacks[fb.Name] = fb
+	}
+
+	c.mu.Lock()
+	c.fallbackVersion = version
+	c.stagedFallbacks = fallbacks
+	delete(c.lastErrors, xds.FallbackPolicyType)
+	c.mu.Unlock()
+
+	c.reconcile(nil)
+	return nil
+}
+
+func (c *Coordinator) applyTeamMembers(version string, resources []ads.Resource) error {
+	members := make(map[string]*aigw.TeamMember, len(resources))
+	for _, res := range resources {
+		tm, err := decode.TeamMemberConfig(res.Message)
+		if err != nil {
+			c.recordError(xds.TeamMemberType, err.Error())
+			return err
+		}
+		members[tm.Name] = tm
+	}
+	c.mu.Lock()
+	c.tmVersion = version
+	c.stagedTeamMembers = members
+	delete(c.lastErrors, xds.TeamMemberType)
+	c.activeGeneration++
+	c.mu.Unlock()
+
+	c.reconcile(nil)
+	return nil
+}
+
+func (c *Coordinator) applyVirtualKeys(version string, resources []ads.Resource) error {
+	keys := make(map[string]*aigw.VirtualKey, len(resources))
+	for _, res := range resources {
+		vk, err := decode.VirtualKeyConfig(res.Message)
+		if err != nil {
+			c.recordError(xds.VirtualKeyType, err.Error())
+			return err
+		}
+		keys[vk.KeyID] = vk
+	}
+	c.mu.Lock()
+	c.vkVersion = version
+	c.stagedVirtualKeys = keys
+	delete(c.lastErrors, xds.VirtualKeyType)
+	c.activeGeneration++
+	c.mu.Unlock()
+
+	c.syncSecretNames()
+	c.reconcile(nil)
+	return nil
+}
+
+func (c *Coordinator) applyRateLimits(version string, resources []ads.Resource) error {
+	limits := make(map[string]*aigw.RateLimitPolicy, len(resources))
+	for _, res := range resources {
+		rl, err := decode.RateLimitPolicy(res.Message)
+		if err != nil {
+			c.recordError(xds.RateLimitPolicyType, err.Error())
+			return err
+		}
+		limits[rl.Name] = rl
+	}
+	c.mu.Lock()
+	c.rlVersion = version
+	c.stagedRateLimits = limits
+	delete(c.lastErrors, xds.RateLimitPolicyType)
+	c.mu.Unlock()
+
+	c.reconcile(nil)
+	return nil
+}
+
+func (c *Coordinator) applyQuotas(version string, resources []ads.Resource) error {
+	quotas := make(map[string]*aigw.QuotaPolicy, len(resources))
+	for _, res := range resources {
+		q, err := decode.QuotaPolicy(res.Message)
+		if err != nil {
+			c.recordError(xds.QuotaPolicyType, err.Error())
+			return err
+		}
+		quotas[q.Name] = q
+	}
+	c.mu.Lock()
+	c.quotaVersion = version
+	c.stagedQuotas = quotas
+	delete(c.lastErrors, xds.QuotaPolicyType)
+	c.mu.Unlock()
+
+	c.reconcile(nil)
 	return nil
 }
 
@@ -166,97 +415,372 @@ func (c *Coordinator) applyRDS(version string, resources []ads.Resource) error {
 	}
 	c.mu.Unlock()
 
-	c.reconcileRoutesWithCompiled(compiled)
+	c.reconcile(compiled)
 	return nil
 }
 
-func (c *Coordinator) reconcileRoutes() {
-	c.reconcileRoutesWithCompiled(nil)
-}
-
-func (c *Coordinator) reconcileRoutesWithCompiled(precompiled map[string]*router.Provider) {
+func (c *Coordinator) syncSecretNames() {
 	c.mu.Lock()
-	if len(c.routeHandles) == 0 {
-		delete(c.warmingReasons, xds.RouteType)
-		obs := c.onWarming
+	obs := c.onSecretNames
+	if obs == nil {
 		c.mu.Unlock()
-		if obs != nil {
-			obs(xds.RouteType, false)
-		}
 		return
 	}
-
-	routeNames := make([]string, 0, len(c.routeHandles))
-	for name := range c.routeHandles {
-		routeNames = append(routeNames, name)
-	}
-	sort.Strings(routeNames)
-
-	var warmingProblems []string
-	swappedAny := false
-
-	for _, name := range routeNames {
-		handle := c.routeHandles[name]
-		rc, ok := c.stagedRoutes[name]
-		if !ok {
-			warmingProblems = append(warmingProblems, fmt.Sprintf("route_config %q not yet received", name))
-			continue
-		}
-		if missing := c.missingClusters(rc); len(missing) > 0 {
-			warmingProblems = append(warmingProblems,
-				fmt.Sprintf("route_config %q waiting for cluster(s): %s", name, strings.Join(missing, ", ")))
-			continue
-		}
-		var provider *router.Provider
-		if precompiled != nil {
-			provider = precompiled[name]
-		}
-		if provider == nil {
-			var err error
-			provider, err = router.NewProvider(rc)
-			if err != nil {
-				warmingProblems = append(warmingProblems, fmt.Sprintf("route_config %q compile: %v", name, err))
-				continue
+	set := make(map[string]struct{})
+	for _, clusterCfg := range c.stagedClusterConfigs {
+		if clusterCfg.TLS != nil {
+			if clusterCfg.TLS.ValidationContextSecret != "" {
+				set[clusterCfg.TLS.ValidationContextSecret] = struct{}{}
+			}
+			if clusterCfg.TLS.ClientCertificateSecret != "" {
+				set[clusterCfg.TLS.ClientCertificateSecret] = struct{}{}
 			}
 		}
-		handle.Swap(provider)
-		swappedAny = true
+	}
+	for _, pool := range c.stagedPools {
+		for _, t := range pool.Targets {
+			if t.CredentialSecret != "" {
+				set[t.CredentialSecret] = struct{}{}
+			}
+		}
+	}
+	for _, vk := range c.stagedVirtualKeys {
+		if vk.Verifier.SecretName != "" {
+			set[vk.Verifier.SecretName] = struct{}{}
+		}
+	}
+	names := make([]string, 0, len(set))
+	for name := range set {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if slices.Equal(names, c.lastSecretNames) {
+		c.mu.Unlock()
+		return
+	}
+	c.lastSecretNames = names
+	c.mu.Unlock()
+
+	_ = obs(names)
+}
+
+func (c *Coordinator) reconcile(precompiled map[string]*router.Provider) {
+	c.mu.Lock()
+
+	// 1. Evaluate CDS TLS secret readiness.
+	var cdsProblems []string
+	for _, name := range c.stagedClusters {
+		cfg := c.stagedClusterConfigs[name]
+		if cfg.TLS == nil {
+			continue
+		}
+		if s := cfg.TLS.ValidationContextSecret; s != "" {
+			if c.secrets == nil || !c.secrets.Has(s, secret.KindValidationContext) {
+				cdsProblems = append(cdsProblems, fmt.Sprintf("cluster %q waiting for validation_context secret %q", name, s))
+			}
+		}
+		if s := cfg.TLS.ClientCertificateSecret; s != "" {
+			if c.secrets == nil || !c.secrets.Has(s, secret.KindTLSCertificate) {
+				cdsProblems = append(cdsProblems, fmt.Sprintf("cluster %q waiting for tls_certificate secret %q", name, s))
+			}
+		}
+	}
+	c.setWarmingReasonLocked(xds.ClusterType, cdsProblems)
+
+	// 2. Evaluate ProviderPool readiness (clusters + generic secrets).
+	poolReady := make(map[string]bool, len(c.stagedPools))
+	var poolProblems []string
+	poolNames := make([]string, 0, len(c.stagedPools))
+	for name := range c.stagedPools {
+		poolNames = append(poolNames, name)
+	}
+	sort.Strings(poolNames)
+	for _, name := range poolNames {
+		pool := c.stagedPools[name]
+		var probs []string
+		for _, t := range pool.Targets {
+			if c.clusters.Get(t.Cluster) == nil {
+				probs = append(probs, fmt.Sprintf("pool %q target %q waiting for cluster %q", name, t.Name, t.Cluster))
+			}
+			if c.secrets == nil || !c.secrets.Has(t.CredentialSecret, secret.KindGeneric) {
+				probs = append(probs, fmt.Sprintf("pool %q target %q waiting for generic secret %q", name, t.Name, t.CredentialSecret))
+			}
+		}
+		if len(probs) == 0 {
+			poolReady[name] = true
+		} else {
+			poolProblems = append(poolProblems, probs...)
+		}
+	}
+	c.setWarmingReasonLocked(xds.ProviderPoolType, poolProblems)
+
+	// 3. Evaluate FallbackPolicy readiness (referenced pools & targets).
+	fallbackReady := make(map[string]bool, len(c.stagedFallbacks))
+	var fallbackProblems []string
+	fbNames := make([]string, 0, len(c.stagedFallbacks))
+	for name := range c.stagedFallbacks {
+		fbNames = append(fbNames, name)
+	}
+	sort.Strings(fbNames)
+	for _, name := range fbNames {
+		fb := c.stagedFallbacks[name]
+		var probs []string
+		for _, ref := range fb.TargetRefs {
+			poolName, targetName := parseTargetRef(ref)
+			pool, ok := c.stagedPools[poolName]
+			if !ok {
+				probs = append(probs, fmt.Sprintf("fallback %q waiting for %q", name, poolName))
+				continue
+			}
+			if !poolReady[poolName] {
+				probs = append(probs, fmt.Sprintf("fallback %q waiting for pool %q dependencies", name, poolName))
+			}
+			if targetName != "" && !poolHasTarget(pool, targetName) {
+				probs = append(probs, fmt.Sprintf("fallback %q waiting for target %q in %q", name, targetName, poolName))
+			}
+		}
+		if len(probs) == 0 {
+			fallbackReady[name] = true
+		} else {
+			fallbackProblems = append(fallbackProblems, probs...)
+		}
+	}
+	c.setWarmingReasonLocked(xds.FallbackPolicyType, fallbackProblems)
+
+	// 4. Evaluate VirtualKey dependencies (TeamMember, HMAC secret, RateLimit, Quota).
+	var vkProblems []string
+	vkIDs := make([]string, 0, len(c.stagedVirtualKeys))
+	for id := range c.stagedVirtualKeys {
+		vkIDs = append(vkIDs, id)
+	}
+	sort.Strings(vkIDs)
+	for _, id := range vkIDs {
+		vk := c.stagedVirtualKeys[id]
+		tmKey := "tm/" + vk.TeamID + "/" + vk.MemberID
+		if _, ok := c.stagedTeamMembers[tmKey]; !ok {
+			vkProblems = append(vkProblems, fmt.Sprintf("virtual_key %q waiting for team_member %q", vk.KeyID, tmKey))
+		}
+		if c.secrets == nil || !c.secrets.Has(vk.Verifier.SecretName, secret.KindGeneric) {
+			vkProblems = append(vkProblems, fmt.Sprintf("virtual_key %q waiting for generic secret %q", vk.KeyID, vk.Verifier.SecretName))
+		}
+		if vk.RateLimitPolicy != "" {
+			if _, ok := c.stagedRateLimits[vk.RateLimitPolicy]; !ok {
+				vkProblems = append(vkProblems, fmt.Sprintf("virtual_key %q waiting for rate_limit %q", vk.KeyID, vk.RateLimitPolicy))
+			}
+		}
+		if vk.QuotaPolicy != "" {
+			if _, ok := c.stagedQuotas[vk.QuotaPolicy]; !ok {
+				vkProblems = append(vkProblems, fmt.Sprintf("virtual_key %q waiting for quota %q", vk.KeyID, vk.QuotaPolicy))
+			}
+		}
+	}
+	c.setWarmingReasonLocked(xds.VirtualKeyType, vkProblems)
+
+	// 5. Publish immutable RuntimeSnapshot when AI resources are consistent.
+	aigwReady := len(poolProblems) == 0 && len(fallbackProblems) == 0 && len(cdsProblems) == 0 && len(vkProblems) == 0
+	hasAIContent := len(c.stagedPools) > 0 || len(c.stagedFallbacks) > 0 ||
+		len(c.stagedVirtualKeys) > 0 || len(c.stagedTeamMembers) > 0 ||
+		len(c.stagedRateLimits) > 0 || len(c.stagedQuotas) > 0
+	if c.aigwStore != nil && aigwReady && hasAIContent {
+		c.activeGeneration++
+		c.aigwStore.Swap(c.buildAIGWSnapshotLocked())
 	}
 
-	if swappedAny {
-		c.activeGeneration++
+	// 5. Evaluate RDS routes and swap RouteHandles atomically after AIGW snapshot.
+	var routeProblems []string
+	if len(c.routeHandles) > 0 {
+		routeNames := make([]string, 0, len(c.routeHandles))
+		for name := range c.routeHandles {
+			routeNames = append(routeNames, name)
+		}
+		sort.Strings(routeNames)
+
+		swappedAny := false
+		for _, name := range routeNames {
+			handle := c.routeHandles[name]
+			rc, ok := c.stagedRoutes[name]
+			if !ok {
+				routeProblems = append(routeProblems, fmt.Sprintf("route_config %q not yet received", name))
+				continue
+			}
+			if missing := c.missingDependenciesLocked(rc, poolReady, fallbackReady); len(missing) > 0 {
+				routeProblems = append(routeProblems,
+					fmt.Sprintf("route_config %q waiting for: %s", name, strings.Join(missing, ", ")))
+				continue
+			}
+			var provider *router.Provider
+			if precompiled != nil {
+				provider = precompiled[name]
+			}
+			if provider == nil {
+				var err error
+				provider, err = router.NewProvider(rc)
+				if err != nil {
+					routeProblems = append(routeProblems, fmt.Sprintf("route_config %q compile: %v", name, err))
+					continue
+				}
+			}
+			handle.Swap(provider)
+			swappedAny = true
+		}
+		if swappedAny {
+			c.activeGeneration++
+		}
 	}
-	warming := len(warmingProblems) > 0
-	if warming {
-		c.warmingReasons[xds.RouteType] = strings.Join(warmingProblems, "; ")
-	} else {
-		delete(c.warmingReasons, xds.RouteType)
-	}
+	c.setWarmingReasonLocked(xds.RouteType, routeProblems)
+
 	obs := c.onWarming
+	warmingStates := map[xds.TypeURL]bool{
+		xds.ClusterType:        len(cdsProblems) > 0,
+		xds.ProviderPoolType:   len(poolProblems) > 0,
+		xds.FallbackPolicyType: len(fallbackProblems) > 0,
+		xds.VirtualKeyType:     len(vkProblems) > 0,
+		xds.RouteType:          len(routeProblems) > 0,
+	}
 	c.mu.Unlock()
 
 	if obs != nil {
-		obs(xds.RouteType, warming)
+		for typeURL, w := range warmingStates {
+			obs(typeURL, w)
+		}
 	}
 }
 
-func (c *Coordinator) missingClusters(rc *config.RouteConfig) []string {
+func (c *Coordinator) setWarmingReasonLocked(typeURL xds.TypeURL, problems []string) {
+	if len(problems) > 0 {
+		c.warmingReasons[typeURL] = strings.Join(problems, "; ")
+	} else {
+		delete(c.warmingReasons, typeURL)
+	}
+}
+
+func (c *Coordinator) buildAIGWSnapshotLocked() *aigw.RuntimeSnapshot {
+	pools := make(map[string]*aigw.ProviderPool, len(c.stagedPools))
+	for k, v := range c.stagedPools {
+		cp := *v
+		cp.Targets = append([]aigw.ProviderTarget(nil), v.Targets...)
+		pools[k] = &cp
+	}
+	fallbacks := make(map[string]*aigw.FallbackPolicy, len(c.stagedFallbacks))
+	for k, v := range c.stagedFallbacks {
+		cp := *v
+		cp.Triggers = append([]aigw.FallbackTrigger(nil), v.Triggers...)
+		cp.TargetRefs = append([]string(nil), v.TargetRefs...)
+		fallbacks[k] = &cp
+	}
+	providerClusters := make(map[string]aigw.ProviderClusterInfo)
+	for name, cfg := range c.stagedClusterConfigs {
+		if cfg.Provider != nil {
+			providerClusters[name] = aigw.ProviderClusterInfo{
+				Cluster:           name,
+				Provider:          cfg.Provider.Provider,
+				BaseURL:           cfg.Provider.BaseURL,
+				APIStyle:          cfg.Provider.APIStyle,
+				SupportsStreaming: cfg.Provider.SupportsStreaming,
+			}
+		}
+	}
+	teamMembers := make(map[string]*aigw.TeamMember, len(c.stagedTeamMembers))
+	for k, v := range c.stagedTeamMembers {
+		cp := *v
+		teamMembers[k] = &cp
+	}
+	virtualKeys := make(map[string]*aigw.VirtualKey, len(c.stagedVirtualKeys))
+	for k, v := range c.stagedVirtualKeys {
+		cp := *v
+		cp.AllowedModels = append([]string(nil), v.AllowedModels...)
+		cp.AllowedRoutes = append([]string(nil), v.AllowedRoutes...)
+		cp.Verifier.Digest = append([]byte(nil), v.Verifier.Digest...)
+		virtualKeys[k] = &cp
+	}
+	rateLimits := make(map[string]*aigw.RateLimitPolicy, len(c.stagedRateLimits))
+	for k, v := range c.stagedRateLimits {
+		cp := *v
+		rateLimits[k] = &cp
+	}
+	quotas := make(map[string]*aigw.QuotaPolicy, len(c.stagedQuotas))
+	for k, v := range c.stagedQuotas {
+		cp := *v
+		quotas[k] = &cp
+	}
+	return &aigw.RuntimeSnapshot{
+		Generation:       c.activeGeneration,
+		TeamMembers:      teamMembers,
+		VirtualKeys:      virtualKeys,
+		Pools:            pools,
+		Fallbacks:        fallbacks,
+		RateLimits:       rateLimits,
+		Quotas:           quotas,
+		ProviderClusters: providerClusters,
+	}
+}
+
+func (c *Coordinator) missingDependenciesLocked(rc *config.RouteConfig, poolReady, fallbackReady map[string]bool) []string {
 	seen := make(map[string]struct{})
 	var missing []string
+	addMissing := func(dep string) {
+		if _, ok := seen[dep]; ok {
+			return
+		}
+		seen[dep] = struct{}{}
+		missing = append(missing, dep)
+	}
 	for _, vh := range rc.VirtualHosts {
 		for _, r := range vh.Routes {
-			name := r.Route.Cluster
-			if _, ok := seen[name]; ok {
+			if r.Route.AI == nil {
+				name := r.Route.Cluster
+				if c.clusters.Get(name) == nil {
+					addMissing(name)
+				}
 				continue
 			}
-			seen[name] = struct{}{}
-			if c.clusters.Get(name) == nil {
-				missing = append(missing, name)
+			if c.aigwStore == nil {
+				addMissing("aigw_snapshot_store")
+				continue
+			}
+			if p := r.Route.AI.ProviderPool; p != "" && !poolReady[p] {
+				addMissing(p)
+			}
+			for _, mr := range r.Route.AI.ModelRoutes {
+				if mr.ProviderPool != "" && !poolReady[mr.ProviderPool] {
+					addMissing(mr.ProviderPool)
+				}
+			}
+			if fb := r.Route.AI.FallbackPolicy; fb != "" && !fallbackReady[fb] {
+				addMissing(fb)
+			}
+			if rl := r.Route.AI.RateLimitPolicy; rl != "" {
+				if _, ok := c.stagedRateLimits[rl]; !ok {
+					addMissing(rl)
+				}
+			}
+			if q := r.Route.AI.QuotaPolicy; q != "" {
+				if _, ok := c.stagedQuotas[q]; !ok {
+					addMissing(q)
+				}
 			}
 		}
 	}
 	sort.Strings(missing)
 	return missing
+}
+
+func parseTargetRef(ref string) (poolName, targetName string) {
+	rest := strings.TrimPrefix(ref, "pool/")
+	parts := strings.Split(rest, "/")
+	if len(parts) == 3 && parts[1] == "target" {
+		return "pool/" + parts[0], parts[2]
+	}
+	return ref, ""
+}
+
+func poolHasTarget(pool *aigw.ProviderPool, targetName string) bool {
+	for _, t := range pool.Targets {
+		if t.Name == targetName {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Coordinator) recordError(typeURL xds.TypeURL, reason string) {
@@ -273,6 +797,9 @@ func (c *Coordinator) Status() Status {
 	out := Status{
 		ActiveGeneration: c.activeGeneration,
 		StagedClusters:   append([]string(nil), c.stagedClusters...),
+	}
+	if c.secrets != nil {
+		out.StagedSecrets = c.secrets.SnapshotRedacted()
 	}
 	if len(c.warmingReasons) > 0 {
 		out.WarmingReasons = make(map[string]string, len(c.warmingReasons))
@@ -292,6 +819,20 @@ func (c *Coordinator) Status() Status {
 			out.StagedRoutes = append(out.StagedRoutes, k)
 		}
 		sort.Strings(out.StagedRoutes)
+	}
+	if len(c.stagedPools) > 0 {
+		out.StagedPools = make([]string, 0, len(c.stagedPools))
+		for k := range c.stagedPools {
+			out.StagedPools = append(out.StagedPools, k)
+		}
+		sort.Strings(out.StagedPools)
+	}
+	if len(c.stagedFallbacks) > 0 {
+		out.StagedFallbacks = make([]string, 0, len(c.stagedFallbacks))
+		for k := range c.stagedFallbacks {
+			out.StagedFallbacks = append(out.StagedFallbacks, k)
+		}
+		sort.Strings(out.StagedFallbacks)
 	}
 	return out
 }

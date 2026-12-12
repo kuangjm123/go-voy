@@ -65,7 +65,14 @@ func New(cfg Config, registry *stats.Registry) (*Client, error) {
 		byType:  make(map[xds.TypeURL]*subState, len(cfg.Subs)),
 		ctrl:    make(chan setNamesRequest, 16),
 	}
+	requiredSet := make(map[xds.TypeURL]bool, len(cfg.Required))
+	for _, t := range cfg.Required {
+		requiredSet[t] = true
+	}
 	for _, sub := range cfg.Subs {
+		if requiredSet[sub.TypeURL] {
+			sub.Required = true
+		}
 		st := &subState{spec: sub}
 		c.states = append(c.states, st)
 		c.byType[sub.TypeURL] = st
@@ -92,7 +99,7 @@ func (c *Client) Run(ctx context.Context) error {
 	// The initial fetch deadline is a one-shot observation, not a stop:
 	// exceeding it only marks the sync as stalled while retries continue.
 	if c.cfg.InitialFetchTimeout > 0 {
-		time.AfterFunc(c.cfg.InitialFetchTimeout, func() {
+		fetchTimer := time.AfterFunc(c.cfg.InitialFetchTimeout, func() {
 			c.stateMu.Lock()
 			defer c.stateMu.Unlock()
 			if c.readyLocked() {
@@ -102,13 +109,17 @@ func (c *Client) Run(ctx context.Context) error {
 			log.Printf("ads: initial fetch incomplete after %s; required types still missing, retrying",
 				c.cfg.InitialFetchTimeout)
 		})
+		defer fetchTimer.Stop()
 	}
 
 	backoff := c.cfg.BackoffBase
 	for {
-		streamErr := c.runStream(ctx, conn)
+		hadTraffic, streamErr := c.runStream(ctx, conn)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if hadTraffic {
+			backoff = c.cfg.BackoffBase
 		}
 
 		// Reconnect rule: keep versions, drop nonces. A nonce from the
@@ -137,7 +148,9 @@ func (c *Client) Run(ctx context.Context) error {
 
 // runStream drives one gRPC stream to its end. Layout per plan §5: one
 // receiver goroutine, one coordinator loop that is also the only sender.
-func (c *Client) runStream(ctx context.Context, conn *grpc.ClientConn) error {
+// It reports whether at least one response was processed on the stream so the
+// caller can reset reconnect backoff after a healthy session.
+func (c *Client) runStream(ctx context.Context, conn *grpc.ClientConn) (bool, error) {
 	// The stream gets its own cancelable context: abandoning an attempt
 	// must tear the RPC down, or the server keeps a live handler (and its
 	// writer) competing for pushes with the next stream. Without this,
@@ -147,7 +160,7 @@ func (c *Client) runStream(ctx context.Context, conn *grpc.ClientConn) error {
 
 	stream, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(streamCtx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	c.metrics.setConnected(1)
 	defer c.metrics.setConnected(0)
@@ -183,23 +196,25 @@ func (c *Client) runStream(ctx context.Context, conn *grpc.ClientConn) error {
 	// (empty on the very first connect), response_nonce stays empty.
 	for _, st := range c.states {
 		if err := c.sendRequest(stream, st, st.ackVersion, ""); err != nil {
-			return err
+			return false, err
 		}
 	}
 
+	hadTraffic := false
 	for {
 		select {
 		case <-streamCtx.Done():
-			return streamCtx.Err()
+			return hadTraffic, streamCtx.Err()
 		case err := <-errCh:
-			return err
+			return hadTraffic, err
 		case req := <-c.ctrl:
 			if err := c.handleSetNames(stream, req); err != nil {
-				return err
+				return hadTraffic, err
 			}
 		case resp := <-inbox:
+			hadTraffic = true
 			if err := c.handleResponse(stream, resp); err != nil {
-				return err
+				return hadTraffic, err
 			}
 		}
 	}
@@ -223,6 +238,7 @@ func (c *Client) handleResponse(stream adsStream, resp *discoveryv3.DiscoveryRes
 		return c.sendNACK(stream, st, err)
 	}
 	if err := c.cfg.Applier.Apply(typeURL, resp.GetVersionInfo(), resources); err != nil {
+		c.metrics.incApplyFailure(typeURL)
 		return c.sendNACK(stream, st, err)
 	}
 

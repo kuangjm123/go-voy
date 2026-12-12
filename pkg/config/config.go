@@ -59,11 +59,68 @@ func (d Duration) MarshalYAML() (any, error) {
 // Bootstrap is the process level configuration. It mirrors the parts of
 // envoy.config.bootstrap.v3.Bootstrap that the framework implements today.
 type Bootstrap struct {
-	Node             Node             `yaml:"node"`
-	Admin            Admin            `yaml:"admin"`
-	Istio            IstioConfig      `yaml:"istio"`
-	StaticResources  StaticResources  `yaml:"static_resources"`
-	DynamicResources DynamicResources `yaml:"dynamic_resources"`
+	Node            Node             `yaml:"node"`
+	Admin           Admin            `yaml:"admin"`
+	Istio           IstioConfig      `yaml:"istio"`
+	AIGateway       *AIGatewayConfig `yaml:"ai_gateway"`
+	StaticResources StaticResources  `yaml:"static_resources"`
+}
+
+// AIGatewayConfig holds data-plane local infrastructure settings (never xDS).
+type AIGatewayConfig struct {
+	PolicyStore *PolicyStoreConfig `yaml:"policy_store"`
+}
+
+// PolicyStoreConfig configures the rate-limit and quota policy backend.
+type PolicyStoreConfig struct {
+	Redis *RedisConfig `yaml:"redis"`
+}
+
+// RedisConfig configures the local Redis connection for policy enforcement.
+// Credentials are referenced by environment variable name and never stored in
+// Bootstrap.
+type RedisConfig struct {
+	Address          string   `yaml:"address"`
+	DB               int      `yaml:"db"`
+	UsernameEnv      string   `yaml:"username_env"`
+	PasswordEnv      string   `yaml:"password_env"`
+	TLSCAFile        string   `yaml:"tls_ca_file"`
+	OperationTimeout Duration `yaml:"operation_timeout"`
+}
+
+// Redacted returns a shallow copy safe for admin /config_dump output with
+// sensitive local credential references masked.
+func (b *Bootstrap) Redacted() *Bootstrap {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	if b.Istio.ADS != nil {
+		adsCopy := *b.Istio.ADS
+		if b.Istio.ADS.TLS != nil {
+			tlsCopy := *b.Istio.ADS.TLS
+			if tlsCopy.KeyFile != "" {
+				tlsCopy.KeyFile = "[REDACTED]"
+			}
+			adsCopy.TLS = &tlsCopy
+		}
+		cp.Istio.ADS = &adsCopy
+	}
+	if len(b.StaticResources.Clusters) > 0 {
+		clustersCopy := make([]Cluster, len(b.StaticResources.Clusters))
+		copy(clustersCopy, b.StaticResources.Clusters)
+		for i := range clustersCopy {
+			if clustersCopy[i].TLS != nil {
+				tlsCopy := *clustersCopy[i].TLS
+				if tlsCopy.KeyFile != "" {
+					tlsCopy.KeyFile = "[REDACTED]"
+				}
+				clustersCopy[i].TLS = &tlsCopy
+			}
+		}
+		cp.StaticResources.Clusters = clustersCopy
+	}
+	return &cp
 }
 
 // IstioConfig configures dynamic xDS/ADS connectivity for the data plane.
@@ -110,54 +167,6 @@ type StaticResources struct {
 	Clusters  []Cluster  `yaml:"clusters"`
 }
 
-// DynamicResources is the xDS integration point. Only the config shape is
-// implemented; see pkg/xds for the subscriber interfaces.
-type DynamicResources struct {
-	ADSConfig *TypedConfig  `yaml:"ads_config"`
-	LDSConfig *ConfigSource `yaml:"lds_config"`
-	CDSConfig *ConfigSource `yaml:"cds_config"`
-	RDSConfig *ConfigSource `yaml:"rds_config"`
-}
-
-// ConfigSource points at an xDS resource source.
-type ConfigSource struct {
-	ADS             *struct{}        `yaml:"ads"`
-	Path            string           `yaml:"path"`
-	APIConfigSource *APIConfigSource `yaml:"api_config_source"`
-}
-
-// APIConfigSource describes a gRPC/REST xDS management server.
-type APIConfigSource struct {
-	APIType      string        `yaml:"api_type"`
-	TransportAPI string        `yaml:"transport_api_version"`
-	GRPCServices []GRPCService `yaml:"grpc_services"`
-	RefreshDelay Duration      `yaml:"refresh_delay"`
-}
-
-// GRPCService describes a management server endpoint.
-type GRPCService struct {
-	EnvoyGRPC *EnvoyGRPC `yaml:"envoy_grpc"`
-}
-
-// EnvoyGRPC is the management server cluster name.
-type EnvoyGRPC struct {
-	ClusterName string `yaml:"cluster_name"`
-}
-
-// TypedConfig wraps an extension configuration. The raw YAML is decoded into
-// a concrete config struct once the extension name is known.
-type TypedConfig struct {
-	Raw yaml.Node `yaml:"-"`
-}
-
-// Decode decodes the wrapped config into v.
-func (c *TypedConfig) Decode(v any) error {
-	if c == nil || c.Raw.Kind == 0 {
-		return nil
-	}
-	return c.Raw.Decode(v)
-}
-
 // Listener is a static listener definition.
 type Listener struct {
 	Name         string        `yaml:"name"`
@@ -187,17 +196,40 @@ func (f *FilterConfig) Decode(v any) error {
 	return f.TypedConfig.Decode(v)
 }
 
-// Cluster is a static upstream cluster.
+// UpstreamTLSConfig configures TLS/mTLS for an upstream cluster.
+type UpstreamTLSConfig struct {
+	Enabled                 bool   `yaml:"enabled"`
+	SNI                     string `yaml:"sni"`
+	CAFile                  string `yaml:"ca_file"`
+	CertFile                string `yaml:"cert_file"`
+	KeyFile                 string `yaml:"key_file"`
+	ValidationContextSecret string `yaml:"validation_context_secret"`
+	ClientCertificateSecret string `yaml:"client_certificate_secret"`
+	UseSystemRoots          bool   `yaml:"use_system_roots"`
+}
+
+// ProviderClusterMeta holds AI provider metadata attached to a CDS cluster.
+type ProviderClusterMeta struct {
+	Provider          string `yaml:"provider"`
+	BaseURL           string `yaml:"base_url"`
+	APIStyle          string `yaml:"api_style"`
+	SupportsStreaming bool   `yaml:"supports_streaming"`
+}
+
+// Cluster is a static or dynamic upstream cluster.
 type Cluster struct {
-	Name                     string         `yaml:"name"`
-	Type                     string         `yaml:"type"`
-	LBPolicy                 string         `yaml:"lb_policy"`
-	ConnectTimeout           Duration       `yaml:"connect_timeout"`
-	LoadAssignment           LoadAssignment `yaml:"load_assignment"`
-	HealthChecks             []HealthCheck  `yaml:"health_checks"`
-	MaxRequestsPerConnection int            `yaml:"max_requests_per_connection"`
-	MaxConnections           int            `yaml:"max_connections"`
-	IdleTimeout              Duration       `yaml:"idle_timeout"`
+	Name                     string               `yaml:"name"`
+	Type                     string               `yaml:"type"`
+	LBPolicy                 string               `yaml:"lb_policy"`
+	ConnectTimeout           Duration             `yaml:"connect_timeout"`
+	LoadAssignment           LoadAssignment       `yaml:"load_assignment"`
+	HealthChecks             []HealthCheck        `yaml:"health_checks"`
+	MaxRequestsPerConnection int                  `yaml:"max_requests_per_connection"`
+	MaxConnections           int                  `yaml:"max_connections"`
+	IdleTimeout              Duration             `yaml:"idle_timeout"`
+	MaxResponseBytes         int                  `yaml:"max_response_bytes"`
+	TLS                      *UpstreamTLSConfig   `yaml:"tls"`
+	Provider                 *ProviderClusterMeta `yaml:"provider"`
 }
 
 // LoadAssignment contains inline endpoints for a static cluster. In the EDS
@@ -302,11 +334,29 @@ type HeaderMatcher struct {
 	PresentMatch *bool  `yaml:"present_match"`
 }
 
+// ModelRoute selects a provider pool for a specific requested model.
+type ModelRoute struct {
+	Model        string `yaml:"model"`
+	ProviderPool string `yaml:"provider_pool"`
+}
+
+// AIRouteConfig holds AI Gateway routing metadata attached to an RDS route.
+type AIRouteConfig struct {
+	ProviderPool    string       `yaml:"provider_pool"`
+	FallbackPolicy  string       `yaml:"fallback_policy"`
+	RateLimitPolicy string       `yaml:"rate_limit_policy"`
+	QuotaPolicy     string       `yaml:"quota_policy"`
+	ModelRoutes     []ModelRoute `yaml:"model_routes"`
+	UpstreamModel   string       `yaml:"upstream_model"`
+	AllowStreaming  bool         `yaml:"allow_streaming"`
+}
+
 // RouteAction describes how a matched request is forwarded.
 type RouteAction struct {
-	Cluster     string       `yaml:"cluster"`
-	Timeout     Duration     `yaml:"timeout"`
-	RetryPolicy *RetryPolicy `yaml:"retry_policy"`
+	Cluster     string         `yaml:"cluster"`
+	Timeout     Duration       `yaml:"timeout"`
+	RetryPolicy *RetryPolicy   `yaml:"retry_policy"`
+	AI          *AIRouteConfig `yaml:"ai"`
 
 	PrefixRewrite string `yaml:"prefix_rewrite"`
 	HostRewrite   string `yaml:"host_rewrite"`

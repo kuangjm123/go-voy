@@ -24,9 +24,10 @@ type clientMetrics struct {
 
 // typeMetrics is the per-subscription metric set.
 type typeMetrics struct {
-	ack     *stats.Counter
-	nack    *stats.Counter
-	warming *stats.Gauge
+	ack          *stats.Counter
+	nack         *stats.Counter
+	applyFailure *stats.Counter
+	warming      *stats.Gauge
 }
 
 // newClientMetrics returns nil when no registry is given: tests that do
@@ -46,9 +47,10 @@ func newClientMetrics(registry *stats.Registry, subs []Subscription) *clientMetr
 	for _, sub := range subs {
 		name := sanitizeMetricType(sub.TypeURL)
 		m.perType[sub.TypeURL] = &typeMetrics{
-			ack:     scope.Counter(name + ".ack_total"),
-			nack:    scope.Counter(name + ".nack_total"),
-			warming: scope.Gauge(name + ".warming"),
+			ack:          scope.Counter(name + ".ack_total"),
+			nack:         scope.Counter(name + ".nack_total"),
+			applyFailure: scope.Counter(name + ".apply_failure_total"),
+			warming:      scope.Gauge(name + ".warming"),
 		}
 	}
 	return m
@@ -107,6 +109,12 @@ func (m *clientMetrics) incACK(typeURL xds.TypeURL) {
 func (m *clientMetrics) incNACK(typeURL xds.TypeURL) {
 	if m != nil {
 		m.perType[typeURL].nack.Inc()
+	}
+}
+
+func (m *clientMetrics) incApplyFailure(typeURL xds.TypeURL) {
+	if m != nil {
+		m.perType[typeURL].applyFailure.Inc()
 	}
 }
 
