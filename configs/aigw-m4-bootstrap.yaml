@@ -1,0 +1,65 @@
+node:
+  id: govoy-aigw-01
+  cluster: ai-gateway-dev
+
+admin:
+  address: 127.0.0.1:9901
+
+istio:
+  ads:
+    address: 127.0.0.1:18010
+    insecure: true
+    initial_fetch_timeout: 15s
+    required_types:
+      - CDS
+      - RDS
+      - SDS
+      - TEAM_MEMBER
+      - VIRTUAL_KEY
+      - PROVIDER_POOL
+      - FALLBACK
+      - RATE_LIMIT
+      - QUOTA
+
+ai_gateway:
+  policy_store:
+    redis:
+      address: 127.0.0.1:6379
+      username_env: GOVOY_REDIS_USERNAME
+      password_env: GOVOY_REDIS_PASSWORD
+      operation_timeout: 50ms
+  reporting:
+    usage:
+      grpc_address: 127.0.0.1:18011
+      insecure: true # 生产替换为 tls: { ca_file, cert_file, key_file }
+      batch_size: 200
+      flush_interval: 1s
+      outbox_dir: var/outbox/usage
+      max_outbox_bytes: 67108864
+    billing:
+      grpc_address: 127.0.0.1:18012
+      insecure: true # 生产替换为 tls: { ca_file, cert_file, key_file }
+      batch_size: 100
+      flush_interval: 500ms
+      outbox_dir: var/outbox/billing
+      max_outbox_bytes: 67108864
+
+static_resources:
+  listeners:
+    - name: ai_ingress
+      address: 0.0.0.0:10080
+      filter_chains:
+        - name: default
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: ai_ingress
+                server_name: go-voy
+                request_timeout: 30s
+                max_request_bytes: 2097152
+                rds:
+                  route_config_name: ai_routes
+                  ads: true
+                http_filters:
+                  - name: go_voy.filters.http.aigw
+                  - name: envoy.filters.http.router

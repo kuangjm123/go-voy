@@ -38,25 +38,33 @@ type AttemptCandidate struct {
 
 // RequestContext carries strongly-typed AI Gateway state for a single request.
 type RequestContext struct {
-	Snapshot          *RuntimeSnapshot
-	Identity          *RequestIdentity
-	VirtualKey        *VirtualKey
-	RouteName         string
-	RequestedModel    string
-	StreamRequested   bool
-	PrimaryPool       string
-	FallbackPolicy    *FallbackPolicy
-	Plan              []AttemptCandidate
-	AllowRetryPost    bool
-	IdempotencyKey    string
-	ReservationID     string
-	EstimatedTokens   int64
-	Usage             Usage
-	SoftLimitBreached bool
-	FinalizeState     string
-	ConfigGeneration  uint64
-	FallbackReason    string
-	Attempts          []AttemptRecord
+	Snapshot             *RuntimeSnapshot
+	Identity             *RequestIdentity
+	VirtualKey           *VirtualKey
+	RequestUUID          string
+	RequestID            string
+	NodeID               string
+	APIPath              string
+	StartedAt            time.Time
+	TTFB                 time.Duration
+	RouteName            string
+	RequestedModel       string
+	StreamRequested      bool
+	PrimaryPool          string
+	FallbackPolicy       *FallbackPolicy
+	Plan                 []AttemptCandidate
+	AllowRetryPost       bool
+	IdempotencyKey       string
+	ReservationID        string
+	ReservedAmountMicros int64
+	ReservedCurrency     string
+	EstimatedTokens      int64
+	Usage                Usage
+	SoftLimitBreached    bool
+	FinalizeState        string
+	ConfigGeneration     uint64
+	FallbackReason       string
+	Attempts             []AttemptRecord
 
 	// Executor is invoked by the router when present in Metadata.
 	Executor AttemptExecutor

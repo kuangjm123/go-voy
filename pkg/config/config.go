@@ -69,6 +69,27 @@ type Bootstrap struct {
 // AIGatewayConfig holds data-plane local infrastructure settings (never xDS).
 type AIGatewayConfig struct {
 	PolicyStore *PolicyStoreConfig `yaml:"policy_store"`
+	Reporting   *ReportingConfig   `yaml:"reporting"`
+}
+
+// ReportingConfig configures the independent Usage and Billing reporting channels.
+type ReportingConfig struct {
+	Usage   *ReportChannelConfig `yaml:"usage"`
+	Billing *ReportChannelConfig `yaml:"billing"`
+}
+
+// ReportChannelConfig configures one batch gRPC + persistent outbox channel.
+type ReportChannelConfig struct {
+	GRPCAddress    string        `yaml:"grpc_address"`
+	ServerName     string        `yaml:"server_name"`
+	TLS            *ADSTLSConfig `yaml:"tls"`
+	Insecure       bool          `yaml:"insecure"`
+	BatchSize      int           `yaml:"batch_size"`
+	FlushInterval  Duration      `yaml:"flush_interval"`
+	RequestTimeout Duration      `yaml:"request_timeout"`
+	OutboxDir      string        `yaml:"outbox_dir"`
+	MaxOutboxBytes int64         `yaml:"max_outbox_bytes"`
+	MaxQueueItems  int           `yaml:"max_queue_items"`
 }
 
 // PolicyStoreConfig configures the rate-limit and quota policy backend.
@@ -119,6 +140,28 @@ func (b *Bootstrap) Redacted() *Bootstrap {
 			}
 		}
 		cp.StaticResources.Clusters = clustersCopy
+	}
+	if b.AIGateway != nil && b.AIGateway.Reporting != nil {
+		gwCopy := *b.AIGateway
+		repCopy := *b.AIGateway.Reporting
+		redactChan := func(ch *ReportChannelConfig) *ReportChannelConfig {
+			if ch == nil {
+				return nil
+			}
+			c := *ch
+			if ch.TLS != nil {
+				tlsCopy := *ch.TLS
+				if tlsCopy.KeyFile != "" {
+					tlsCopy.KeyFile = "[REDACTED]"
+				}
+				c.TLS = &tlsCopy
+			}
+			return &c
+		}
+		repCopy.Usage = redactChan(repCopy.Usage)
+		repCopy.Billing = redactChan(repCopy.Billing)
+		gwCopy.Reporting = &repCopy
+		cp.AIGateway = &gwCopy
 	}
 	return &cp
 }

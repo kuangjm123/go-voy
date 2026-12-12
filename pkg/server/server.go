@@ -34,7 +34,8 @@ const Version = "0.1.0"
 type Option func(*options)
 
 type options struct {
-	adsDialOptions []grpc.DialOption
+	adsDialOptions    []grpc.DialOption
+	reportDialOptions []grpc.DialOption
 }
 
 // WithADSDialOptions injects additional gRPC dial options into the ADS client
@@ -42,6 +43,14 @@ type options struct {
 func WithADSDialOptions(dialOpts ...grpc.DialOption) Option {
 	return func(o *options) {
 		o.adsDialOptions = append(o.adsDialOptions, dialOpts...)
+	}
+}
+
+// WithReportDialOptions injects additional gRPC dial options into the Usage
+// and Billing reporters (for example, a bufconn dialer in tests).
+func WithReportDialOptions(dialOpts ...grpc.DialOption) Option {
+	return func(o *options) {
+		o.reportDialOptions = append(o.reportDialOptions, dialOpts...)
 	}
 }
 
@@ -76,7 +85,7 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 		registry:  stats.NewRegistry(),
 		startTime: time.Now(),
 	}
-	rt, err := newGatewayRuntime(cfg, s.registry)
+	rt, err := newGatewayRuntime(cfg, s.registry, o.reportDialOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +95,7 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 	for i, clusterCfg := range cfg.StaticResources.Clusters {
 		if err := s.clusters.AddStatic(clusterCfg); err != nil {
 			s.clusters.Close()
-			_ = s.runtime.Close()
+			_ = s.runtime.Close(context.Background())
 			return nil, fmt.Errorf("static_resources.clusters[%d]: %w", i, err)
 		}
 	}
@@ -98,13 +107,13 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 		if err != nil {
 			s.clusters.Close()
 			s.listeners.Close()
-			_ = s.runtime.Close()
+			_ = s.runtime.Close(context.Background())
 			return nil, fmt.Errorf("static_resources.listeners[%d]: %w", i, err)
 		}
 		if err := s.listeners.AddOrUpdate(runtimeCfg); err != nil {
 			s.clusters.Close()
 			s.listeners.Close()
-			_ = s.runtime.Close()
+			_ = s.runtime.Close(context.Background())
 			return nil, err
 		}
 	}
@@ -124,7 +133,7 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 		if err != nil {
 			s.clusters.Close()
 			s.listeners.Close()
-			_ = s.runtime.Close()
+			_ = s.runtime.Close(context.Background())
 			return nil, err
 		}
 		s.istio = mod
@@ -139,6 +148,7 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 		ConfigDump: s.configDump,
 		ServerInfo: s.serverInfo,
 		XDS:        s.xdsStatus,
+		Reporting:  func() any { return s.runtime.ReportingStatus() },
 	})
 	return s, nil
 }
@@ -180,8 +190,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.istio != nil {
 		s.istio.Close()
 	}
+	_ = s.runtime.Close(ctx)
 	s.clusters.Close()
-	_ = s.runtime.Close()
 
 	adminCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -225,6 +235,7 @@ func (s *Server) configDump() any {
 		"bootstrap": s.cfg.Redacted(),
 		"clusters":  s.clusters.Snapshot(),
 		"listeners": s.listeners.Snapshot(),
+		"reporting": s.runtime.ReportingStatus(),
 	}
 	if s.istio != nil {
 		dump["xds"] = s.istio.Status()
@@ -333,13 +344,16 @@ func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Reg
 		switch filterCfg.Name {
 		case aigwfilter.FilterName:
 			factories = append(factories, aigwfilter.NewFactory(aigwfilter.Dependencies{
-				RouteHandle: handle,
-				Snapshots:   rt.Snapshots,
-				Secrets:     rt.Secrets,
-				Selector:    rt.Selector,
-				Cooldown:    rt.Cooldown,
-				Policy:      rt.Policy,
-				Metrics:     rt.Metrics,
+				NodeID:          rt.NodeID,
+				RouteHandle:     handle,
+				Snapshots:       rt.Snapshots,
+				Secrets:         rt.Secrets,
+				Selector:        rt.Selector,
+				Cooldown:        rt.Cooldown,
+				Policy:          rt.Policy,
+				UsageReporter:   rt.Usage,
+				BillingReporter: rt.Billing,
+				Metrics:         rt.Metrics,
 			}))
 		case "envoy.filters.http.router":
 			hasRouter = true

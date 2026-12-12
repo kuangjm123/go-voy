@@ -12,10 +12,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	aigwv1 "go-voy/api/aigw/v1"
 	"go-voy/pkg/aigw"
 	"go-voy/pkg/config"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/policy"
+	"go-voy/pkg/report"
 	"go-voy/pkg/router"
 	"go-voy/pkg/secret"
 )
@@ -30,14 +32,17 @@ var (
 
 // Dependencies are the shared runtime components injected into the AI filter.
 type Dependencies struct {
-	RouteHandle *router.ProviderHandle
-	Snapshots   *aigw.SnapshotStore
-	Secrets     *secret.Store
-	Selector    *aigw.PoolSelector
-	Cooldown    *aigw.CooldownTracker
-	Policy      policy.Engine
-	Metrics     *aigw.Metrics
-	RequireAuth bool
+	NodeID          string
+	RouteHandle     *router.ProviderHandle
+	Snapshots       *aigw.SnapshotStore
+	Secrets         *secret.Store
+	Selector        *aigw.PoolSelector
+	Cooldown        *aigw.CooldownTracker
+	Policy          policy.Engine
+	UsageReporter   report.UsageReporter
+	BillingReporter report.BillingReporter
+	Metrics         *aigw.Metrics
+	RequireAuth     bool
 }
 
 // NewFactory creates the go_voy.filters.http.aigw HTTP filter factory.
@@ -64,13 +69,37 @@ type filter struct {
 	aiCtx      *aigw.RequestContext
 	activeHeld bool
 
-	concLeases []*policy.ConcurrencyLease
-	tpmRes     []*policy.TPMReservation
-	quotaRes   []*policy.QuotaReservation
-	finOnce    sync.Once
+	requestUUID   string
+	requestID     string
+	apiPath       string
+	startedAt     time.Time
+	ttfb          time.Duration
+	responseCode  int
+	failureReason string
+	reqModel      string
+	configGen     uint64
+	isAIRoute     bool
+
+	concLeases     []*policy.ConcurrencyLease
+	tpmRes         []*policy.TPMReservation
+	quotaRes       []*policy.QuotaReservation
+	reserveEmitted bool
+	reservedMicros int64
+	reservedCurr   string
+	reservationID  string
+	finOnce        sync.Once
 }
 
 func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, endStream bool) voyhttp.FilterHeadersStatus {
+	f.startedAt = time.Now()
+	f.requestUUID = aigw.NewUUIDv4()
+	if ctx.Request != nil {
+		f.apiPath = ctx.Request.Path
+	}
+	if ctx.StreamInfo != nil {
+		f.requestID = ctx.StreamInfo.RequestID
+	}
+
 	provider := f.deps.RouteHandle.Get()
 	if provider == nil {
 		f.sendAIError(ctx, 503, "route configuration warming", "server_error", "warming", nil)
@@ -85,6 +114,7 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		return voyhttp.ContinueHeaders
 	}
 	f.route = route
+	f.isAIRoute = true
 
 	snap := f.deps.Snapshots.Get()
 	if snap == nil {
@@ -92,6 +122,7 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		return voyhttp.StopIterationHeaders
 	}
 	f.snap = snap
+	f.configGen = snap.Generation
 
 	if f.deps.RequireAuth || len(snap.VirtualKeys) > 0 {
 		vk, id, authErr := aigw.AuthenticateVirtualKey(snap, f.deps.Secrets, ctx.Request.Headers.Get("Authorization"))
@@ -144,6 +175,7 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		f.sendAIError(ctx, 400, err.Error(), "invalid_request_error", "invalid_request", nil)
 		return voyhttp.StopIterationData
 	}
+	f.reqModel = meta.Model
 
 	if f.vk != nil {
 		if permErr := aigw.CheckModelPermission(f.vk, meta.Model); permErr != nil {
@@ -177,6 +209,7 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 	}
 
 	resID := fmt.Sprintf("res-%d-%d", time.Now().UnixNano(), reservationSeq.Add(1))
+	f.reservationID = resID
 	var estTokens int64
 	var softBreached bool
 
@@ -277,6 +310,36 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 					f.deps.Metrics.RecordQuotaSoftLimit()
 				}
 				f.quotaRes = append(f.quotaRes, qRes)
+				if !f.reserveEmitted {
+					f.reserveEmitted = true
+					f.reservedCurr = qRes.Currency
+					if qRes.Unit == aigw.UnitMicros {
+						f.reservedMicros = qRes.Estimated
+					}
+					if f.deps.BillingReporter != nil {
+						var estPtr *int64
+						if qRes.Unit == aigw.UnitMicros {
+							v := qRes.Estimated
+							estPtr = &v
+						}
+						_ = f.deps.BillingReporter.PublishBilling(aigw.BuildBillingEvent(aigw.BillingEventInput{
+							RequestUUID:           f.requestUUID,
+							RequestID:             f.requestID,
+							ReservationID:         resID,
+							Identity:              f.identity,
+							EventType:             aigwv1.BillingEventType_BILLING_RESERVE,
+							Currency:              qRes.Currency,
+							EstimatedAmountMicros: estPtr,
+							Usage: aigw.Usage{
+								TotalTokens:    estTokens,
+								Source:         aigw.TokenUsageEstimated,
+								PricingVersion: "m4-local-estimate",
+							},
+							ConfigGeneration: snap.Generation,
+							NodeID:           f.deps.NodeID,
+						}))
+					}
+				}
 			}
 		}
 	}
@@ -296,21 +359,28 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 	}
 
 	aiCtx := &aigw.RequestContext{
-		Snapshot:          snap,
-		Identity:          f.identity,
-		VirtualKey:        f.vk,
-		RouteName:         f.route.Name,
-		RequestedModel:    meta.Model,
-		StreamRequested:   meta.Stream,
-		PrimaryPool:       primaryPool,
-		FallbackPolicy:    fb,
-		Plan:              plan,
-		AllowRetryPost:    allowRetryPost,
-		IdempotencyKey:    idemKey,
-		ReservationID:     resID,
-		EstimatedTokens:   estTokens,
-		SoftLimitBreached: softBreached,
-		ConfigGeneration:  snap.Generation,
+		Snapshot:             snap,
+		Identity:             f.identity,
+		VirtualKey:           f.vk,
+		RequestUUID:          f.requestUUID,
+		RequestID:            f.requestID,
+		NodeID:               f.deps.NodeID,
+		APIPath:              f.apiPath,
+		StartedAt:            f.startedAt,
+		RouteName:            f.route.Name,
+		RequestedModel:       meta.Model,
+		StreamRequested:      meta.Stream,
+		PrimaryPool:          primaryPool,
+		FallbackPolicy:       fb,
+		Plan:                 plan,
+		AllowRetryPost:       allowRetryPost,
+		IdempotencyKey:       idemKey,
+		ReservationID:        resID,
+		ReservedAmountMicros: f.reservedMicros,
+		ReservedCurrency:     f.reservedCurr,
+		EstimatedTokens:      estTokens,
+		SoftLimitBreached:    softBreached,
+		ConfigGeneration:     snap.Generation,
 		Executor: &attemptExecutor{
 			req:            ctx.Request,
 			requestedModel: meta.Model,
@@ -327,6 +397,15 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 }
 
 func (f *filter) EncodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, _ bool) voyhttp.FilterHeadersStatus {
+	if ctx.Response != nil {
+		f.responseCode = ctx.Response.StatusCode
+		if !f.startedAt.IsZero() && f.ttfb == 0 {
+			f.ttfb = time.Since(f.startedAt)
+		}
+	}
+	if ctx.StreamInfo != nil && ctx.StreamInfo.FailureReason != "" {
+		f.failureReason = ctx.StreamInfo.FailureReason
+	}
 	if f.aiCtx != nil && ctx.Response != nil {
 		hasBillable := false
 		for _, a := range f.aiCtx.Attempts {
@@ -336,6 +415,7 @@ func (f *filter) EncodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 			}
 		}
 		f.aiCtx.Usage = aigw.ExtractOpenAIUsage(ctx.Response.StatusCode, ctx.Response.Body, hasBillable)
+		f.aiCtx.TTFB = f.ttfb
 		f.finalize()
 	}
 	return voyhttp.ContinueHeaders
@@ -351,28 +431,14 @@ func (f *filter) OnDestroy() {
 	}
 }
 
-// finalize settles or releases all leases and reservations exactly once, using
-// a fresh background context so downstream cancellation never aborts cleanup.
+// finalize settles or releases all leases and reservations and emits terminal
+// UsageReport and BillingEvent exactly once, using a fresh background context.
 func (f *filter) finalize() {
 	f.finOnce.Do(func() {
-		if f.deps.Policy == nil {
-			return
-		}
-		if len(f.concLeases) == 0 && len(f.tpmRes) == 0 && len(f.quotaRes) == 0 {
-			return
-		}
 		finCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 
-		for _, lease := range f.concLeases {
-			_ = f.deps.Policy.ReleaseConcurrency(finCtx, lease)
-		}
-
-		// Determine settlement state:
-		//   1. aiCtx == nil or zero attempts (local reject before upstream) -> RELEASED
-		//   2. Usage.Source == UPSTREAM or ESTIMATED (2xx upstream response) -> SETTLED
-		//   3. Any attempt Billable (timeout/reset/cancel in flight) -> UNKNOWN (do NOT refund quota!)
-		//   4. Non-billable upstream rejection (e.g. 429/400/connect-failure before send) -> RELEASED
+		// 1. Determine settlement state
 		state := policy.QuotaReleased
 		var actualTokens int64
 		if f.aiCtx != nil && len(f.aiCtx.Attempts) > 0 {
@@ -391,27 +457,122 @@ func (f *filter) finalize() {
 			f.aiCtx.FinalizeState = string(state)
 		}
 
-		for _, res := range f.tpmRes {
-			switch state {
-			case policy.QuotaSettled:
-				_ = f.deps.Policy.SettleTPM(finCtx, res, actualTokens)
-			case policy.QuotaReleased:
-				_ = f.deps.Policy.ReleaseTPM(finCtx, res)
-			case policy.QuotaUnknown:
-				// Keep TPM reserved on uncertain outcome.
+		// 2. Release concurrency leases & settle/release TPM/Quota in policy engine
+		if f.deps.Policy != nil && (len(f.concLeases) > 0 || len(f.tpmRes) > 0 || len(f.quotaRes) > 0) {
+			for _, lease := range f.concLeases {
+				_ = f.deps.Policy.ReleaseConcurrency(finCtx, lease)
+			}
+			for _, res := range f.tpmRes {
+				switch state {
+				case policy.QuotaSettled:
+					_ = f.deps.Policy.SettleTPM(finCtx, res, actualTokens)
+				case policy.QuotaReleased:
+					_ = f.deps.Policy.ReleaseTPM(finCtx, res)
+				case policy.QuotaUnknown:
+				}
+			}
+			for _, res := range f.quotaRes {
+				switch state {
+				case policy.QuotaSettled:
+					actualAmount := aigw.EstimateQuotaAmount(res.Unit, actualTokens)
+					_ = f.deps.Policy.SettleQuota(finCtx, res, actualAmount)
+				case policy.QuotaReleased:
+					_ = f.deps.Policy.ReleaseQuota(finCtx, res)
+				case policy.QuotaUnknown:
+					_ = f.deps.Policy.MarkQuotaUnknown(finCtx, res)
+				}
 			}
 		}
 
-		for _, res := range f.quotaRes {
+		// 3. Emit terminal BillingEvent if a RESERVE was emitted
+		if f.reserveEmitted && f.deps.BillingReporter != nil {
+			var evType aigwv1.BillingEventType
+			var reason string
 			switch state {
 			case policy.QuotaSettled:
-				actualAmount := aigw.EstimateQuotaAmount(res.Unit, actualTokens)
-				_ = f.deps.Policy.SettleQuota(finCtx, res, actualAmount)
-			case policy.QuotaReleased:
-				_ = f.deps.Policy.ReleaseQuota(finCtx, res)
+				evType = aigwv1.BillingEventType_BILLING_SETTLE
+				reason = "settled"
 			case policy.QuotaUnknown:
-				_ = f.deps.Policy.MarkQuotaUnknown(finCtx, res)
+				evType = aigwv1.BillingEventType_BILLING_UNKNOWN
+				reason = f.failureReason
+				if reason == "" {
+					reason = "uncertain_outcome"
+				}
+			default:
+				evType = aigwv1.BillingEventType_BILLING_RELEASE
+				reason = f.failureReason
+				if reason == "" {
+					reason = "released"
+				}
 			}
+			var usage aigw.Usage
+			var attempts []aigw.AttemptRecord
+			var idemKey string
+			if f.aiCtx != nil {
+				usage = f.aiCtx.Usage
+				attempts = f.aiCtx.Attempts
+				idemKey = f.aiCtx.IdempotencyKey
+			}
+			var actualPtr *int64
+			if evType == aigwv1.BillingEventType_BILLING_SETTLE && f.reservedCurr != "" {
+				v := aigw.EstimateQuotaAmount(aigw.UnitMicros, actualTokens)
+				actualPtr = &v
+			}
+			_ = f.deps.BillingReporter.PublishBilling(aigw.BuildBillingEvent(aigw.BillingEventInput{
+				RequestUUID:        f.requestUUID,
+				RequestID:          f.requestID,
+				ReservationID:      f.reservationID,
+				IdempotencyKey:     idemKey,
+				Identity:           f.identity,
+				EventType:          evType,
+				Currency:           f.reservedCurr,
+				ActualAmountMicros: actualPtr,
+				Usage:              usage,
+				Attempts:           attempts,
+				Reason:             reason,
+				ConfigGeneration:   f.configGen,
+				NodeID:             f.deps.NodeID,
+			}))
+		}
+
+		// 4. Emit UsageReport for every AI route request (including local 400/401/403/429/503 rejects)
+		if f.isAIRoute && f.deps.UsageReporter != nil {
+			var upstreamModel string
+			var usage aigw.Usage
+			var attempts []aigw.AttemptRecord
+			if f.aiCtx != nil {
+				usage = f.aiCtx.Usage
+				attempts = f.aiCtx.Attempts
+				if len(f.aiCtx.Plan) > 0 {
+					idx := len(f.aiCtx.Attempts) - 1
+					if idx < 0 {
+						idx = 0
+					}
+					if idx < len(f.aiCtx.Plan) {
+						upstreamModel = f.aiCtx.Plan[idx].UpstreamModel
+					}
+				}
+			}
+			var dur time.Duration
+			if !f.startedAt.IsZero() {
+				dur = time.Since(f.startedAt)
+			}
+			_ = f.deps.UsageReporter.ReportUsage(aigw.BuildUsageReport(aigw.UsageReportInput{
+				RequestUUID:      f.requestUUID,
+				RequestID:        f.requestID,
+				NodeID:           f.deps.NodeID,
+				Duration:         dur,
+				TTFB:             f.ttfb,
+				Identity:         f.identity,
+				RequestedModel:   f.reqModel,
+				UpstreamModel:    upstreamModel,
+				APIPath:          f.apiPath,
+				ResponseCode:     f.responseCode,
+				FailureReason:    f.failureReason,
+				Usage:            usage,
+				ConfigGeneration: f.configGen,
+				Attempts:         attempts,
+			}))
 		}
 	})
 }
@@ -498,6 +659,8 @@ func retryAfterHeader(d time.Duration) voyhttp.HeaderMap {
 }
 
 func (f *filter) sendAIError(ctx *voyhttp.StreamContext, status int, msg, errType, code string, extra voyhttp.HeaderMap) {
+	f.responseCode = status
+	f.failureReason = code
 	body := aigw.OpenAIErrorBody(msg, errType, code)
 	ctx.SendLocalReplyWithHeaders(status, "application/json", body, extra)
 	if ctx.StreamInfo != nil {

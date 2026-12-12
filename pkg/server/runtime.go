@@ -1,9 +1,14 @@
 package server
 
 import (
+	"context"
+
+	"google.golang.org/grpc"
+
 	"go-voy/pkg/aigw"
 	"go-voy/pkg/config"
 	"go-voy/pkg/policy"
+	"go-voy/pkg/report"
 	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 )
@@ -11,36 +16,95 @@ import (
 // GatewayRuntime holds process-wide AI Gateway state shared across all
 // listeners and HTTP connection managers.
 type GatewayRuntime struct {
+	NodeID    string
 	Secrets   *secret.Store
 	Snapshots *aigw.SnapshotStore
 	Selector  *aigw.PoolSelector
 	Cooldown  *aigw.CooldownTracker
 	Policy    policy.Engine
+	Usage     report.UsageReporter
+	Billing   report.BillingReporter
 	Metrics   *aigw.Metrics
 }
 
-func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry) (*GatewayRuntime, error) {
+func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDialOpts []grpc.DialOption) (*GatewayRuntime, error) {
 	var redisCfg *config.RedisConfig
-	if cfg != nil && cfg.AIGateway != nil && cfg.AIGateway.PolicyStore != nil {
-		redisCfg = cfg.AIGateway.PolicyStore.Redis
+	var usageCfg, billingCfg *config.ReportChannelConfig
+	if cfg != nil && cfg.AIGateway != nil {
+		if cfg.AIGateway.PolicyStore != nil {
+			redisCfg = cfg.AIGateway.PolicyStore.Redis
+		}
+		if cfg.AIGateway.Reporting != nil {
+			usageCfg = cfg.AIGateway.Reporting.Usage
+			billingCfg = cfg.AIGateway.Reporting.Billing
+		}
 	}
+
 	polEngine, err := policy.NewEngine(redisCfg, registry)
 	if err != nil {
 		return nil, err
 	}
+
+	usageRep, err := report.NewGRPCUsageReporter(usageCfg, registry, reportDialOpts...)
+	if err != nil {
+		_ = polEngine.Close()
+		return nil, err
+	}
+
+	billingRep, err := report.NewGRPCBillingReporter(billingCfg, registry, reportDialOpts...)
+	if err != nil {
+		_ = usageRep.Close(context.Background())
+		_ = polEngine.Close()
+		return nil, err
+	}
+
+	var nodeID string
+	if cfg != nil {
+		nodeID = cfg.Node.ID
+	}
+
 	return &GatewayRuntime{
+		NodeID:    nodeID,
 		Secrets:   secret.NewStore(),
 		Snapshots: aigw.NewSnapshotStore(),
 		Selector:  aigw.NewPoolSelector(),
 		Cooldown:  aigw.NewCooldownTracker(),
 		Policy:    polEngine,
+		Usage:     usageRep,
+		Billing:   billingRep,
 		Metrics:   aigw.NewMetrics(registry),
 	}, nil
 }
 
-func (r *GatewayRuntime) Close() error {
-	if r == nil || r.Policy == nil {
+func (r *GatewayRuntime) ReportingStatus() map[string]report.ChannelStatus {
+	if r == nil {
 		return nil
 	}
-	return r.Policy.Close()
+	return map[string]report.ChannelStatus{
+		"usage":   r.Usage.Status(),
+		"billing": r.Billing.Status(),
+	}
+}
+
+func (r *GatewayRuntime) Close(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	var firstErr error
+	if r.Billing != nil {
+		if err := r.Billing.Close(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if r.Usage != nil {
+		if err := r.Usage.Close(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if r.Policy != nil {
+		if err := r.Policy.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }

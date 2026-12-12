@@ -223,21 +223,64 @@ func validateIstio(b *Bootstrap) error {
 }
 
 func validateAIGateway(b *Bootstrap) error {
-	if b.AIGateway == nil || b.AIGateway.PolicyStore == nil || b.AIGateway.PolicyStore.Redis == nil {
+	if b.AIGateway == nil {
 		return nil
 	}
-	r := b.AIGateway.PolicyStore.Redis
-	if r.Address == "" {
-		return fmt.Errorf("ai_gateway.policy_store.redis: address is required")
+	if b.AIGateway.PolicyStore != nil && b.AIGateway.PolicyStore.Redis != nil {
+		r := b.AIGateway.PolicyStore.Redis
+		if r.Address == "" {
+			return fmt.Errorf("ai_gateway.policy_store.redis: address is required")
+		}
+		if _, _, err := net.SplitHostPort(r.Address); err != nil {
+			return fmt.Errorf("ai_gateway.policy_store.redis: invalid address %q: %w", r.Address, err)
+		}
+		if r.DB < 0 {
+			return fmt.Errorf("ai_gateway.policy_store.redis: db must be >= 0")
+		}
+		if r.OperationTimeout < 0 {
+			return fmt.Errorf("ai_gateway.policy_store.redis: operation_timeout must be >= 0")
+		}
 	}
-	if _, _, err := net.SplitHostPort(r.Address); err != nil {
-		return fmt.Errorf("ai_gateway.policy_store.redis: invalid address %q: %w", r.Address, err)
+	if b.AIGateway.Reporting != nil {
+		if err := validateReportChannel("usage", b.AIGateway.Reporting.Usage, false); err != nil {
+			return err
+		}
+		if err := validateReportChannel("billing", b.AIGateway.Reporting.Billing, true); err != nil {
+			return err
+		}
 	}
-	if r.DB < 0 {
-		return fmt.Errorf("ai_gateway.policy_store.redis: db must be >= 0")
+	return nil
+}
+
+func validateReportChannel(name string, ch *ReportChannelConfig, requireOutbox bool) error {
+	if ch == nil {
+		return nil
 	}
-	if r.OperationTimeout < 0 {
-		return fmt.Errorf("ai_gateway.policy_store.redis: operation_timeout must be >= 0")
+	prefix := "ai_gateway.reporting." + name
+	if ch.GRPCAddress == "" {
+		return fmt.Errorf("%s: grpc_address is required", prefix)
+	}
+	if _, _, err := net.SplitHostPort(ch.GRPCAddress); err != nil {
+		return fmt.Errorf("%s: invalid grpc_address %q: %w", prefix, ch.GRPCAddress, err)
+	}
+	if ch.TLS != nil {
+		if ch.Insecure {
+			return fmt.Errorf("%s: tls and insecure cannot both be set", prefix)
+		}
+		if ch.TLS.CAFile == "" {
+			return fmt.Errorf("%s.tls: ca_file is required", prefix)
+		}
+		if (ch.TLS.CertFile == "") != (ch.TLS.KeyFile == "") {
+			return fmt.Errorf("%s.tls: cert_file and key_file must be set together", prefix)
+		}
+	} else if !ch.Insecure {
+		return fmt.Errorf("%s: either tls or insecure: true is required", prefix)
+	}
+	if requireOutbox && strings.TrimSpace(ch.OutboxDir) == "" {
+		return fmt.Errorf("%s: outbox_dir is required", prefix)
+	}
+	if ch.BatchSize < 0 || ch.FlushInterval < 0 || ch.RequestTimeout < 0 || ch.MaxOutboxBytes < 0 || ch.MaxQueueItems < 0 {
+		return fmt.Errorf("%s: sizes and durations must be >= 0", prefix)
 	}
 	return nil
 }
