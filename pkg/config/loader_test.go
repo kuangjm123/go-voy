@@ -177,7 +177,7 @@ static_resources:
 }
 
 func TestLoadExampleConfigs(t *testing.T) {
-	for _, rel := range []string{"../../configs/bootstrap.yaml", "../../configs/ads-bootstrap.yaml", "../../configs/tcp-proxy.yaml", "../../configs/aigw-m2-bootstrap.yaml", "../../configs/aigw-m3-bootstrap.yaml", "../../configs/aigw-m4-bootstrap.yaml", "../../configs/aigw-m5-bootstrap.yaml"} {
+	for _, rel := range []string{"../../configs/bootstrap.yaml", "../../configs/ads-bootstrap.yaml", "../../configs/tcp-proxy.yaml", "../../configs/aigw-m2-bootstrap.yaml", "../../configs/aigw-m3-bootstrap.yaml", "../../configs/aigw-m4-bootstrap.yaml", "../../configs/aigw-m5-bootstrap.yaml", "../../configs/aigw-m6-bootstrap.yaml"} {
 		if _, err := Load(rel); err != nil {
 			t.Fatalf("Load(%s): %v", rel, err)
 		}
@@ -203,5 +203,62 @@ func TestBootstrapRedacted(t *testing.T) {
 	}
 	if cfg.Istio.ADS.TLS.KeyFile != "/etc/govoy/key.pem" {
 		t.Fatalf("original KeyFile mutated: %q", cfg.Istio.ADS.TLS.KeyFile)
+	}
+
+	// Listener TLS key redaction & validation checks.
+	cfgWithListener := &Bootstrap{
+		StaticResources: StaticResources{
+			Listeners: []Listener{
+				{
+					Name:    "tls_in",
+					Address: "127.0.0.1:10443",
+					TLS: &DownstreamTLSConfig{
+						Enabled:  true,
+						CertFile: "/etc/govoy/ingress.crt",
+						KeyFile:  "/etc/govoy/ingress.key",
+					},
+				},
+			},
+		},
+	}
+	redListener := cfgWithListener.Redacted()
+	if redListener.StaticResources.Listeners[0].TLS.KeyFile != "[REDACTED]" {
+		t.Fatalf("redacted listener KeyFile = %q, want [REDACTED]", redListener.StaticResources.Listeners[0].TLS.KeyFile)
+	}
+	if cfgWithListener.StaticResources.Listeners[0].TLS.KeyFile != "/etc/govoy/ingress.key" {
+		t.Fatalf("original listener KeyFile mutated")
+	}
+}
+
+func TestParseDownstreamTLSValidation(t *testing.T) {
+	badTLS := []byte(`
+static_resources:
+  listeners:
+    - name: tls_in
+      address: 127.0.0.1:10443
+      tls:
+        enabled: true
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+`)
+	if _, err := Parse(badTLS); err == nil {
+		t.Fatal("expected error when tls.enabled without cert or secret")
+	}
+
+	sdsWithoutADS := []byte(`
+static_resources:
+  listeners:
+    - name: tls_in
+      address: 127.0.0.1:10443
+      tls:
+        enabled: true
+        server_certificate_secret: sds/ingress-cert
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+`)
+	if _, err := Parse(sdsWithoutADS); err == nil {
+		t.Fatal("expected error when listener SDS secret used without istio.ads")
 	}
 }

@@ -1,0 +1,15 @@
+server:
+  usage_address: 0.0.0.0:18011
+  billing_address: 0.0.0.0:18012
+  health_address: 0.0.0.0:18080
+  sweep_interval: 10s
+
+storage:
+  postgres:
+    dsn_env: AIGW_POSTGRES_DSN
+    auto_migrate: true
+    require: false # 生产环境建议设为 true；当 DSN 环境变量非空时若建连失败会直接 fail-fast 退出
+    max_open_conns: 25
+    max_idle_conns: 10
+    conn_max_lifetime: 30m
+    ping_timeout: 5s

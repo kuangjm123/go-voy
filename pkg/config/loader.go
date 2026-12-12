@@ -76,6 +76,15 @@ func (b *Bootstrap) ApplyDefaults() {
 	}
 	for i := range b.StaticResources.Listeners {
 		l := &b.StaticResources.Listeners[i]
+		if l.TLS != nil && (l.TLS.Enabled || l.TLS.CertFile != "" || l.TLS.KeyFile != "" || l.TLS.ServerCertificateSecret != "" || l.TLS.ValidationContextSecret != "" || l.TLS.CAFile != "") {
+			l.TLS.Enabled = true
+			if len(l.TLS.ALPNProtocols) == 0 {
+				l.TLS.ALPNProtocols = []string{"h2", "http/1.1"}
+			}
+			if l.TLS.MinVersion == "" {
+				l.TLS.MinVersion = "TLS12"
+			}
+		}
 		for j := range l.FilterChains {
 			fc := &l.FilterChains[j]
 			if fc.Name == "" {
@@ -145,6 +154,22 @@ func (b *Bootstrap) Validate() error {
 		listenerNames[l.Name] = struct{}{}
 		if _, _, err := net.SplitHostPort(l.Address); err != nil {
 			return fmt.Errorf("listener %q: invalid address %q: %w", l.Name, l.Address, err)
+		}
+		if l.MaxConcurrentConnections < 0 {
+			return fmt.Errorf("listener %q: max_concurrent_connections must be >= 0", l.Name)
+		}
+		if l.TLS != nil && l.TLS.Enabled {
+			if l.TLS.ServerCertificateSecret == "" && (l.TLS.CertFile == "" || l.TLS.KeyFile == "") {
+				return fmt.Errorf("listener %q: tls requires server_certificate_secret or both cert_file and key_file", l.Name)
+			}
+			if (l.TLS.ServerCertificateSecret != "" || l.TLS.ValidationContextSecret != "") && b.Istio.ADS == nil {
+				return fmt.Errorf("listener %q: tls sds secret requires istio.ads configuration", l.Name)
+			}
+			switch strings.ToUpper(l.TLS.MinVersion) {
+			case "", "TLS12", "TLS13":
+			default:
+				return fmt.Errorf("listener %q: unsupported tls min_version %q", l.Name, l.TLS.MinVersion)
+			}
 		}
 		if len(l.FilterChains) == 0 {
 			return fmt.Errorf("listener %q: at least one filter chain is required", l.Name)

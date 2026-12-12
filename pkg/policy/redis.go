@@ -2,6 +2,8 @@ package policy
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"sync/atomic"
@@ -11,9 +13,10 @@ import (
 )
 
 type redisBackend struct {
-	client *respClient
-	seq    atomic.Uint64
-	now    func() time.Time
+	client     *respClient
+	instanceID string
+	seq        atomic.Uint64
+	now        func() time.Time
 }
 
 func newRedisBackend(cfg respConfig) (*redisBackend, error) {
@@ -21,9 +24,12 @@ func newRedisBackend(cfg respConfig) (*redisBackend, error) {
 	if err != nil {
 		return nil, err
 	}
+	var rb [8]byte
+	_, _ = rand.Read(rb[:])
 	return &redisBackend{
-		client: cli,
-		now:    time.Now,
+		client:     cli,
+		instanceID: hex.EncodeToString(rb[:]),
+		now:        time.Now,
 	}, nil
 }
 
@@ -57,7 +63,7 @@ func (r *redisBackend) acquireConcurrency(ctx context.Context, policyName, scope
 	if keyTTLms < 1000 {
 		keyTTLms = 1000
 	}
-	token := fmt.Sprintf("lease-%d-%d", now.UnixNano(), r.seq.Add(1))
+	token := fmt.Sprintf("lease-%s-%d-%d", r.instanceID, now.UnixNano(), r.seq.Add(1))
 	key := fmt.Sprintf("aigw:conc:%s:%s", policyName, scopeKey)
 
 	val, err := r.client.Eval(ctx, luaAcquireConcurrency, []string{key},

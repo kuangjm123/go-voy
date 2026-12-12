@@ -1,0 +1,18 @@
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+COPY third_party/ ./third_party/
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/aigw-control-plane ./cmd/aigw-control-plane
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=builder /out/aigw-control-plane /usr/local/bin/aigw-control-plane
+COPY configs/control-plane.yaml /etc/aigw/control-plane.yaml
+
+USER 65532:65532
+EXPOSE 18011 18012 18080
+ENTRYPOINT ["/usr/local/bin/aigw-control-plane"]
+CMD ["-c", "/etc/aigw/control-plane.yaml"]

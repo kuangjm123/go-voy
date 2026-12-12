@@ -1,0 +1,61 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["local-pg"]
+    environment:
+      POSTGRES_USER: ${PG_USER:-aigw}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-aigw_dev_pass}
+      POSTGRES_DB: ${PG_DB:-aigw_ledger}
+    ports: ["5432:5432"]
+    volumes: ["pg_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-aigw} -d ${PG_DB:-aigw_ledger}"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  control-plane:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.controlplane
+    command: ["-c", "/etc/aigw/control-plane.yaml"]
+    environment:
+      # --profile local-pg 时默认连接内置 postgres 服务；
+      # 连接外部托管 PG 时只需覆盖 AIGW_POSTGRES_DSN 环境变量即可，无需启动 postgres 服务。
+      AIGW_POSTGRES_DSN: ${AIGW_POSTGRES_DSN:-postgres://aigw:aigw_dev_pass@postgres:5432/aigw_ledger?sslmode=disable}
+    volumes:
+      - ../configs/control-plane.yaml:/etc/aigw/control-plane.yaml:ro
+    ports: ["18011:18011", "18012:18012", "18080:18080"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/aigw-control-plane", "-healthcheck", "http://127.0.0.1:18080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  govoy:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.govoy
+    command: ["-c", "/etc/govoy/bootstrap.yaml"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      control-plane:
+        condition: service_healthy
+    volumes:
+      - ../configs/aigw-m5-bootstrap.yaml:/etc/govoy/bootstrap.yaml:ro
+      - govoy_outbox:/var/lib/govoy/outbox
+    ports: ["10080:10080", "10443:10443", "9901:9901"]
+
+volumes:
+  pg_data:
+  govoy_outbox:

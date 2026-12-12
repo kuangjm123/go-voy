@@ -3,7 +3,6 @@ package aigw
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"go-voy/pkg/aigw/codec"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/secret"
 )
@@ -21,7 +21,7 @@ const (
 	maxModelLength = 128
 )
 
-// ChatRequestMeta holds the fields extracted from an OpenAI chat completions JSON body.
+// ChatRequestMeta holds the fields extracted from an AI request JSON body.
 type ChatRequestMeta struct {
 	Model  string
 	Stream bool
@@ -36,103 +36,23 @@ func ParseChatCompletionsBody(contentType string, body []byte) (ChatRequestMeta,
 // ParseChatCompletionsBodyWithLimits validates and extracts model and stream
 // with explicit JSON nesting depth and model name length caps.
 func ParseChatCompletionsBodyWithLimits(contentType string, body []byte, maxDepth, maxModelLen int) (ChatRequestMeta, error) {
-	if maxDepth <= 0 {
-		maxDepth = maxJSONDepth
-	}
-	if maxModelLen <= 0 {
-		maxModelLen = maxModelLength
-	}
-	if contentType != "" {
-		mediaType := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
-		if mediaType != "application/json" {
-			return ChatRequestMeta{}, fmt.Errorf("unsupported Content-Type %q: expected application/json", mediaType)
-		}
-	}
-	if len(bytes.TrimSpace(body)) == 0 {
-		return ChatRequestMeta{}, errors.New("request body is empty")
-	}
-	if err := checkJSONDepth(body, maxDepth); err != nil {
-		return ChatRequestMeta{}, err
-	}
-
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return ChatRequestMeta{}, fmt.Errorf("malformed JSON body: %w", err)
-	}
-	rawModel, ok := obj["model"]
-	if !ok {
-		return ChatRequestMeta{}, errors.New("missing required field \"model\"")
-	}
-	var model string
-	if err := json.Unmarshal(rawModel, &model); err != nil {
-		return ChatRequestMeta{}, errors.New("field \"model\" must be a string")
-	}
-	model = strings.TrimSpace(model)
-	if model == "" {
-		return ChatRequestMeta{}, errors.New("field \"model\" must be non-empty")
-	}
-	if len(model) > maxModelLen {
-		return ChatRequestMeta{}, fmt.Errorf("field \"model\" exceeds %d bytes", maxModelLen)
-	}
-
-	var stream bool
-	if rawStream, ok := obj["stream"]; ok && len(bytes.TrimSpace(rawStream)) > 0 && string(bytes.TrimSpace(rawStream)) != "null" {
-		if err := json.Unmarshal(rawStream, &stream); err != nil {
-			return ChatRequestMeta{}, errors.New("field \"stream\" must be a boolean")
-		}
-	}
-	return ChatRequestMeta{Model: model, Stream: stream}, nil
+	return ParseRequestBodyForProtocol(codec.ProtocolOpenAIChat, contentType, body, maxDepth, maxModelLen)
 }
 
-func checkJSONDepth(data []byte, limit int) error {
-	depth := 0
-	inString := false
-	escaped := false
-	for _, b := range data {
-		if inString {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if b == '\\' {
-				escaped = true
-				continue
-			}
-			if b == '"' {
-				inString = false
-			}
-			continue
-		}
-		switch b {
-		case '"':
-			inString = true
-		case '{', '[':
-			depth++
-			if depth > limit {
-				return fmt.Errorf("JSON nesting depth exceeds %d", limit)
-			}
-		case '}', ']':
-			if depth > 0 {
-				depth--
-			}
-		}
+// ParseRequestBodyForProtocol validates and extracts model and stream across
+// supported downstream wire protocols.
+func ParseRequestBodyForProtocol(style codec.Protocol, contentType string, body []byte, maxDepth, maxModelLen int) (ChatRequestMeta, error) {
+	meta, err := codec.ExtractRequestMeta(style, contentType, body, maxDepth, maxModelLen)
+	if err != nil {
+		return ChatRequestMeta{}, err
 	}
-	return nil
+	return ChatRequestMeta{Model: meta.Model, Stream: meta.Stream}, nil
 }
 
 // RewriteModelInJSON replaces only the top-level "model" field in a JSON object
 // while preserving all other fields verbatim.
 func RewriteModelInJSON(body []byte, upstreamModel string) ([]byte, error) {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return nil, err
-	}
-	encodedModel, err := json.Marshal(upstreamModel)
-	if err != nil {
-		return nil, err
-	}
-	obj["model"] = json.RawMessage(encodedModel)
-	return json.Marshal(obj)
+	return codec.RewriteModelInJSON(body, upstreamModel)
 }
 
 // OpenAIErrorBody encodes an OpenAI-compatible JSON error payload.
@@ -180,8 +100,18 @@ func BuildUpstreamAttemptRequest(
 	if u.Path == "" {
 		u.Path = "/"
 	}
+	fromStyle := codec.DetectDownstreamProtocol(u.Path, func(k string) string {
+		if req.Headers == nil {
+			return ""
+		}
+		return req.Headers.Get(k)
+	})
+	toStyle := codec.ParseProtocol(candidate.APIStyle)
+
 	if rewrite.PrefixRewrite != "" && rewrite.MatchedPrefix != "" && strings.HasPrefix(u.Path, rewrite.MatchedPrefix) {
 		u.Path = rewrite.PrefixRewrite + strings.TrimPrefix(u.Path, rewrite.MatchedPrefix)
+	} else if fromStyle != toStyle {
+		u.Path = codec.DefaultPath(toStyle)
 	}
 
 	baseU, err := url.Parse(candidate.BaseURL)
@@ -196,23 +126,24 @@ func BuildUpstreamAttemptRequest(
 	apiKey := strings.TrimRight(string(credBytes), "\r\n")
 
 	body := req.Body
+	targetModel := ""
 	if candidate.UpstreamModel != "" && candidate.UpstreamModel != requestedModel {
-		rewritten, err := RewriteModelInJSON(body, candidate.UpstreamModel)
+		targetModel = candidate.UpstreamModel
+	} else if fromStyle != toStyle && candidate.UpstreamModel != "" {
+		targetModel = candidate.UpstreamModel
+	}
+	if fromStyle != toStyle || targetModel != "" {
+		encoded, err := codec.EncodeUpstreamRequest(fromStyle, toStyle, body, targetModel)
 		if err != nil {
-			return nil, fmt.Errorf("rewrite model: %w", err)
+			return nil, fmt.Errorf("encode upstream request (%s -> %s): %w", fromStyle, toStyle, err)
 		}
-		body = rewritten
+		body = encoded
 	}
 
 	headers := voyhttp.CloneHeader(req.Headers)
 	voyhttp.RemoveHopByHop(headers)
 	headers.Del("Content-Length")
 	headers.Del("Host")
-	// Strip any downstream client credentials before injecting provider credentials.
-	headers.Del("Authorization")
-	headers.Del("Proxy-Authorization")
-	headers.Del("X-Api-Key")
-	headers.Del("Api-Key")
 
 	for k, v := range rewrite.RequestHeadersToAdd {
 		headers.Set(k, v)
@@ -221,7 +152,8 @@ func BuildUpstreamAttemptRequest(
 		headers.Del(k)
 	}
 
-	headers.Set("Authorization", "Bearer "+apiKey)
+	// Strip any downstream client credentials and inject provider-specific auth.
+	codec.ApplyUpstreamAuth(toStyle, candidate.Provider, apiKey, headers)
 	headers.Set("Accept-Encoding", "identity")
 	if idempotencyKey != "" {
 		headers.Set("Idempotency-Key", idempotencyKey)

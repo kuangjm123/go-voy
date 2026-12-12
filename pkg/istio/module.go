@@ -38,6 +38,7 @@ type Options struct {
 	Secrets           *secret.Store
 	AIGW              *aigw.SnapshotStore
 	Security          *aigw.SecurityPolicy
+	ListenerSecrets   []coordinator.ListenerSecretRef
 	EnableM3Resources bool
 	Registry          *stats.Registry
 	DialOptions       []grpc.DialOption
@@ -104,10 +105,27 @@ func New(opts Options) (*Module, error) {
 			Required: requiredSet[xds.RouteType],
 		})
 	}
-	if opts.Secrets != nil || requiredSet[xds.SecretType] {
+	initSecretSet := make(map[string]struct{})
+	for _, ref := range opts.ListenerSecrets {
+		if ref.ServerCertSecret != "" {
+			initSecretSet[ref.ServerCertSecret] = struct{}{}
+		}
+		if ref.ValidationContextSecret != "" {
+			initSecretSet[ref.ValidationContextSecret] = struct{}{}
+		}
+	}
+	initSecretNames := make([]string, 0, len(initSecretSet))
+	for name := range initSecretSet {
+		initSecretNames = append(initSecretNames, name)
+	}
+	sort.Strings(initSecretNames)
+	if len(initSecretNames) == 0 {
+		initSecretNames = []string{"__none__"}
+	}
+	if opts.Secrets != nil || requiredSet[xds.SecretType] || len(opts.ListenerSecrets) > 0 {
 		subs = append(subs, ads.Subscription{
 			TypeURL:  xds.SecretType,
-			Names:    []string{"__none__"}, // replaced dynamically via SetResourceNames as CDS/Pool references arrive
+			Names:    initSecretNames,
 			Required: requiredSet[xds.SecretType],
 		})
 	}
@@ -149,11 +167,12 @@ func New(opts Options) (*Module, error) {
 	}
 
 	coord := coordinator.NewWithOptions(coordinator.Options{
-		Clusters:     opts.Clusters,
-		RouteHandles: opts.RouteHandles,
-		Secrets:      opts.Secrets,
-		AIGW:         opts.AIGW,
-		Security:     opts.Security,
+		Clusters:        opts.Clusters,
+		RouteHandles:    opts.RouteHandles,
+		Secrets:         opts.Secrets,
+		AIGW:            opts.AIGW,
+		Security:        opts.Security,
+		ListenerSecrets: opts.ListenerSecrets,
 	})
 	client, err := ads.New(ads.Config{
 		Node: &corev3.Node{
@@ -181,13 +200,16 @@ func New(opts Options) (*Module, error) {
 		}
 		return client.SetResourceNames(xds.EndpointType, names)
 	})
-	if opts.Secrets != nil || requiredSet[xds.SecretType] {
+	if opts.Secrets != nil || requiredSet[xds.SecretType] || len(opts.ListenerSecrets) > 0 {
 		coord.SetSecretNamesObserver(func(names []string) error {
 			if len(names) == 0 {
 				return client.SetResourceNames(xds.SecretType, []string{"__none__"})
 			}
 			return client.SetResourceNames(xds.SecretType, names)
 		})
+	}
+	if len(opts.ListenerSecrets) > 0 {
+		coord.SyncListenerSecrets()
 	}
 
 	return &Module{

@@ -1,0 +1,22 @@
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+COPY third_party/ ./third_party/
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/govoy ./cmd/govoy
+
+FROM alpine:3.21 AS outbox-prep
+RUN mkdir -p /var/lib/govoy/outbox/usage /var/lib/govoy/outbox/billing && chown -R 65532:65532 /var/lib/govoy
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=builder /out/govoy /usr/local/bin/govoy
+COPY --from=outbox-prep --chown=65532:65532 /var/lib/govoy /var/lib/govoy
+COPY configs/aigw-m5-bootstrap.yaml /etc/govoy/bootstrap.yaml
+
+USER 65532:65532
+EXPOSE 10080 10443 9901
+ENTRYPOINT ["/usr/local/bin/govoy"]
+CMD ["-c", "/etc/govoy/bootstrap.yaml"]

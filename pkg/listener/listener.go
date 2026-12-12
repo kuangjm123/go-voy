@@ -3,6 +3,8 @@
 package listener
 
 import (
+	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"sort"
@@ -74,23 +76,30 @@ func (m *FilterChainManager) Chains() []*FilterChain { return m.chains }
 
 // ListenerConfig is the runtime listener definition.
 type ListenerConfig struct {
-	Name         string
-	Address      string
-	FilterChains []FilterChainConfig
+	Name                     string
+	Address                  string
+	TLS                      *TLSConfig
+	H2Handler                func(net.Conn)
+	H2Drain                  func(context.Context) error
+	H2Close                  func() error
+	MaxConcurrentConnections int
+	FilterChains             []FilterChainConfig
 }
 
 type listenerStats struct {
 	cxTotal     *stats.Counter
 	cxDestroyed *stats.Counter
 	cxActive    *stats.Gauge
+	cxOverflow  *stats.Counter
 }
 
 // Listener owns a bound socket and accepts connections.
 type Listener struct {
-	cfg    ListenerConfig
-	scope  *stats.Scope
-	stats  *listenerStats
-	chains *FilterChainManager
+	cfg       ListenerConfig
+	scope     *stats.Scope
+	stats     *listenerStats
+	chains    *FilterChainManager
+	tlsConfig *tls.Config
 
 	ln      net.Listener
 	connIDs network.ConnIDGenerator
@@ -107,21 +116,27 @@ func New(cfg ListenerConfig, registry *stats.Registry) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	tlsCfg, err := BuildDownstreamTLSConfig(cfg.TLS)
+	if err != nil {
+		return nil, fmt.Errorf("listener %q: %w", cfg.Name, err)
+	}
 	ln, err := net.Listen("tcp", cfg.Address)
 	if err != nil {
 		return nil, fmt.Errorf("listener %q: listen %s: %w", cfg.Name, cfg.Address, err)
 	}
 	scope := registry.Scope("listener." + cfg.Name + ".")
 	return &Listener{
-		cfg:    cfg,
-		scope:  scope,
-		chains: chains,
-		ln:     ln,
-		conns:  make(map[uint64]network.Connection),
+		cfg:       cfg,
+		scope:     scope,
+		chains:    chains,
+		tlsConfig: tlsCfg,
+		ln:        ln,
+		conns:     make(map[uint64]network.Connection),
 		stats: &listenerStats{
 			cxTotal:     scope.Counter("downstream_cx_total"),
 			cxDestroyed: scope.Counter("downstream_cx_destroy"),
 			cxActive:    scope.Gauge("downstream_cx_active"),
+			cxOverflow:  scope.Counter("downstream_cx_overflow"),
 		},
 	}, nil
 }
@@ -141,17 +156,23 @@ func (l *Listener) acceptLoop() {
 		networkConn := network.NewConnection(conn, id)
 
 		l.mu.Lock()
+		if l.cfg.MaxConcurrentConnections > 0 && len(l.conns) >= l.cfg.MaxConcurrentConnections {
+			l.mu.Unlock()
+			l.stats.cxOverflow.Inc()
+			_ = conn.Close()
+			continue
+		}
 		l.conns[id] = networkConn
 		l.mu.Unlock()
 
 		l.stats.cxTotal.Inc()
 		l.stats.cxActive.Inc()
 		l.wg.Add(1)
-		go l.handle(networkConn)
+		go l.handle(networkConn, conn)
 	}
 }
 
-func (l *Listener) handle(conn network.Connection) {
+func (l *Listener) handle(conn network.Connection, rawConn net.Conn) {
 	defer l.wg.Done()
 	defer func() {
 		l.mu.Lock()
@@ -160,6 +181,26 @@ func (l *Listener) handle(conn network.Connection) {
 		l.stats.cxActive.Dec()
 		l.stats.cxDestroyed.Inc()
 	}()
+
+	if l.tlsConfig != nil {
+		tlsConn := tls.Server(rawConn, l.tlsConfig)
+		_ = tlsConn.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := tlsConn.Handshake(); err != nil {
+			_ = tlsConn.Close()
+			return
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+		if tlsConn.ConnectionState().NegotiatedProtocol == "h2" && l.cfg.H2Handler != nil {
+			l.cfg.H2Handler(tlsConn)
+			return
+		}
+		conn = network.NewConnection(tlsConn, conn.ID())
+		l.mu.Lock()
+		if _, ok := l.conns[conn.ID()]; ok {
+			l.conns[conn.ID()] = conn
+		}
+		l.mu.Unlock()
+	}
 
 	chain := l.chains.FindChain(ChainInfo{DestinationPort: localPort(l.ln.Addr())})
 	if chain == nil {
@@ -188,6 +229,13 @@ func (l *Listener) Drain(timeout time.Duration) {
 	l.mu.Unlock()
 
 	_ = l.ln.Close()
+	if l.cfg.H2Drain != nil {
+		go func() {
+			dctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			_ = l.cfg.H2Drain(dctx)
+		}()
+	}
 	done := make(chan struct{})
 	go func() {
 		l.wg.Wait()
@@ -206,6 +254,9 @@ func (l *Listener) Close() {
 	l.closing = true
 	l.mu.Unlock()
 	_ = l.ln.Close()
+	if l.cfg.H2Close != nil {
+		_ = l.cfg.H2Close()
+	}
 	l.closeAllConnections()
 }
 

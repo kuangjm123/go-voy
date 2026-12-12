@@ -136,6 +136,7 @@ func (p *SSEParser) dispatchEvent() {
 	p.eventsSeen++
 
 	var ev struct {
+		Type    string `json:"type"`
 		Choices []struct {
 			Delta struct {
 				Content          string `json:"content"`
@@ -151,7 +152,24 @@ func (p *SSEParser) dispatchEvent() {
 			PromptTokens     int64 `json:"prompt_tokens"`
 			CompletionTokens int64 `json:"completion_tokens"`
 			TotalTokens      int64 `json:"total_tokens"`
+			InputTokens      int64 `json:"input_tokens"`
+			OutputTokens     int64 `json:"output_tokens"`
 		} `json:"usage"`
+		Delta   json.RawMessage `json:"delta"`
+		Message *struct {
+			Usage *struct {
+				InputTokens              int64 `json:"input_tokens"`
+				CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+			} `json:"usage"`
+		} `json:"message"`
+		Response *struct {
+			Usage *struct {
+				InputTokens  int64 `json:"input_tokens"`
+				OutputTokens int64 `json:"output_tokens"`
+				TotalTokens  int64 `json:"total_tokens"`
+			} `json:"usage"`
+		} `json:"response"`
 	}
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return
@@ -164,6 +182,59 @@ func (p *SSEParser) dispatchEvent() {
 			deltaLen += len(tc.Function.Arguments)
 		}
 	}
+
+	switch ev.Type {
+	case "message_start":
+		if ev.Message != nil && ev.Message.Usage != nil {
+			u := ev.Message.Usage
+			p.promptTokens = u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+			p.totalTokens = p.promptTokens + p.completionTokens
+		}
+	case "content_block_delta":
+		var anthDelta struct {
+			Text        string `json:"text"`
+			Thinking    string `json:"thinking"`
+			PartialJSON string `json:"partial_json"`
+		}
+		if json.Unmarshal(ev.Delta, &anthDelta) == nil {
+			deltaLen += len(anthDelta.Text) + len(anthDelta.Thinking) + len(anthDelta.PartialJSON)
+		}
+	case "message_delta":
+		if ev.Usage != nil {
+			comp := ev.Usage.OutputTokens
+			if comp == 0 {
+				comp = ev.Usage.CompletionTokens
+			}
+			if comp > 0 {
+				p.completionTokens = comp
+				p.totalTokens = p.promptTokens + p.completionTokens
+				p.hasUsage = true
+			}
+		}
+	case "message_stop":
+		p.sawDone = true
+	case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.refusal.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.tool_search_call.arguments.delta":
+		var deltaStr string
+		if json.Unmarshal(ev.Delta, &deltaStr) == nil {
+			deltaLen += len(deltaStr)
+		}
+	case "response.completed", "response.incomplete":
+		p.sawDone = true
+		if ev.Response != nil && ev.Response.Usage != nil {
+			u := ev.Response.Usage
+			total := u.TotalTokens
+			if total == 0 {
+				total = u.InputTokens + u.OutputTokens
+			}
+			if total > 0 || u.InputTokens > 0 || u.OutputTokens > 0 {
+				p.hasUsage = true
+				p.promptTokens = u.InputTokens
+				p.completionTokens = u.OutputTokens
+				p.totalTokens = total
+			}
+		}
+	}
+
 	if deltaLen > 0 {
 		p.contentBytes += int64(deltaLen)
 		now := time.Now()
@@ -173,7 +244,7 @@ func (p *SSEParser) dispatchEvent() {
 		p.lastTokenAt = now
 	}
 
-	if ev.Usage != nil {
+	if ev.Type == "" && ev.Usage != nil {
 		u := ev.Usage
 		total := u.TotalTokens
 		if total == 0 {
@@ -222,10 +293,14 @@ func (p *SSEParser) Finish(aborted bool) SSEParseResult {
 		if comp < 1 {
 			comp = 1
 		}
+		prompt := p.promptTokens
+		if prompt == 0 {
+			prompt = p.promptEst
+		}
 		res.Usage = Usage{
-			PromptTokens:     p.promptEst,
+			PromptTokens:     prompt,
 			CompletionTokens: comp,
-			TotalTokens:      p.promptEst + comp,
+			TotalTokens:      prompt + comp,
 			Source:           TokenUsageEstimated,
 			PricingVersion:   "m5-stream",
 		}

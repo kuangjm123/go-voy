@@ -152,6 +152,20 @@ func (b *Bootstrap) Redacted() *Bootstrap {
 		}
 		cp.StaticResources.Clusters = clustersCopy
 	}
+	if len(b.StaticResources.Listeners) > 0 {
+		listenersCopy := make([]Listener, len(b.StaticResources.Listeners))
+		copy(listenersCopy, b.StaticResources.Listeners)
+		for i := range listenersCopy {
+			if listenersCopy[i].TLS != nil {
+				tlsCopy := *listenersCopy[i].TLS
+				if tlsCopy.KeyFile != "" {
+					tlsCopy.KeyFile = "[REDACTED]"
+				}
+				listenersCopy[i].TLS = &tlsCopy
+			}
+		}
+		cp.StaticResources.Listeners = listenersCopy
+	}
 	if b.AIGateway != nil && b.AIGateway.Reporting != nil {
 		gwCopy := *b.AIGateway
 		repCopy := *b.AIGateway.Reporting
@@ -221,11 +235,26 @@ type StaticResources struct {
 	Clusters  []Cluster  `yaml:"clusters"`
 }
 
+// DownstreamTLSConfig configures TLS/mTLS termination for a static listener.
+type DownstreamTLSConfig struct {
+	Enabled                 bool     `yaml:"enabled"`
+	CertFile                string   `yaml:"cert_file"`
+	KeyFile                 string   `yaml:"key_file"`
+	CAFile                  string   `yaml:"ca_file"`
+	ServerCertificateSecret string   `yaml:"server_certificate_secret"`
+	ValidationContextSecret string   `yaml:"validation_context_secret"`
+	RequireClientCert       bool     `yaml:"require_client_cert"`
+	ALPNProtocols           []string `yaml:"alpn_protocols"`
+	MinVersion              string   `yaml:"min_version"`
+}
+
 // Listener is a static listener definition.
 type Listener struct {
-	Name         string        `yaml:"name"`
-	Address      string        `yaml:"address"`
-	FilterChains []FilterChain `yaml:"filter_chains"`
+	Name                     string               `yaml:"name"`
+	Address                  string               `yaml:"address"`
+	TLS                      *DownstreamTLSConfig `yaml:"tls"`
+	MaxConcurrentConnections int                  `yaml:"max_concurrent_connections"`
+	FilterChains             []FilterChain        `yaml:"filter_chains"`
 }
 
 // FilterChain is a list of network filters and the match conditions that

@@ -39,6 +39,14 @@ type SecretNamesObserver func(names []string) error
 // service names changes so the ADS client can update its dynamic EDS subscription.
 type EndpointNamesObserver func(names []string) error
 
+// ListenerSecretRef identifies SDS secrets referenced by a static listener's
+// downstream TLS configuration so ADS subscribes to and warms them.
+type ListenerSecretRef struct {
+	ListenerName            string
+	ServerCertSecret        string
+	ValidationContextSecret string
+}
+
 // Options configures a Coordinator.
 type Options struct {
 	Clusters        *upstream.Manager
@@ -46,6 +54,7 @@ type Options struct {
 	Secrets         *secret.Store
 	AIGW            *aigw.SnapshotStore
 	Security        *aigw.SecurityPolicy
+	ListenerSecrets []ListenerSecretRef
 	OnWarming       WarmingObserver
 	OnSecretNames   SecretNamesObserver
 	OnEndpointNames EndpointNamesObserver
@@ -98,6 +107,7 @@ type Coordinator struct {
 	stagedVirtualKeys    map[string]*aigw.VirtualKey // keyed by key_id
 	stagedRateLimits     map[string]*aigw.RateLimitPolicy
 	stagedQuotas         map[string]*aigw.QuotaPolicy
+	listenerSecrets      []ListenerSecretRef
 	lastSecretNames      []string
 	lastEndpointNames    []string
 
@@ -139,6 +149,7 @@ func NewWithOptions(opts Options) *Coordinator {
 		stagedVirtualKeys:    make(map[string]*aigw.VirtualKey),
 		stagedRateLimits:     make(map[string]*aigw.RateLimitPolicy),
 		stagedQuotas:         make(map[string]*aigw.QuotaPolicy),
+		listenerSecrets:      append([]ListenerSecretRef(nil), opts.ListenerSecrets...),
 		warmingReasons:       make(map[xds.TypeURL]string),
 		lastErrors:           make(map[xds.TypeURL]string),
 	}
@@ -191,6 +202,13 @@ func (c *Coordinator) SetEndpointNamesObserver(fn EndpointNamesObserver) {
 	c.mu.Lock()
 	c.onEndpointNames = fn
 	c.mu.Unlock()
+}
+
+// SyncListenerSecrets synchronizes initial SDS subscriptions and warming
+// state for listener TLS secrets configured in bootstrap.
+func (c *Coordinator) SyncListenerSecrets() {
+	c.syncSecretNames()
+	c.reconcile(nil)
 }
 
 // Apply implements ads.Applier. An error return causes ads.Client to send a
@@ -568,6 +586,14 @@ func (c *Coordinator) syncSecretNames() {
 			set[vk.Verifier.SecretName] = struct{}{}
 		}
 	}
+	for _, ref := range c.listenerSecrets {
+		if ref.ServerCertSecret != "" {
+			set[ref.ServerCertSecret] = struct{}{}
+		}
+		if ref.ValidationContextSecret != "" {
+			set[ref.ValidationContextSecret] = struct{}{}
+		}
+	}
 	names := make([]string, 0, len(set))
 	for name := range set {
 		names = append(names, name)
@@ -640,6 +666,23 @@ func (c *Coordinator) reconcile(precompiled map[string]*router.Provider) {
 	}
 	c.setWarmingReasonLocked(xds.ClusterType, cdsProblems)
 	c.setWarmingReasonLocked(xds.EndpointType, edsProblems)
+
+	var listenerSecretProblems []string
+	for _, ref := range c.listenerSecrets {
+		if ref.ServerCertSecret != "" {
+			if c.secrets == nil || !c.secrets.Has(ref.ServerCertSecret, secret.KindTLSCertificate) {
+				listenerSecretProblems = append(listenerSecretProblems,
+					fmt.Sprintf("listener %q waiting for tls_certificate secret %q", ref.ListenerName, ref.ServerCertSecret))
+			}
+		}
+		if ref.ValidationContextSecret != "" {
+			if c.secrets == nil || !c.secrets.Has(ref.ValidationContextSecret, secret.KindValidationContext) {
+				listenerSecretProblems = append(listenerSecretProblems,
+					fmt.Sprintf("listener %q waiting for validation_context secret %q", ref.ListenerName, ref.ValidationContextSecret))
+			}
+		}
+	}
+	c.setWarmingReasonLocked(xds.SecretType, listenerSecretProblems)
 
 	// 2. Evaluate ProviderPool readiness (clusters + generic secrets).
 	poolReady := make(map[string]bool, len(c.stagedPools))

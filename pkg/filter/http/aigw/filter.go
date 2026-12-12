@@ -14,6 +14,7 @@ import (
 
 	aigwv1 "go-voy/api/aigw/v1"
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/aigw/codec"
 	"go-voy/pkg/config"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/policy"
@@ -92,7 +93,9 @@ type filter struct {
 	streaming        bool
 	streamed         bool
 	streamActiveHeld bool
+	downstreamProto  codec.Protocol
 	sseParser        *aigw.SSEParser
+	streamAdapter    *codec.StreamAdapter
 }
 
 func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, endStream bool) voyhttp.FilterHeadersStatus {
@@ -130,7 +133,7 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 	f.configGen = snap.Generation
 
 	if f.deps.RequireAuth || len(snap.VirtualKeys) > 0 {
-		vk, id, authErr := aigw.AuthenticateVirtualKey(snap, f.deps.Secrets, ctx.Request.Headers.Get("Authorization"))
+		vk, id, authErr := aigw.AuthenticateVirtualKeyHeaders(snap, f.deps.Secrets, ctx.Request.Headers.Get("Authorization"), ctx.Request.Headers.Get("X-Api-Key"))
 		if authErr != nil {
 			f.deps.Metrics.RecordAuthFailure(authErr.Reason)
 			var extra voyhttp.HeaderMap
@@ -180,7 +183,13 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		maxDepth = f.deps.Security.MaxJSONDepth
 		maxModelLen = f.deps.Security.MaxModelLength
 	}
-	meta, err := aigw.ParseChatCompletionsBodyWithLimits(ctx.Request.Headers.Get("Content-Type"), ctx.Request.Body, maxDepth, maxModelLen)
+	f.downstreamProto = codec.DetectDownstreamProtocol(f.apiPath, func(k string) string {
+		if ctx.Request == nil || ctx.Request.Headers == nil {
+			return ""
+		}
+		return ctx.Request.Headers.Get(k)
+	})
+	meta, err := aigw.ParseRequestBodyForProtocol(f.downstreamProto, ctx.Request.Headers.Get("Content-Type"), ctx.Request.Body, maxDepth, maxModelLen)
 	if err != nil {
 		f.sendAIError(ctx, 400, err.Error(), "invalid_request_error", "invalid_request", nil)
 		return voyhttp.StopIterationData
@@ -388,6 +397,7 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		StartedAt:            f.startedAt,
 		RouteName:            f.route.Name,
 		RequestedModel:       meta.Model,
+		DownstreamProtocol:   f.downstreamProto,
 		StreamRequested:      meta.Stream,
 		PrimaryPool:          primaryPool,
 		FallbackPolicy:       fb,
@@ -429,6 +439,10 @@ func (f *filter) EncodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		f.failureReason = ctx.StreamInfo.FailureReason
 	}
 	if f.aiCtx != nil && ctx.Response != nil {
+		upstreamProto := f.aiCtx.UpstreamProtocol
+		if upstreamProto == "" {
+			upstreamProto = f.downstreamProto
+		}
 		if ctx.Response.BodyStream != nil {
 			f.streaming = true
 			f.streamed = true
@@ -439,6 +453,11 @@ func (f *filter) EncodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 				reqBody = ctx.Request.Body
 			}
 			f.sseParser = aigw.NewSSEParser(reqBody)
+			if upstreamProto != f.downstreamProto {
+				f.streamAdapter = codec.NewStreamAdapter(upstreamProto, f.downstreamProto)
+				ctx.Response.Headers.Set("Content-Type", "text/event-stream")
+				ctx.Response.Headers.Del("Content-Length")
+			}
 			if f.deps.Metrics != nil && f.deps.Metrics.StreamActive != nil {
 				f.deps.Metrics.StreamActive.Inc()
 				f.streamActiveHeld = true
@@ -452,11 +471,61 @@ func (f *filter) EncodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 				break
 			}
 		}
-		f.aiCtx.Usage = aigw.ExtractOpenAIUsage(ctx.Response.StatusCode, ctx.Response.Body, hasBillable)
+		origBody := ctx.Response.Body
+		origStatus := ctx.Response.StatusCode
+		if upstreamProto != f.downstreamProto && origStatus >= 200 && origStatus < 300 {
+			converted, tc, convErr := codec.ConvertReply(upstreamProto, f.downstreamProto, origStatus, origBody)
+			if convErr == nil {
+				ctx.Response.Body = converted
+				ctx.Response.Headers.Set("Content-Type", "application/json")
+				ctx.Response.Headers.Del("Content-Length")
+				if tc.Found {
+					f.aiCtx.Usage = aigw.Usage{
+						PromptTokens:     tc.PromptTokens,
+						CompletionTokens: tc.CompletionTokens,
+						TotalTokens:      tc.TotalTokens,
+						Source:           aigw.TokenUsageUpstream,
+						PricingVersion:   "m3-local-estimate",
+					}
+				} else {
+					f.aiCtx.Usage = aigw.ExtractUsageForProtocol(upstreamProto, origStatus, origBody, hasBillable)
+				}
+			} else {
+				ctx.Response.StatusCode = 502
+				f.responseCode = 502
+				f.failureReason = "codec_convert_error"
+				ctx.Response.Body = aigw.OpenAIErrorBody(convErr.Error(), "server_error", "protocol_conversion_error")
+				ctx.Response.Headers.Set("Content-Type", "application/json")
+				ctx.Response.Headers.Del("Content-Length")
+				f.aiCtx.Usage = aigw.ExtractUsageForProtocol(upstreamProto, origStatus, origBody, hasBillable)
+			}
+		} else {
+			f.aiCtx.Usage = aigw.ExtractUsageForProtocol(upstreamProto, origStatus, origBody, hasBillable)
+		}
 		f.aiCtx.TTFB = f.ttfb
 		f.finalize()
 	}
 	return voyhttp.ContinueHeaders
+}
+
+// TransformEncodeData feeds upstream chunks to the SSE usage parser and runs
+// incremental cross-protocol SSE conversion when downstream != upstream.
+func (f *filter) TransformEncodeData(ctx *voyhttp.StreamContext, data []byte, endStream bool) ([]byte, error) {
+	if !f.streaming {
+		return data, nil
+	}
+	if len(data) > 0 && f.sseParser != nil {
+		f.sseParser.Feed(data)
+	}
+	out := data
+	var err error
+	if f.streamAdapter != nil {
+		out, err = f.streamAdapter.Transform(data, endStream)
+	}
+	if endStream {
+		f.finishStreaming(ctx)
+	}
+	return out, err
 }
 
 func (f *filter) EncodeData(ctx *voyhttp.StreamContext, data []byte, endStream bool) voyhttp.FilterDataStatus {
@@ -513,6 +582,10 @@ func (f *filter) finishStreaming(ctx *voyhttp.StreamContext) {
 }
 
 func (f *filter) OnDestroy() {
+	if f.streamAdapter != nil {
+		f.streamAdapter.Close()
+		f.streamAdapter = nil
+	}
 	if f.streaming {
 		f.finishStreaming(nil)
 	}

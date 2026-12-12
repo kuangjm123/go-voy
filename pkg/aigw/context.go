@@ -3,6 +3,8 @@ package aigw
 import (
 	"net/http"
 	"time"
+
+	"go-voy/pkg/aigw/codec"
 )
 
 // RequestContextKey is the fixed StreamContext.Metadata key holding *RequestContext.
@@ -49,6 +51,8 @@ type RequestContext struct {
 	TTFB                 time.Duration
 	RouteName            string
 	RequestedModel       string
+	DownstreamProtocol   codec.Protocol
+	UpstreamProtocol     codec.Protocol
 	StreamRequested      bool
 	Streamed             bool
 	StreamAborted        bool

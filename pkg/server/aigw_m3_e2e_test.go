@@ -121,7 +121,13 @@ func TestM3MultiReplicaConcurrencyAndQuota(t *testing.T) {
 				break
 			}
 		}
-		defer inFlight.Add(-1)
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				inFlight.Add(-1)
+			})
+		}
+		defer release()
 
 		n := upstreamCalls.Add(1)
 		if timeoutMode.Load() {
@@ -132,6 +138,7 @@ func TestM3MultiReplicaConcurrencyAndQuota(t *testing.T) {
 			return
 		}
 		if fallback429.Load() && n%2 == 1 {
+			release()
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = w.Write([]byte(`{"error":"rl"}`))
 			return
@@ -139,6 +146,7 @@ func TestM3MultiReplicaConcurrencyAndQuota(t *testing.T) {
 		if slowMode.Load() {
 			time.Sleep(50 * time.Millisecond)
 		}
+		release()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"ok","usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}`))
 	}))

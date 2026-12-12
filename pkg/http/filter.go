@@ -52,6 +52,13 @@ type StreamFilter interface {
 	OnDestroy()
 }
 
+// StreamBodyTransformer may be implemented by a StreamFilter to rewrite
+// incremental response body chunks before HTTP/1.1 or HTTP/2 framing writes
+// them to the downstream connection.
+type StreamBodyTransformer interface {
+	TransformEncodeData(ctx *StreamContext, data []byte, endStream bool) ([]byte, error)
+}
+
 // FilterFactory creates a filter instance for one stream.
 type FilterFactory func() StreamFilter
 

@@ -17,6 +17,7 @@ import (
 	"go-voy/pkg/config"
 	aigwfilter "go-voy/pkg/filter/http/aigw"
 	qfilter "go-voy/pkg/filter/network/tcpproxy"
+	"go-voy/pkg/h2"
 	"go-voy/pkg/hcm"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/istio"
@@ -25,6 +26,7 @@ import (
 	"go-voy/pkg/router"
 	"go-voy/pkg/stats"
 	"go-voy/pkg/upstream"
+	"go-voy/pkg/xds/coordinator"
 )
 
 // Version is reported by the admin server.
@@ -118,6 +120,17 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 		}
 	}
 
+	var listenerSecrets []coordinator.ListenerSecretRef
+	for _, lc := range cfg.StaticResources.Listeners {
+		if lc.TLS != nil && lc.TLS.Enabled && (lc.TLS.ServerCertificateSecret != "" || lc.TLS.ValidationContextSecret != "") {
+			listenerSecrets = append(listenerSecrets, coordinator.ListenerSecretRef{
+				ListenerName:            lc.Name,
+				ServerCertSecret:        lc.TLS.ServerCertificateSecret,
+				ValidationContextSecret: lc.TLS.ValidationContextSecret,
+			})
+		}
+	}
+
 	if cfg.Istio.ADS != nil {
 		mod, err := istio.New(istio.Options{
 			Node:              cfg.Node,
@@ -127,6 +140,7 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 			Secrets:           s.runtime.Secrets,
 			AIGW:              s.runtime.Snapshots,
 			Security:          s.runtime.Security,
+			ListenerSecrets:   listenerSecrets,
 			EnableM3Resources: cfg.AIGateway != nil,
 			Registry:          s.registry,
 			DialOptions:       o.adsDialOptions,
@@ -263,10 +277,57 @@ func (s *Server) serverInfo() any {
 }
 
 func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *stats.Registry, rt *GatewayRuntime, hasADS bool, routeHandles map[string]*router.ProviderHandle) (listener.ListenerConfig, error) {
-	out := listener.ListenerConfig{Name: cfg.Name, Address: cfg.Address}
+	out := listener.ListenerConfig{
+		Name:                     cfg.Name,
+		Address:                  cfg.Address,
+		MaxConcurrentConnections: cfg.MaxConcurrentConnections,
+	}
+	if cfg.TLS != nil && cfg.TLS.Enabled {
+		out.TLS = &listener.TLSConfig{
+			Enabled:                 true,
+			CertFile:                cfg.TLS.CertFile,
+			KeyFile:                 cfg.TLS.KeyFile,
+			CAFile:                  cfg.TLS.CAFile,
+			ServerCertificateSecret: cfg.TLS.ServerCertificateSecret,
+			ValidationContextSecret: cfg.TLS.ValidationContextSecret,
+			RequireClientCert:       cfg.TLS.RequireClientCert,
+			ALPNProtocols:           append([]string(nil), cfg.TLS.ALPNProtocols...),
+			MinVersion:              cfg.TLS.MinVersion,
+			Secrets:                 rt.Secrets,
+		}
+	}
 	for _, chainCfg := range cfg.FilterChains {
 		chain := listener.FilterChainConfig{Name: chainCfg.Name}
 		for _, filterCfg := range chainCfg.Filters {
+			if filterCfg.Name == "envoy.filters.network.http_connection_manager" {
+				hcmCfg, factories, sinks, err := buildHCMDeps(filterCfg, cm, registry, rt, hasADS, routeHandles)
+				if err != nil {
+					return listener.ListenerConfig{}, fmt.Errorf("filter_chain %q: %w", chainCfg.Name, err)
+				}
+				chain.Filters = append(chain.Filters, hcm.New(hcmCfg, factories, sinks, registry))
+				if out.TLS != nil && out.H2Handler == nil {
+					h2Srv, err := h2.New(h2.Config{
+						StatPrefix:        hcmCfg.StatPrefix,
+						ServerName:        hcmCfg.ServerName,
+						RequestTimeout:    hcmCfg.RequestTimeout.Std(),
+						HeaderReadTimeout: hcmCfg.HeaderReadTimeout.Std(),
+						IdleTimeout:       hcmCfg.IdleTimeout.Std(),
+						MaxRequestBytes:   hcmCfg.MaxRequestBytes,
+						TrustedProxies:    hcmCfg.TrustedProxies,
+						CORS:              hcmCfg.CORS,
+						Factories:         factories,
+						Sinks:             sinks,
+						Registry:          registry,
+					})
+					if err != nil {
+						return listener.ListenerConfig{}, fmt.Errorf("filter_chain %q h2: %w", chainCfg.Name, err)
+					}
+					out.H2Handler = h2Srv.ServeConn
+					out.H2Drain = h2Srv.Shutdown
+					out.H2Close = h2Srv.Close
+				}
+				continue
+			}
 			factory, err := buildNetworkFilter(filterCfg, cm, registry, rt, hasADS, routeHandles)
 			if err != nil {
 				return listener.ListenerConfig{}, fmt.Errorf("filter_chain %q: %w", chainCfg.Name, err)
@@ -281,7 +342,11 @@ func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *st
 func buildNetworkFilter(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, rt *GatewayRuntime, hasADS bool, routeHandles map[string]*router.ProviderHandle) (network.FilterFactory, error) {
 	switch cfg.Name {
 	case "envoy.filters.network.http_connection_manager":
-		return buildHCM(cfg, cm, registry, rt, hasADS, routeHandles)
+		hcmCfg, factories, sinks, err := buildHCMDeps(cfg, cm, registry, rt, hasADS, routeHandles)
+		if err != nil {
+			return nil, err
+		}
+		return hcm.New(hcmCfg, factories, sinks, registry), nil
 	case "envoy.filters.network.tcp_proxy":
 		var proxyCfg qfilter.Config
 		if err := cfg.Decode(&proxyCfg); err != nil {
@@ -299,26 +364,26 @@ func buildNetworkFilter(cfg config.FilterConfig, cm *upstream.Manager, registry 
 	}
 }
 
-func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, rt *GatewayRuntime, hasADS bool, routeHandles map[string]*router.ProviderHandle) (network.FilterFactory, error) {
+func buildHCMDeps(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, rt *GatewayRuntime, hasADS bool, routeHandles map[string]*router.ProviderHandle) (hcm.Config, []voyhttp.FilterFactory, []accesslog.Sink, error) {
 	var hcmCfg hcm.Config
 	if err := cfg.Decode(&hcmCfg); err != nil {
-		return nil, fmt.Errorf("decode http_connection_manager config: %w", err)
+		return hcm.Config{}, nil, nil, fmt.Errorf("decode http_connection_manager config: %w", err)
 	}
 	hcmCfg.ApplyDefaults()
 	if hcmCfg.RDS != nil && hcmCfg.RouteConfig != nil {
-		return nil, fmt.Errorf("http_connection_manager: rds and route_config are mutually exclusive")
+		return hcm.Config{}, nil, nil, fmt.Errorf("http_connection_manager: rds and route_config are mutually exclusive")
 	}
 
 	var handle *router.ProviderHandle
 	if hcmCfg.RDS != nil {
 		if hcmCfg.RDS.RouteConfigName == "" {
-			return nil, fmt.Errorf("http_connection_manager: rds.route_config_name is required")
+			return hcm.Config{}, nil, nil, fmt.Errorf("http_connection_manager: rds.route_config_name is required")
 		}
 		if !bool(hcmCfg.RDS.ADS) {
-			return nil, fmt.Errorf("http_connection_manager: rds.ads must be enabled")
+			return hcm.Config{}, nil, nil, fmt.Errorf("http_connection_manager: rds.ads must be enabled")
 		}
 		if !hasADS {
-			return nil, fmt.Errorf("http_connection_manager: rds requires istio.ads in bootstrap")
+			return hcm.Config{}, nil, nil, fmt.Errorf("http_connection_manager: rds requires istio.ads in bootstrap")
 		}
 		handle = routeHandles[hcmCfg.RDS.RouteConfigName]
 		if handle == nil {
@@ -327,14 +392,14 @@ func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Reg
 		}
 	} else {
 		if hcmCfg.RouteConfig == nil {
-			return nil, fmt.Errorf("http_connection_manager: route_config or rds is required")
+			return hcm.Config{}, nil, nil, fmt.Errorf("http_connection_manager: route_config or rds is required")
 		}
 		if err := validateRouteClusters(hcmCfg.RouteConfig, cm); err != nil {
-			return nil, err
+			return hcm.Config{}, nil, nil, err
 		}
 		provider, err := router.NewProvider(hcmCfg.RouteConfig)
 		if err != nil {
-			return nil, err
+			return hcm.Config{}, nil, nil, err
 		}
 		handle = router.NewProviderHandle(provider)
 	}
@@ -366,18 +431,18 @@ func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Reg
 				hcmCfg.RequestTimeout.Std(),
 			))
 		default:
-			return nil, fmt.Errorf("unsupported HTTP filter %q", filterCfg.Name)
+			return hcm.Config{}, nil, nil, fmt.Errorf("unsupported HTTP filter %q", filterCfg.Name)
 		}
 	}
 	if !hasRouter {
-		return nil, fmt.Errorf("http_connection_manager: envoy.filters.http.router is required")
+		return hcm.Config{}, nil, nil, fmt.Errorf("http_connection_manager: envoy.filters.http.router is required")
 	}
 
 	sinks, err := accesslog.NewSinks(hcmCfg.AccessLog)
 	if err != nil {
-		return nil, err
+		return hcm.Config{}, nil, nil, err
 	}
-	return hcm.New(hcmCfg, factories, sinks, registry), nil
+	return hcmCfg, factories, sinks, nil
 }
 
 func validateRouteClusters(cfg *config.RouteConfig, cm *upstream.Manager) error {

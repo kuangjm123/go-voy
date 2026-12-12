@@ -298,3 +298,75 @@ func TestHCMIncrementalStreamingDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestTrustedProxiesHeaderScrubbing(t *testing.T) {
+	trusted, err := ParseCIDRs([]string{"10.0.0.0/8", "127.0.0.1/32"})
+	if err != nil {
+		t.Fatalf("ParseCIDRs: %v", err)
+	}
+
+	// Untrusted peer: spoofed forwarding headers are stripped, X-Real-IP set to real IP.
+	untrustedReq := &voyhttp.Request{
+		Headers: voyhttp.HeaderMap{
+			"X-Forwarded-For":   []string{"1.2.3.4"},
+			"X-Forwarded-Proto": []string{"http"},
+			"X-Forwarded-Host":  []string{"evil.example"},
+			"X-Real-Ip":         []string{"1.2.3.4"},
+		},
+	}
+	SanitizeForwardedHeaders(untrustedReq, "198.51.100.7:54321", trusted)
+	if untrustedReq.Headers.Get("X-Forwarded-For") != "" || untrustedReq.Headers.Get("X-Forwarded-Proto") != "" {
+		t.Fatalf("expected forged forwarded headers stripped, got %+v", untrustedReq.Headers)
+	}
+	if got := untrustedReq.Headers.Get("X-Real-Ip"); got != "198.51.100.7" {
+		t.Fatalf("expected X-Real-IP 198.51.100.7, got %q", got)
+	}
+
+	// Trusted peer: forwarding chain preserved.
+	trustedReq := &voyhttp.Request{
+		Headers: voyhttp.HeaderMap{
+			"X-Forwarded-For": []string{"203.0.113.9"},
+		},
+	}
+	SanitizeForwardedHeaders(trustedReq, "10.2.3.4:1234", trusted)
+	if got := trustedReq.Headers.Get("X-Forwarded-For"); got != "203.0.113.9" {
+		t.Fatalf("expected trusted X-Forwarded-For preserved, got %q", got)
+	}
+}
+
+func TestCORSPreflightAndResponseHeaders(t *testing.T) {
+	corsCfg := &CORSConfig{
+		AllowOrigins:     []string{"https://app.example.com"},
+		AllowMethods:     []string{"POST", "OPTIONS"},
+		AllowHeaders:     []string{"Authorization", "Content-Type"},
+		MaxAge:           600,
+		AllowCredentials: true,
+	}
+
+	preflight := &voyhttp.Request{
+		Method: "OPTIONS",
+		Headers: voyhttp.HeaderMap{
+			"Origin":                         []string{"https://app.example.com"},
+			"Access-Control-Request-Method":  []string{"POST"},
+			"Access-Control-Request-Headers": []string{"Authorization"},
+		},
+	}
+	handled, resp := HandleCORS(preflight, corsCfg)
+	if !handled || resp == nil || resp.StatusCode != 204 {
+		t.Fatalf("expected 204 preflight, got handled=%v resp=%+v", handled, resp)
+	}
+	if resp.Headers.Get("Access-Control-Allow-Origin") != "https://app.example.com" ||
+		resp.Headers.Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("unexpected preflight headers: %+v", resp.Headers)
+	}
+
+	normalReq := &voyhttp.Request{
+		Method:  "POST",
+		Headers: voyhttp.HeaderMap{"Origin": []string{"https://app.example.com"}},
+	}
+	normalResp := &voyhttp.Response{StatusCode: 200, Headers: make(voyhttp.HeaderMap)}
+	ApplyCORSHeaders(normalReq, normalResp, corsCfg)
+	if normalResp.Headers.Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("expected Access-Control-Allow-Origin on response, got %+v", normalResp.Headers)
+	}
+}

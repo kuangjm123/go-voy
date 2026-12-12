@@ -48,9 +48,21 @@ func ExtractBearerToken(authHeader string) (string, bool) {
 	return token, true
 }
 
-// AuthenticateVirtualKey verifies `<key_id>.<secret>` against the immutable
-// RuntimeSnapshot using constant-time HMAC-SHA256 comparison. It never leaks
-// the raw token or verifier digest in errors.
+// ExtractCredentialToken extracts a downstream VirtualKey token prioritizing
+// `Authorization: Bearer <token>` and falling back to Anthropic-style `x-api-key`.
+func ExtractCredentialToken(authHeader, xAPIKey string) (string, bool) {
+	if tok, ok := ExtractBearerToken(authHeader); ok {
+		return tok, true
+	}
+	if key := strings.TrimSpace(xAPIKey); key != "" {
+		return key, true
+	}
+	return "", false
+}
+
+// AuthenticateVirtualKey verifies `<key_id>.<secret>` from an Authorization
+// header against the immutable RuntimeSnapshot using constant-time HMAC-SHA256
+// comparison. It never leaks the raw token or verifier digest in errors.
 func AuthenticateVirtualKey(snap *RuntimeSnapshot, secrets *secret.Store, authHeader string) (*VirtualKey, RequestIdentity, *AuthError) {
 	rawToken, ok := ExtractBearerToken(authHeader)
 	if !ok {
@@ -61,6 +73,25 @@ func AuthenticateVirtualKey(snap *RuntimeSnapshot, secrets *secret.Store, authHe
 			Code:       "invalid_api_key",
 		}
 	}
+	return authenticateVirtualKeyToken(snap, secrets, rawToken)
+}
+
+// AuthenticateVirtualKeyHeaders verifies `<key_id>.<secret>` extracted from
+// either `Authorization: Bearer <token>` or `x-api-key: <token>`.
+func AuthenticateVirtualKeyHeaders(snap *RuntimeSnapshot, secrets *secret.Store, authHeader, xAPIKey string) (*VirtualKey, RequestIdentity, *AuthError) {
+	rawToken, ok := ExtractCredentialToken(authHeader, xAPIKey)
+	if !ok {
+		return nil, RequestIdentity{}, &AuthError{
+			StatusCode: 401,
+			Reason:     "missing_token",
+			Message:    "missing or malformed virtual key credential",
+			Code:       "invalid_api_key",
+		}
+	}
+	return authenticateVirtualKeyToken(snap, secrets, rawToken)
+}
+
+func authenticateVirtualKeyToken(snap *RuntimeSnapshot, secrets *secret.Store, rawToken string) (*VirtualKey, RequestIdentity, *AuthError) {
 
 	dot := strings.IndexByte(rawToken, '.')
 	if dot <= 0 || dot == len(rawToken)-1 {

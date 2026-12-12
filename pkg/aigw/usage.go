@@ -1,6 +1,10 @@
 package aigw
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"go-voy/pkg/aigw/codec"
+)
 
 const (
 	// DefaultMaxCompletionTokens is used when a request omits max_tokens and
@@ -76,7 +80,23 @@ func EstimateQuotaAmount(unit QuotaUnit, tokens int64) int64 {
 // byte-length estimation on 2xx responses without a usage block, or UNKNOWN when
 // an attempt was billable but no valid response was received.
 func ExtractOpenAIUsage(statusCode int, respBody []byte, hasBillableAttempt bool) Usage {
+	return ExtractUsageForProtocol(codec.ProtocolOpenAIChat, statusCode, respBody, hasBillableAttempt)
+}
+
+// ExtractUsageForProtocol parses canonical response usage across Chat
+// Completions, Responses API, and Anthropic Messages, falling back to
+// byte-length estimation on 2xx responses without usage or UNKNOWN otherwise.
+func ExtractUsageForProtocol(protocol codec.Protocol, statusCode int, respBody []byte, hasBillableAttempt bool) Usage {
 	if statusCode >= 200 && statusCode < 300 {
+		if tc := codec.ExtractReplyUsage(protocol, statusCode, respBody); tc.Found {
+			return Usage{
+				PromptTokens:     tc.PromptTokens,
+				CompletionTokens: tc.CompletionTokens,
+				TotalTokens:      tc.TotalTokens,
+				Source:           TokenUsageUpstream,
+				PricingVersion:   "m3-local-estimate",
+			}
+		}
 		var envelope struct {
 			Usage *struct {
 				PromptTokens     int64 `json:"prompt_tokens"`

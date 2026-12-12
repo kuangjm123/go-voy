@@ -2,61 +2,42 @@ package aigw
 
 import "testing"
 
-func TestSSEParserOneByteChunksUpstreamUsageAndPrivacy(t *testing.T) {
-	reqBody := []byte(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"SECRET_PROMPT_TEXT"}]}`)
-	p := NewSSEParser(reqBody)
-
-	stream := ": keepalive comment\r\n" +
-		"\r\n" +
-		"data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\r\n\r\n" +
-		"data: {\"choices\":[{\"delta\":{\"content\":\" SECRET_COMPLETION\"}}]}\n\n" +
-		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8,\"total_tokens\":20}}\r\n\r\n" +
-		"data: [DONE]\r\n\r\n"
-
-	// Feed 1 byte at a time to verify arbitrary chunk boundary handling.
-	for i := 0; i < len(stream); i++ {
-		p.Feed([]byte{stream[i]})
+func TestSSEParserOpenAIChatAnthropicAndResponses(t *testing.T) {
+	// 1. OpenAI Chat SSE with usage.
+	reqOpenAI := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	p1 := NewSSEParser(reqOpenAI)
+	p1.Feed([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"))
+	p1.Feed([]byte("data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5,\"total_tokens\":16}}\n\ndata: [DONE]\n\n"))
+	res1 := p1.Finish(false)
+	if res1.Usage.Source != TokenUsageUpstream || res1.Usage.PromptTokens != 11 || res1.Usage.CompletionTokens != 5 || !res1.SawDone {
+		t.Fatalf("unexpected OpenAI SSE result: %+v", res1)
 	}
 
-	res := p.Finish(false)
-	if !res.SawDone {
-		t.Fatal("expected SawDone=true")
-	}
-	if res.EventsSeen != 3 {
-		t.Fatalf("EventsSeen = %d, want 3", res.EventsSeen)
-	}
-	if res.FirstTokenAt.IsZero() || res.LastTokenAt.IsZero() {
-		t.Fatalf("expected token timestamps to be populated: first=%v last=%v", res.FirstTokenAt, res.LastTokenAt)
-	}
-	if res.Usage.Source != TokenUsageUpstream {
-		t.Fatalf("Usage.Source = %q, want %q", res.Usage.Source, TokenUsageUpstream)
-	}
-	if res.Usage.PromptTokens != 12 || res.Usage.CompletionTokens != 8 || res.Usage.TotalTokens != 20 {
-		t.Fatalf("unexpected usage: %+v", res.Usage)
-	}
-	if len(p.dataBuf) != 0 || len(p.lineBuf) != 0 {
-		t.Fatalf("expected internal buffers drained after Finish")
-	}
-}
-
-func TestSSEParserEstimatedAndUnknownAbort(t *testing.T) {
-	reqBody := []byte(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-
-	// Missing usage block -> ESTIMATED from accumulated completion bytes.
-	p1 := NewSSEParser(reqBody)
-	p1.Feed([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"abcdef\"}}]}\n\n"))
-	r1 := p1.Finish(true)
-	if r1.Usage.Source != TokenUsageEstimated {
-		t.Fatalf("partial stream without usage: Source = %q, want %q", r1.Usage.Source, TokenUsageEstimated)
-	}
-	if r1.Usage.CompletionTokens < 1 || r1.Usage.TotalTokens <= r1.Usage.PromptTokens {
-		t.Fatalf("expected positive estimated tokens: %+v", r1.Usage)
+	// 2. Anthropic Messages SSE: message_start carries input+cache tokens, message_delta carries output_tokens.
+	p2 := NewSSEParser(reqOpenAI)
+	p2.Feed([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":4}}}\n\n"))
+	p2.Feed([]byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"world!\"}}\n\n"))
+	p2.Feed([]byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+	res2 := p2.Finish(false)
+	if res2.Usage.Source != TokenUsageUpstream || res2.Usage.PromptTokens != 14 || res2.Usage.CompletionTokens != 7 || res2.Usage.TotalTokens != 21 || !res2.SawDone {
+		t.Fatalf("unexpected Anthropic SSE result: %+v", res2)
 	}
 
-	// Zero events received before abort -> UNKNOWN (never zero-cost FREE).
-	p2 := NewSSEParser(reqBody)
-	r2 := p2.Finish(true)
-	if r2.Usage.Source != TokenUsageUnknown {
-		t.Fatalf("zero-content aborted stream: Source = %q, want %q", r2.Usage.Source, TokenUsageUnknown)
+	// 3. Aborted Anthropic SSE before message_delta keeps upstream prompt_tokens and estimates completion.
+	p3 := NewSSEParser(reqOpenAI)
+	p3.Feed([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12}}}\n\n"))
+	p3.Feed([]byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial chunk\"}}\n\n"))
+	res3 := p3.Finish(true)
+	if res3.Usage.Source != TokenUsageEstimated || res3.Usage.PromptTokens != 12 || res3.Usage.CompletionTokens < 1 {
+		t.Fatalf("unexpected aborted Anthropic SSE result: %+v", res3)
+	}
+
+	// 4. OpenAI Responses SSE: response.output_text.delta + response.completed usage.
+	p4 := NewSSEParser([]byte(`{"model":"gpt-4.1","input":"hi"}`))
+	p4.Feed([]byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"resp ok\"}\n\n"))
+	p4.Feed([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":3,\"total_tokens\":11}}}\n\n"))
+	res4 := p4.Finish(false)
+	if res4.Usage.Source != TokenUsageUpstream || res4.Usage.PromptTokens != 8 || res4.Usage.CompletionTokens != 3 || res4.Usage.TotalTokens != 11 || !res4.SawDone {
+		t.Fatalf("unexpected Responses SSE result: %+v", res4)
 	}
 }

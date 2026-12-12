@@ -35,11 +35,12 @@ func nextRequestID() string {
 type HCM struct {
 	network.PassThroughFilter
 
-	cfg       Config
-	callbacks network.FilterCallbacks
-	chain     *voyhttp.FilterChain
-	sinks     []accesslog.Sink
-	stats     *hcmStats
+	cfg         Config
+	callbacks   network.FilterCallbacks
+	chain       *voyhttp.FilterChain
+	sinks       []accesslog.Sink
+	stats       *hcmStats
+	trustedNets []*net.IPNet
 
 	buf    []byte
 	closed bool
@@ -49,13 +50,15 @@ type HCM struct {
 func New(cfg Config, factories []voyhttp.FilterFactory, sinks []accesslog.Sink, registry *stats.Registry) network.FilterFactory {
 	cfg.ApplyDefaults()
 	chain := voyhttp.NewFilterChain(factories)
+	trustedNets, _ := ParseCIDRs(cfg.TrustedProxies)
 	return func(callbacks network.FilterCallbacks) network.Filter {
 		return &HCM{
-			cfg:       cfg,
-			callbacks: callbacks,
-			chain:     chain,
-			sinks:     sinks,
-			stats:     newHCMStats(registry, cfg.StatPrefix),
+			cfg:         cfg,
+			callbacks:   callbacks,
+			chain:       chain,
+			sinks:       sinks,
+			stats:       newHCMStats(registry, cfg.StatPrefix),
+			trustedNets: trustedNets,
 		}
 	}
 }
@@ -64,6 +67,7 @@ func New(cfg Config, factories []voyhttp.FilterFactory, sinks []accesslog.Sink, 
 func (h *HCM) OnNewConnection() network.FilterStatus {
 	h.stats.cxTotal.Inc()
 	h.stats.cxActive.Inc()
+	setConnReadTimeout(h.callbacks.Connection(), h.cfg.IdleTimeout.Std())
 	return network.Continue
 }
 
@@ -73,6 +77,7 @@ func (h *HCM) OnData(data *buffer.Buffer, endStream bool) network.FilterStatus {
 		return network.StopIteration
 	}
 	h.buf = append(h.buf, data.Bytes()...)
+	conn := h.callbacks.Connection()
 
 	for {
 		req, consumed, needMore, err := parseRequestWithLimits(h.buf, h.cfg.MaxHeaderBytes, h.cfg.MaxRequestBytes)
@@ -93,6 +98,10 @@ func (h *HCM) OnData(data *buffer.Buffer, endStream bool) network.FilterStatus {
 					h.writeSimple(400, "incomplete request", nil, false, "HTTP/1.1")
 				}
 				h.close()
+				return network.StopIteration
+			}
+			if len(h.buf) > 0 {
+				setConnReadTimeout(conn, h.cfg.HeaderReadTimeout.Std())
 			}
 			return network.StopIteration
 		}
@@ -102,11 +111,15 @@ func (h *HCM) OnData(data *buffer.Buffer, endStream bool) network.FilterStatus {
 		}
 		h.buf = h.buf[consumed:]
 
+		// Clear read deadline while request executes; watchDownstreamClose manages
+		// its own socket monitoring for active streams.
+		setConnReadTimeout(conn, 0)
 		keepAlive := h.handleRequest(req)
 		if !keepAlive || h.closed {
 			h.close()
 			return network.StopIteration
 		}
+		setConnReadTimeout(conn, h.cfg.IdleTimeout.Std())
 		if len(h.buf) == 0 {
 			break
 		}
@@ -139,6 +152,7 @@ func (h *HCM) handleRequest(req *voyhttp.Request) bool {
 	si.BytesReceived = int64(len(req.Body))
 
 	req.RemoteAddr = conn.RemoteAddr().String()
+	SanitizeForwardedHeaders(req, req.RemoteAddr, h.trustedNets)
 	requestID := req.Headers.Get("X-Request-Id")
 	if requestID == "" {
 		requestID = nextRequestID()
@@ -146,6 +160,20 @@ func (h *HCM) handleRequest(req *voyhttp.Request) bool {
 	}
 	si.RequestID = requestID
 	h.stats.rxBytes.Add(uint64(len(req.Body)))
+
+	if handled, corsResp := HandleCORS(req, h.cfg.CORS); handled {
+		si.Finish()
+		si.ResponseCode = corsResp.StatusCode
+		si.BytesSent = int64(len(corsResp.Body))
+		keepAlive := shouldKeepAlive(req) && !h.closed
+		if h.cfg.ServerName != "" && corsResp.Headers.Get("Server") == "" {
+			corsResp.Headers.Set("Server", h.cfg.ServerName)
+		}
+		written := h.writeResponse(corsResp, keepAlive, req.Method == "HEAD", req.Protocol)
+		h.stats.txBytes.Add(uint64(written))
+		h.stats.observeStatus(si.ResponseCode)
+		return keepAlive && !h.closed
+	}
 
 	filters := h.chain.NewFilters()
 	defer voyhttp.DestroyFilters(filters)
@@ -185,6 +213,7 @@ func (h *HCM) handleRequest(req *voyhttp.Request) bool {
 	if h.cfg.ServerName != "" && ctx.Response.Headers.Get("Server") == "" {
 		ctx.Response.Headers.Set("Server", h.cfg.ServerName)
 	}
+	ApplyCORSHeaders(req, ctx.Response, h.cfg.CORS)
 	written := 0
 	if streamCtx.Err() == nil {
 		written = h.writeResponse(ctx.Response, keepAlive, req.Method == "HEAD", req.Protocol)
@@ -219,6 +248,7 @@ func (h *HCM) handleStreamingResponse(
 	if h.cfg.ServerName != "" && ctx.Response.Headers.Get("Server") == "" {
 		ctx.Response.Headers.Set("Server", h.cfg.ServerName)
 	}
+	ApplyCORSHeaders(req, ctx.Response, h.cfg.CORS)
 	for i := len(filters) - 1; i >= 0; i-- {
 		if filters[i].EncodeHeaders(ctx, ctx.Response.Headers, false) == voyhttp.StopIterationHeaders {
 			break
@@ -259,24 +289,36 @@ func (h *HCM) handleStreamingResponse(
 				if n > 0 {
 					chunk := append([]byte(nil), chunkBuf[:n]...)
 					for i := len(filters) - 1; i >= 0; i-- {
-						if filters[i].EncodeData(ctx, chunk, false) == voyhttp.StopIterationData {
+						if transformer, ok := filters[i].(voyhttp.StreamBodyTransformer); ok {
+							transformed, terr := transformer.TransformEncodeData(ctx, chunk, false)
+							chunk = transformed
+							if terr != nil {
+								streamAborted = true
+							}
+						} else if filters[i].EncodeData(ctx, chunk, false) == voyhttp.StopIterationData {
 							break
 						}
 					}
-					var frame bytes.Buffer
-					frame.WriteString(strconv.FormatInt(int64(n), 16))
-					frame.WriteString("\r\n")
-					frame.Write(chunk)
-					frame.WriteString("\r\n")
-					if werr := h.callbacks.Write(frame.Bytes()); werr != nil {
-						streamCancel()
-						streamAborted = true
-						clientCanceled = true
+					if len(chunk) > 0 {
+						var frame bytes.Buffer
+						frame.WriteString(strconv.FormatInt(int64(len(chunk)), 16))
+						frame.WriteString("\r\n")
+						frame.Write(chunk)
+						frame.WriteString("\r\n")
+						if werr := h.callbacks.Write(frame.Bytes()); werr != nil {
+							streamCancel()
+							streamAborted = true
+							clientCanceled = true
+							keepAlive = false
+							break
+						}
+						written += frame.Len()
+						bodyBytes += int64(len(chunk))
+					}
+					if streamAborted {
 						keepAlive = false
 						break
 					}
-					written += frame.Len()
-					bodyBytes += int64(n)
 				}
 				if readErr == io.EOF {
 					eofClean = true
@@ -305,14 +347,28 @@ func (h *HCM) handleStreamingResponse(
 	}
 
 	hasTrailers := len(ctx.Response.Trailers) > 0 && bodyAllowed && eofClean && !h.closed && streamCtx.Err() == nil
+	var trailingChunks []byte
 	for i := len(filters) - 1; i >= 0; i-- {
-		if filters[i].EncodeData(ctx, nil, !hasTrailers) == voyhttp.StopIterationData {
+		if transformer, ok := filters[i].(voyhttp.StreamBodyTransformer); ok {
+			out, terr := transformer.TransformEncodeData(ctx, trailingChunks, !hasTrailers)
+			trailingChunks = out
+			if terr != nil {
+				streamAborted = true
+			}
+		} else if filters[i].EncodeData(ctx, nil, !hasTrailers) == voyhttp.StopIterationData {
 			break
 		}
 	}
 
 	if eofClean && bodyAllowed && !h.closed && streamCtx.Err() == nil {
 		var tail bytes.Buffer
+		if len(trailingChunks) > 0 {
+			tail.WriteString(strconv.FormatInt(int64(len(trailingChunks)), 16))
+			tail.WriteString("\r\n")
+			tail.Write(trailingChunks)
+			tail.WriteString("\r\n")
+			bodyBytes += int64(len(trailingChunks))
+		}
 		tail.WriteString("0\r\n")
 		if hasTrailers {
 			for i := len(filters) - 1; i >= 0; i-- {

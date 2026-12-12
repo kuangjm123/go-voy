@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/aigw/codec"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/stats"
 	"go-voy/pkg/upstream"
@@ -363,6 +364,7 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 						f.stats.upstreamRqTime.Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 					},
 				}
+				aiCtx.UpstreamProtocol = codec.ParseProtocol(cand.APIStyle)
 				handoff = true
 				f.setStreamResponse(ctx, resp, wrapped, host, cluster, attempt, latency)
 				return
@@ -443,6 +445,7 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 			continue
 		}
 
+		aiCtx.UpstreamProtocol = codec.ParseProtocol(cand.APIStyle)
 		f.setResponse(ctx, resp, body, host, cluster, attempt, latency)
 		f.stats.upstreamRqTime.Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 		if resp.StatusCode >= 500 && ctx.StreamInfo != nil {
@@ -454,6 +457,12 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 
 	f.stats.upstreamRqTime.Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 	if lastResp != nil {
+		if len(aiCtx.Plan) > 0 {
+			idx := len(aiCtx.Attempts) - 1
+			if idx >= 0 && idx < len(aiCtx.Plan) {
+				aiCtx.UpstreamProtocol = codec.ParseProtocol(aiCtx.Plan[idx].APIStyle)
+			}
+		}
 		f.setResponse(ctx, lastResp, lastBody, lastHost, lastCluster, attempts, lastLatency)
 		if lastResp.StatusCode >= 500 || lastResp.StatusCode == 429 {
 			f.stats.upstreamRqError.Inc()

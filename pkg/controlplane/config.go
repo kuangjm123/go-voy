@@ -17,11 +17,18 @@ type Config struct {
 	Server struct {
 		UsageAddress   string `yaml:"usage_address"`
 		BillingAddress string `yaml:"billing_address"`
+		HealthAddress  string `yaml:"health_address"`
 		SweepInterval  string `yaml:"sweep_interval"`
 	} `yaml:"server"`
 	Storage struct {
 		Postgres struct {
-			DSNEnv string `yaml:"dsn_env"`
+			DSNEnv          string `yaml:"dsn_env"`
+			AutoMigrate     *bool  `yaml:"auto_migrate"`
+			Require         bool   `yaml:"require"`
+			MaxOpenConns    int    `yaml:"max_open_conns"`
+			MaxIdleConns    int    `yaml:"max_idle_conns"`
+			ConnMaxLifetime string `yaml:"conn_max_lifetime"`
+			PingTimeout     string `yaml:"ping_timeout"`
 		} `yaml:"postgres"`
 	} `yaml:"storage"`
 	TLS *struct {
@@ -35,6 +42,48 @@ type Config struct {
 		BlockPrivateIPs        bool        `yaml:"block_private_ips"`
 		NodeGrants             []NodeGrant `yaml:"node_grants"`
 	} `yaml:"security"`
+}
+
+// ApplyDefaults populates zero fields with production defaults.
+func (c *Config) ApplyDefaults() {
+	if c == nil {
+		return
+	}
+	if c.Server.UsageAddress == "" {
+		c.Server.UsageAddress = "0.0.0.0:18011"
+	}
+	if c.Server.BillingAddress == "" {
+		c.Server.BillingAddress = "0.0.0.0:18012"
+	}
+	if c.Server.HealthAddress == "" {
+		c.Server.HealthAddress = "0.0.0.0:18080"
+	}
+	if c.Server.SweepInterval == "" {
+		c.Server.SweepInterval = (10 * time.Second).String()
+	}
+	if c.Storage.Postgres.DSNEnv == "" {
+		c.Storage.Postgres.DSNEnv = "AIGW_POSTGRES_DSN"
+	}
+	if c.Storage.Postgres.MaxOpenConns <= 0 {
+		c.Storage.Postgres.MaxOpenConns = 25
+	}
+	if c.Storage.Postgres.MaxIdleConns <= 0 {
+		c.Storage.Postgres.MaxIdleConns = 10
+	}
+	if c.Storage.Postgres.ConnMaxLifetime == "" {
+		c.Storage.Postgres.ConnMaxLifetime = (30 * time.Minute).String()
+	}
+	if c.Storage.Postgres.PingTimeout == "" {
+		c.Storage.Postgres.PingTimeout = (5 * time.Second).String()
+	}
+}
+
+// PostgresAutoMigrate reports whether Schema Init should run on startup (defaults true).
+func (c *Config) PostgresAutoMigrate() bool {
+	if c == nil || c.Storage.Postgres.AutoMigrate == nil {
+		return true
+	}
+	return *c.Storage.Postgres.AutoMigrate
 }
 
 // BuildAuthorizer constructs a NodeAuthorizer from Security/TLS settings when
@@ -71,14 +120,6 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return nil, fmt.Errorf("decode controlplane config: %w", err)
 	}
-	if cfg.Server.UsageAddress == "" {
-		cfg.Server.UsageAddress = "0.0.0.0:18011"
-	}
-	if cfg.Server.BillingAddress == "" {
-		cfg.Server.BillingAddress = "0.0.0.0:18012"
-	}
-	if cfg.Server.SweepInterval == "" {
-		cfg.Server.SweepInterval = (10 * time.Second).String()
-	}
+	cfg.ApplyDefaults()
 	return &cfg, nil
 }

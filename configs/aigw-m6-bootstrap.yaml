@@ -1,0 +1,89 @@
+node:
+  id: govoy-aigw-01
+  cluster: ai-gateway-prod
+
+admin:
+  address: 0.0.0.0:9901
+
+istio:
+  ads:
+    address: 127.0.0.1:18010
+    insecure: true # 生产替换为 tls: { ca_file, cert_file, key_file }
+    initial_fetch_timeout: 15s
+    required_types:
+      - CDS
+      - EDS
+      - RDS
+      - SDS
+      - TEAM_MEMBER
+      - VIRTUAL_KEY
+      - PROVIDER_POOL
+      - FALLBACK
+      - RATE_LIMIT
+      - QUOTA
+
+ai_gateway:
+  policy_store:
+    redis:
+      address: 127.0.0.1:6379
+      username_env: GOVOY_REDIS_USERNAME
+      password_env: GOVOY_REDIS_PASSWORD
+      operation_timeout: 50ms
+  reporting:
+    usage:
+      grpc_address: 127.0.0.1:18011
+      insecure: true
+      batch_size: 200
+      flush_interval: 1s
+      outbox_dir: var/outbox/usage
+      max_outbox_bytes: 67108864
+    billing:
+      grpc_address: 127.0.0.1:18012
+      insecure: true
+      batch_size: 100
+      flush_interval: 500ms
+      outbox_dir: var/outbox/billing
+      max_outbox_bytes: 67108864
+  security:
+    allowed_provider_domains:
+      - api.openai.com
+      - "*.openai.azure.com"
+      - api.anthropic.com
+    block_private_ips: true
+    max_json_depth: 32
+    max_model_length: 128
+    max_fallback_attempts: 5
+    max_retry_after: 5s
+
+static_resources:
+  listeners:
+    - name: ai_ingress_tls
+      address: 0.0.0.0:10443
+      max_concurrent_connections: 4096
+      tls:
+        enabled: true
+        server_certificate_secret: sds/ingress-cert
+        alpn_protocols: ["h2", "http/1.1"]
+        min_version: TLS12
+      filter_chains:
+        - name: default
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: ai_ingress_tls
+                server_name: go-voy
+                request_timeout: 60s
+                header_read_timeout: 10s
+                idle_timeout: 60s
+                max_header_bytes: 65536
+                max_request_bytes: 4194304
+                trusted_proxies:
+                  - 10.0.0.0/8
+                  - 172.16.0.0/12
+                  - 127.0.0.1/32
+                rds:
+                  route_config_name: ai_routes
+                  ads: true
+                http_filters:
+                  - name: go_voy.filters.http.aigw
+                  - name: envoy.filters.http.router
