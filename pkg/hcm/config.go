@@ -44,6 +44,7 @@ type Config struct {
 	StatPrefix      string                    `yaml:"stat_prefix"`
 	ServerName      string                    `yaml:"server_name"`
 	RequestTimeout  config.Duration           `yaml:"request_timeout"`
+	MaxHeaderBytes  int                       `yaml:"max_header_bytes"`
 	MaxRequestBytes int                       `yaml:"max_request_bytes"`
 	RouteConfig     *config.RouteConfig       `yaml:"route_config"`
 	RDS             *RDSConfig                `yaml:"rds"`
@@ -58,6 +59,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.RequestTimeout == 0 {
 		c.RequestTimeout = config.Duration(15 * time.Second)
+	}
+	if c.MaxHeaderBytes <= 0 {
+		c.MaxHeaderBytes = 64 * 1024
 	}
 	if c.MaxRequestBytes <= 0 {
 		c.MaxRequestBytes = 1024 * 1024

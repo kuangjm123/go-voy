@@ -42,6 +42,7 @@ type Dependencies struct {
 	UsageReporter   report.UsageReporter
 	BillingReporter report.BillingReporter
 	Metrics         *aigw.Metrics
+	Security        *aigw.SecurityPolicy
 	RequireAuth     bool
 }
 
@@ -80,14 +81,18 @@ type filter struct {
 	configGen     uint64
 	isAIRoute     bool
 
-	concLeases     []*policy.ConcurrencyLease
-	tpmRes         []*policy.TPMReservation
-	quotaRes       []*policy.QuotaReservation
-	reserveEmitted bool
-	reservedMicros int64
-	reservedCurr   string
-	reservationID  string
-	finOnce        sync.Once
+	concLeases       []*policy.ConcurrencyLease
+	tpmRes           []*policy.TPMReservation
+	quotaRes         []*policy.QuotaReservation
+	reserveEmitted   bool
+	reservedMicros   int64
+	reservedCurr     string
+	reservationID    string
+	finOnce          sync.Once
+	streaming        bool
+	streamed         bool
+	streamActiveHeld bool
+	sseParser        *aigw.SSEParser
 }
 
 func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, endStream bool) voyhttp.FilterHeadersStatus {
@@ -170,7 +175,12 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		return voyhttp.StopIterationData
 	}
 
-	meta, err := aigw.ParseChatCompletionsBody(ctx.Request.Headers.Get("Content-Type"), ctx.Request.Body)
+	var maxDepth, maxModelLen int
+	if f.deps.Security != nil {
+		maxDepth = f.deps.Security.MaxJSONDepth
+		maxModelLen = f.deps.Security.MaxModelLength
+	}
+	meta, err := aigw.ParseChatCompletionsBodyWithLimits(ctx.Request.Headers.Get("Content-Type"), ctx.Request.Body, maxDepth, maxModelLen)
 	if err != nil {
 		f.sendAIError(ctx, 400, err.Error(), "invalid_request_error", "invalid_request", nil)
 		return voyhttp.StopIterationData
@@ -203,9 +213,18 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		return voyhttp.StopIterationData
 	}
 
-	if meta.Stream && !plan[0].SupportsStreaming {
-		f.sendAIError(ctx, 400, "streaming is not supported by the selected provider", "invalid_request_error", "streaming_not_supported", nil)
-		return voyhttp.StopIterationData
+	if meta.Stream {
+		streamPlan := make([]aigw.AttemptCandidate, 0, len(plan))
+		for _, cand := range plan {
+			if cand.SupportsStreaming {
+				streamPlan = append(streamPlan, cand)
+			}
+		}
+		if len(streamPlan) == 0 {
+			f.sendAIError(ctx, 400, "streaming is not supported by the selected provider", "invalid_request_error", "streaming_not_supported", nil)
+			return voyhttp.StopIterationData
+		}
+		plan = streamPlan
 	}
 
 	resID := fmt.Sprintf("res-%d-%d", time.Now().UnixNano(), reservationSeq.Add(1))
@@ -401,12 +420,31 @@ func (f *filter) EncodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		f.responseCode = ctx.Response.StatusCode
 		if !f.startedAt.IsZero() && f.ttfb == 0 {
 			f.ttfb = time.Since(f.startedAt)
+			if f.isAIRoute && ctx.Response.StatusCode >= 200 && ctx.Response.StatusCode < 300 {
+				f.deps.Metrics.ObserveTTFB(f.ttfb)
+			}
 		}
 	}
 	if ctx.StreamInfo != nil && ctx.StreamInfo.FailureReason != "" {
 		f.failureReason = ctx.StreamInfo.FailureReason
 	}
 	if f.aiCtx != nil && ctx.Response != nil {
+		if ctx.Response.BodyStream != nil {
+			f.streaming = true
+			f.streamed = true
+			f.aiCtx.Streamed = true
+			f.aiCtx.TTFB = f.ttfb
+			var reqBody []byte
+			if ctx.Request != nil {
+				reqBody = ctx.Request.Body
+			}
+			f.sseParser = aigw.NewSSEParser(reqBody)
+			if f.deps.Metrics != nil && f.deps.Metrics.StreamActive != nil {
+				f.deps.Metrics.StreamActive.Inc()
+				f.streamActiveHeld = true
+			}
+			return voyhttp.ContinueHeaders
+		}
 		hasBillable := false
 		for _, a := range f.aiCtx.Attempts {
 			if a.Billable {
@@ -421,8 +459,70 @@ func (f *filter) EncodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 	return voyhttp.ContinueHeaders
 }
 
-func (f *filter) OnDestroy() {
+func (f *filter) EncodeData(ctx *voyhttp.StreamContext, data []byte, endStream bool) voyhttp.FilterDataStatus {
+	if !f.streaming {
+		return voyhttp.ContinueData
+	}
+	if len(data) > 0 && f.sseParser != nil {
+		f.sseParser.Feed(data)
+	}
+	if endStream {
+		f.finishStreaming(ctx)
+	}
+	return voyhttp.ContinueData
+}
+
+func (f *filter) EncodeTrailers(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap) voyhttp.FilterTrailersStatus {
+	if f.streaming {
+		f.finishStreaming(ctx)
+	}
+	return voyhttp.ContinueTrailers
+}
+
+func (f *filter) finishStreaming(ctx *voyhttp.StreamContext) {
+	if !f.streaming {
+		return
+	}
+	f.streaming = false
+	if f.streamActiveHeld {
+		f.streamActiveHeld = false
+		if f.deps.Metrics != nil && f.deps.Metrics.StreamActive != nil {
+			f.deps.Metrics.StreamActive.Dec()
+		}
+	}
+	if ctx != nil && ctx.StreamInfo != nil && ctx.StreamInfo.FailureReason != "" {
+		f.failureReason = ctx.StreamInfo.FailureReason
+	}
+	if f.aiCtx != nil {
+		switch f.failureReason {
+		case "client_canceled":
+			f.aiCtx.ClientCanceled = true
+			f.aiCtx.StreamAborted = true
+			f.deps.Metrics.RecordStreamCancel()
+		case "upstream_stream_error":
+			f.aiCtx.StreamAborted = true
+		}
+		if f.sseParser != nil {
+			res := f.sseParser.Finish(f.aiCtx.StreamAborted || f.aiCtx.ClientCanceled)
+			f.aiCtx.Usage = res.Usage
+			f.aiCtx.FirstTokenAt = res.FirstTokenAt
+			f.aiCtx.LastTokenAt = res.LastTokenAt
+		}
+	}
 	f.finalize()
+}
+
+func (f *filter) OnDestroy() {
+	if f.streaming {
+		f.finishStreaming(nil)
+	}
+	f.finalize()
+	if f.streamActiveHeld {
+		f.streamActiveHeld = false
+		if f.deps.Metrics != nil && f.deps.Metrics.StreamActive != nil {
+			f.deps.Metrics.StreamActive.Dec()
+		}
+	}
 	if f.activeHeld {
 		f.activeHeld = false
 		if f.deps.Metrics != nil && f.deps.Metrics.ActiveRequests != nil {
@@ -572,6 +672,7 @@ func (f *filter) finalize() {
 				Usage:            usage,
 				ConfigGeneration: f.configGen,
 				Attempts:         attempts,
+				Streamed:         f.streamed,
 			}))
 		}
 	})

@@ -33,9 +33,11 @@ type clusterStats struct {
 // Cluster is a static set of endpoints plus a load balancer and optional
 // active health checking. It maps to Envoy's Upstream::ClusterImplBase.
 type Cluster struct {
-	name string
-	cfg  config.Cluster
-	lb   LoadBalancer
+	name        string
+	cfg         config.Cluster
+	lb          LoadBalancer
+	poolCfg     PoolConfig
+	tlsProvider TLSConfigProvider
 
 	mu    sync.RWMutex
 	hosts []*Host
@@ -43,8 +45,11 @@ type Cluster struct {
 	scope *stats.Scope
 	stats *clusterStats
 
+	hcMu           sync.Mutex
 	healthCheckers []*healthChecker
-	hcStopOnce     sync.Once
+	retireMu       sync.Mutex
+	retireDone     chan struct{}
+	retireWG       sync.WaitGroup
 	active         atomic.Int64
 	closed         atomic.Bool
 }
@@ -59,10 +64,11 @@ func NewCluster(cfg config.Cluster, root *stats.Scope) (*Cluster, error) {
 func NewClusterWithSecrets(cfg config.Cluster, root *stats.Scope, secrets *secret.Store) (*Cluster, error) {
 	scope := root.Scope("cluster." + cfg.Name + ".")
 	c := &Cluster{
-		name:  cfg.Name,
-		cfg:   cfg,
-		lb:    NewLoadBalancer(cfg.LBPolicy),
-		scope: scope,
+		name:       cfg.Name,
+		cfg:        cfg,
+		lb:         NewLoadBalancer(cfg.LBPolicy),
+		scope:      scope,
+		retireDone: make(chan struct{}),
 		stats: &clusterStats{
 			upstreamCxTotal:    scope.Counter("upstream_cx_total"),
 			upstreamRqTotal:    scope.Counter("upstream_rq_total"),
@@ -92,6 +98,9 @@ func NewClusterWithSecrets(cfg config.Cluster, root *stats.Scope, secrets *secre
 	if cfg.TLS != nil {
 		poolCfg.ServerName = cfg.TLS.SNI
 	}
+	c.tlsProvider = tlsProvider
+	c.poolCfg = poolCfg
+
 	for _, locality := range cfg.LoadAssignment.Endpoints {
 		for _, ep := range locality.LBEndpoints {
 			addrs, err := resolveEndpoint(ep.Endpoint.Address.SocketAddress)
@@ -105,17 +114,12 @@ func NewClusterWithSecrets(cfg config.Cluster, root *stats.Scope, secrets *secre
 			}
 		}
 	}
-	if len(c.hosts) == 0 {
+	if len(c.hosts) == 0 && !strings.EqualFold(cfg.Type, "EDS") {
 		return nil, fmt.Errorf("cluster %q: no endpoints", cfg.Name)
 	}
 	c.stats.membershipTotal.Set(int64(len(c.hosts)))
 	c.updateHealthyGauge()
-
-	for i := range cfg.HealthChecks {
-		hc := newHealthChecker(c, cfg.HealthChecks[i], tlsProvider)
-		c.healthCheckers = append(c.healthCheckers, hc)
-		hc.start()
-	}
+	c.startHealthCheckers(c.hosts)
 	return c, nil
 }
 
@@ -257,12 +261,164 @@ func (c *Cluster) ActiveRequests() int64 {
 	return total
 }
 
+func (c *Cluster) startHealthCheckers(hosts []*Host) {
+	if len(c.cfg.HealthChecks) == 0 || len(hosts) == 0 {
+		return
+	}
+	c.hcMu.Lock()
+	defer c.hcMu.Unlock()
+	if c.closed.Load() {
+		return
+	}
+	for i := range c.cfg.HealthChecks {
+		hc := newHealthChecker(c, c.cfg.HealthChecks[i], c.tlsProvider, hosts)
+		c.healthCheckers = append(c.healthCheckers, hc)
+		hc.start()
+	}
+}
+
 func (c *Cluster) stopHealthCheckers() {
-	c.hcStopOnce.Do(func() {
-		for _, hc := range c.healthCheckers {
-			hc.stop()
+	c.hcMu.Lock()
+	checkers := c.healthCheckers
+	c.healthCheckers = nil
+	c.hcMu.Unlock()
+	for _, hc := range checkers {
+		hc.stop()
+	}
+}
+
+// UpdateHosts atomically replaces the endpoint set (from EDS) while reusing
+// unchanged Host instances and draining removed hosts asynchronously.
+func (c *Cluster) UpdateHosts(la config.LoadAssignment) error {
+	if c.closed.Load() {
+		return fmt.Errorf("cluster %q is closed", c.name)
+	}
+	type desiredSpec struct {
+		dialAddr     string
+		originalHost string
+		port         uint32
+		weight       uint32
+		metadata     map[string]string
+	}
+	var desired []desiredSpec
+	for _, locality := range la.Endpoints {
+		for _, ep := range locality.LBEndpoints {
+			addrs, err := resolveEndpoint(ep.Endpoint.Address.SocketAddress)
+			if err != nil {
+				return fmt.Errorf("cluster %q update_hosts: %w", c.name, err)
+			}
+			w := ep.Weight
+			if w == 0 {
+				w = 1
+			}
+			for _, addr := range addrs {
+				desired = append(desired, desiredSpec{
+					dialAddr:     addr.dialAddr,
+					originalHost: addr.originalHost,
+					port:         addr.port,
+					weight:       w,
+					metadata:     ep.Metadata,
+				})
+			}
 		}
-	})
+	}
+
+	c.mu.Lock()
+	used := make([]bool, len(c.hosts))
+	nextHosts := make([]*Host, 0, len(desired))
+	for _, spec := range desired {
+		var reused *Host
+		for i, old := range c.hosts {
+			if used[i] {
+				continue
+			}
+			if old.Address == spec.dialAddr &&
+				old.OriginalHost == spec.originalHost &&
+				old.Port == spec.port &&
+				old.Weight == spec.weight &&
+				equalStringMap(old.Metadata, spec.metadata) {
+				used[i] = true
+				reused = old
+				break
+			}
+		}
+		if reused != nil {
+			nextHosts = append(nextHosts, reused)
+			continue
+		}
+		hostScope := c.scope.Scope("host." + sanitizeStatName(spec.dialAddr) + ".")
+		nextHosts = append(nextHosts, newHost(spec.dialAddr, spec.originalHost, spec.port, spec.weight, spec.metadata, c.poolCfg, hostScope))
+	}
+	var removed []*Host
+	for i, old := range c.hosts {
+		if !used[i] {
+			removed = append(removed, old)
+		}
+	}
+	c.hosts = nextHosts
+	c.cfg.LoadAssignment = la
+	c.mu.Unlock()
+
+	c.stopHealthCheckers()
+	c.stats.membershipTotal.Set(int64(len(nextHosts)))
+	c.updateHealthyGauge()
+	c.startHealthCheckers(nextHosts)
+
+	if len(removed) > 0 {
+		c.retireMu.Lock()
+		if c.closed.Load() {
+			c.retireMu.Unlock()
+			for _, h := range removed {
+				h.close()
+			}
+		} else {
+			c.retireWG.Add(len(removed))
+			for _, h := range removed {
+				host := h
+				go func() {
+					defer c.retireWG.Done()
+					c.waitAndCloseHost(host)
+				}()
+			}
+			c.retireMu.Unlock()
+		}
+	}
+	return nil
+}
+
+func (c *Cluster) waitAndCloseHost(h *Host) {
+	defer h.close()
+	if h.ActiveRequests() == 0 {
+		return
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(retirePollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.retireDone:
+			return
+		case <-deadline.C:
+			return
+		case <-ticker.C:
+			if h.ActiveRequests() == 0 {
+				return
+			}
+		}
+	}
+}
+
+func equalStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
 }
 
 // PickHost selects a healthy host. It returns nil when every endpoint is
@@ -329,10 +485,16 @@ func (c *Cluster) Close() {
 	if !c.closed.CompareAndSwap(false, true) {
 		return
 	}
+	c.retireMu.Lock()
+	close(c.retireDone)
+	c.retireMu.Unlock()
+	c.retireWG.Wait()
+
 	c.stopHealthCheckers()
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for _, h := range c.hosts {
+	hosts := append([]*Host(nil), c.hosts...)
+	c.mu.RUnlock()
+	for _, h := range hosts {
 		h.close()
 	}
 }

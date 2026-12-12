@@ -70,6 +70,17 @@ type Bootstrap struct {
 type AIGatewayConfig struct {
 	PolicyStore *PolicyStoreConfig `yaml:"policy_store"`
 	Reporting   *ReportingConfig   `yaml:"reporting"`
+	Security    *SecurityConfig    `yaml:"security"`
+}
+
+// SecurityConfig configures SSRF protections and request/fallback bounds.
+type SecurityConfig struct {
+	AllowedProviderDomains []string `yaml:"allowed_provider_domains"`
+	BlockPrivateIPs        bool     `yaml:"block_private_ips"`
+	MaxJSONDepth           int      `yaml:"max_json_depth"`
+	MaxModelLength         int      `yaml:"max_model_length"`
+	MaxFallbackAttempts    int      `yaml:"max_fallback_attempts"`
+	MaxRetryAfter          Duration `yaml:"max_retry_after"`
 }
 
 // ReportingConfig configures the independent Usage and Billing reporting channels.
@@ -263,6 +274,7 @@ type ProviderClusterMeta struct {
 type Cluster struct {
 	Name                     string               `yaml:"name"`
 	Type                     string               `yaml:"type"`
+	EDSServiceName           string               `yaml:"eds_service_name"`
 	LBPolicy                 string               `yaml:"lb_policy"`
 	ConnectTimeout           Duration             `yaml:"connect_timeout"`
 	LoadAssignment           LoadAssignment       `yaml:"load_assignment"`

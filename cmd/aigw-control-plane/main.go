@@ -52,7 +52,7 @@ func main() {
 
 	reg := stats.NewRegistry()
 	store := ledger.NewMemoryStore()
-	ing := ingest.NewServer(store, reg)
+	ing := ingest.NewServerWithAuthorizer(store, reg, cfg.BuildAuthorizer())
 
 	usageLn, err := net.Listen("tcp", cfg.Server.UsageAddress)
 	if err != nil {

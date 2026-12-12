@@ -5,30 +5,53 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"go-voy/pkg/stats"
 )
 
 // Metrics holds low-cardinality AI Gateway counters and gauges.
 type Metrics struct {
-	scope          *stats.Scope
-	ActiveRequests *stats.Gauge
-	QuotaRejected  *stats.Counter
-	QuotaSoftLimit *stats.Counter
+	scope             *stats.Scope
+	ActiveRequests    *stats.Gauge
+	QuotaRejected     *stats.Counter
+	QuotaSoftLimit    *stats.Counter
+	UpstreamTTFB      *stats.Histogram
+	StreamActive      *stats.Gauge
+	StreamCancelTotal *stats.Counter
 }
 
-// NewMetrics creates M2/M3 AI Gateway metrics under the aigw.* scope.
+// NewMetrics creates M2/M3/M5 AI Gateway metrics under the aigw.* scope.
 func NewMetrics(registry *stats.Registry) *Metrics {
 	if registry == nil {
 		return nil
 	}
 	scope := registry.Scope("aigw.")
 	return &Metrics{
-		scope:          scope,
-		ActiveRequests: scope.Gauge("active_requests"),
-		QuotaRejected:  scope.Counter("quota_rejected_total"),
-		QuotaSoftLimit: scope.Counter("quota_soft_limit_total"),
+		scope:             scope,
+		ActiveRequests:    scope.Gauge("active_requests"),
+		QuotaRejected:     scope.Counter("quota_rejected_total"),
+		QuotaSoftLimit:    scope.Counter("quota_soft_limit_total"),
+		UpstreamTTFB:      scope.Histogram("upstream_ttfb"),
+		StreamActive:      scope.Gauge("stream_active"),
+		StreamCancelTotal: scope.Counter("stream_cancel_total"),
 	}
+}
+
+// ObserveTTFB records upstream time-to-first-byte in milliseconds.
+func (m *Metrics) ObserveTTFB(d time.Duration) {
+	if m == nil || m.UpstreamTTFB == nil || d <= 0 {
+		return
+	}
+	m.UpstreamTTFB.Observe(float64(d.Microseconds()) / 1000.0)
+}
+
+// RecordStreamCancel increments aigw.stream_cancel_total.
+func (m *Metrics) RecordStreamCancel() {
+	if m == nil || m.StreamCancelTotal == nil {
+		return
+	}
+	m.StreamCancelTotal.Inc()
 }
 
 // RecordAuthFailure increments aigw.auth_failure_total.<reason>.

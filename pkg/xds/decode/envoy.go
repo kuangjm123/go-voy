@@ -48,9 +48,28 @@ func Cluster(msg proto.Message) (config.Cluster, error) {
 		return config.Cluster{}, fmt.Errorf("cds cluster %q: %w", c.GetName(), err)
 	}
 
-	la, err := decodeLoadAssignment(c.GetName(), c.GetLoadAssignment())
-	if err != nil {
-		return config.Cluster{}, fmt.Errorf("cds cluster %q: %w", c.GetName(), err)
+	var (
+		la      config.LoadAssignment
+		edsName string
+	)
+	if clusterType == "EDS" {
+		edsName = c.GetEdsClusterConfig().GetServiceName()
+		if edsName == "" {
+			edsName = c.GetName()
+		}
+		if c.GetLoadAssignment() != nil {
+			la, err = decodeLoadAssignmentInternal(edsName, c.GetLoadAssignment(), true)
+			if err != nil {
+				return config.Cluster{}, fmt.Errorf("cds cluster %q: %w", c.GetName(), err)
+			}
+		} else {
+			la = config.LoadAssignment{ClusterName: edsName}
+		}
+	} else {
+		la, err = decodeLoadAssignmentInternal(c.GetName(), c.GetLoadAssignment(), false)
+		if err != nil {
+			return config.Cluster{}, fmt.Errorf("cds cluster %q: %w", c.GetName(), err)
+		}
 	}
 
 	healthChecks := make([]config.HealthCheck, 0, len(c.GetHealthChecks()))
@@ -102,6 +121,7 @@ func Cluster(msg proto.Message) (config.Cluster, error) {
 	return config.Cluster{
 		Name:                     c.GetName(),
 		Type:                     clusterType,
+		EDSServiceName:           edsName,
 		LBPolicy:                 lbPolicy,
 		ConnectTimeout:           config.Duration(connectTimeout),
 		LoadAssignment:           la,
@@ -209,7 +229,7 @@ func decodeClusterType(c *clusterv3.Cluster) (string, error) {
 		case clusterv3.Cluster_STRICT_DNS:
 			return "STRICT_DNS", nil
 		case clusterv3.Cluster_EDS:
-			return "", fmt.Errorf("EDS cluster type is not supported in M1; embed endpoints in load_assignment")
+			return "EDS", nil
 		default:
 			return "", fmt.Errorf("unsupported cluster type %s", dt.Type)
 		}
@@ -233,7 +253,20 @@ func decodeLBPolicy(p clusterv3.Cluster_LbPolicy) (string, error) {
 	}
 }
 
-func decodeLoadAssignment(clusterName string, la *endpointv3.ClusterLoadAssignment) (config.LoadAssignment, error) {
+// LoadAssignment decodes an envoy.config.endpoint.v3.ClusterLoadAssignment
+// delivered via EDS into config.LoadAssignment.
+func LoadAssignment(msg proto.Message) (config.LoadAssignment, error) {
+	la, ok := msg.(*endpointv3.ClusterLoadAssignment)
+	if !ok || la == nil {
+		return config.LoadAssignment{}, fmt.Errorf("eds: expected *endpointv3.ClusterLoadAssignment, got %T", msg)
+	}
+	if la.GetClusterName() == "" {
+		return config.LoadAssignment{}, fmt.Errorf("eds: cluster_name is required")
+	}
+	return decodeLoadAssignmentInternal(la.GetClusterName(), la, true)
+}
+
+func decodeLoadAssignmentInternal(clusterName string, la *endpointv3.ClusterLoadAssignment, allowEmpty bool) (config.LoadAssignment, error) {
 	if la == nil {
 		return config.LoadAssignment{}, fmt.Errorf("load_assignment is required")
 	}
@@ -269,7 +302,7 @@ func decodeLoadAssignment(clusterName string, la *endpointv3.ClusterLoadAssignme
 			out.Endpoints = append(out.Endpoints, le)
 		}
 	}
-	if endpointCount == 0 {
+	if !allowEmpty && endpointCount == 0 {
 		return config.LoadAssignment{}, fmt.Errorf("at least one endpoint is required")
 	}
 	return out, nil

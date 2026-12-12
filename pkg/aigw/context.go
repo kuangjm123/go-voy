@@ -50,6 +50,11 @@ type RequestContext struct {
 	RouteName            string
 	RequestedModel       string
 	StreamRequested      bool
+	Streamed             bool
+	StreamAborted        bool
+	ClientCanceled       bool
+	FirstTokenAt         time.Time
+	LastTokenAt          time.Time
 	PrimaryPool          string
 	FallbackPolicy       *FallbackPolicy
 	Plan                 []AttemptCandidate

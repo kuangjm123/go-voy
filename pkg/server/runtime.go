@@ -25,6 +25,23 @@ type GatewayRuntime struct {
 	Usage     report.UsageReporter
 	Billing   report.BillingReporter
 	Metrics   *aigw.Metrics
+	Security  *aigw.SecurityPolicy
+}
+
+func buildSecurityPolicy(cfg *config.SecurityConfig) *aigw.SecurityPolicy {
+	if cfg == nil {
+		return nil
+	}
+	return &aigw.SecurityPolicy{
+		BaseURL: aigw.BaseURLPolicy{
+			AllowedDomains:  append([]string(nil), cfg.AllowedProviderDomains...),
+			BlockPrivateIPs: cfg.BlockPrivateIPs,
+		},
+		MaxJSONDepth:        cfg.MaxJSONDepth,
+		MaxModelLength:      cfg.MaxModelLength,
+		MaxFallbackAttempts: cfg.MaxFallbackAttempts,
+		MaxRetryAfter:       cfg.MaxRetryAfter.Std(),
+	}
 }
 
 func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDialOpts []grpc.DialOption) (*GatewayRuntime, error) {
@@ -58,9 +75,15 @@ func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDi
 		return nil, err
 	}
 
-	var nodeID string
+	var (
+		nodeID   string
+		security *aigw.SecurityPolicy
+	)
 	if cfg != nil {
 		nodeID = cfg.Node.ID
+		if cfg.AIGateway != nil {
+			security = buildSecurityPolicy(cfg.AIGateway.Security)
+		}
 	}
 
 	return &GatewayRuntime{
@@ -73,6 +96,7 @@ func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDi
 		Usage:     usageRep,
 		Billing:   billingRep,
 		Metrics:   aigw.NewMetrics(registry),
+		Security:  security,
 	}, nil
 }
 

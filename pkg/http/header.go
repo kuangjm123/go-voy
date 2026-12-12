@@ -8,6 +8,7 @@
 package http
 
 import (
+	"io"
 	nethttp "net/http"
 	"strings"
 )
@@ -33,6 +34,7 @@ type Response struct {
 	StatusCode int
 	Headers    HeaderMap
 	Body       []byte
+	BodyStream io.ReadCloser
 	Trailers   HeaderMap
 }
 

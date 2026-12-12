@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"go-voy/pkg/aigw"
 )
 
 // Config configures the reference control plane server.
@@ -28,6 +30,35 @@ type Config struct {
 		KeyFile                  string `yaml:"key_file"`
 		RequireClientCertificate bool   `yaml:"require_client_certificate"`
 	} `yaml:"tls"`
+	Security *struct {
+		AllowedProviderDomains []string    `yaml:"allowed_provider_domains"`
+		BlockPrivateIPs        bool        `yaml:"block_private_ips"`
+		NodeGrants             []NodeGrant `yaml:"node_grants"`
+	} `yaml:"security"`
+}
+
+// BuildAuthorizer constructs a NodeAuthorizer from Security/TLS settings when
+// configured, or returns nil when no restrictions are specified.
+func (c *Config) BuildAuthorizer() *NodeAuthorizer {
+	if c == nil {
+		return nil
+	}
+	requireMTLS := c.TLS != nil && c.TLS.RequireClientCertificate
+	if !requireMTLS && c.Security == nil {
+		return nil
+	}
+	var (
+		grants []NodeGrant
+		policy aigw.BaseURLPolicy
+	)
+	if c.Security != nil {
+		grants = c.Security.NodeGrants
+		policy = aigw.BaseURLPolicy{
+			AllowedDomains:  append([]string(nil), c.Security.AllowedProviderDomains...),
+			BlockPrivateIPs: c.Security.BlockPrivateIPs,
+		}
+	}
+	return NewNodeAuthorizer(requireMTLS, grants, policy)
 }
 
 // LoadConfig reads and validates a control-plane YAML config file.

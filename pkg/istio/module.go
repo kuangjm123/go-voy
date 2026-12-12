@@ -37,6 +37,7 @@ type Options struct {
 	RouteHandles      map[string]*router.ProviderHandle
 	Secrets           *secret.Store
 	AIGW              *aigw.SnapshotStore
+	Security          *aigw.SecurityPolicy
 	EnableM3Resources bool
 	Registry          *stats.Registry
 	DialOptions       []grpc.DialOption
@@ -90,6 +91,11 @@ func New(opts Options) (*Module, error) {
 
 	subs := []ads.Subscription{
 		{TypeURL: xds.ClusterType, Required: requiredSet[xds.ClusterType]},
+		{
+			TypeURL:  xds.EndpointType,
+			Names:    []string{"__none__"}, // replaced dynamically via SetResourceNames as EDS clusters arrive
+			Required: requiredSet[xds.EndpointType],
+		},
 	}
 	if len(routeNames) > 0 {
 		subs = append(subs, ads.Subscription{
@@ -147,6 +153,7 @@ func New(opts Options) (*Module, error) {
 		RouteHandles: opts.RouteHandles,
 		Secrets:      opts.Secrets,
 		AIGW:         opts.AIGW,
+		Security:     opts.Security,
 	})
 	client, err := ads.New(ads.Config{
 		Node: &corev3.Node{
@@ -168,6 +175,12 @@ func New(opts Options) (*Module, error) {
 		return nil, err
 	}
 	coord.SetWarmingObserver(client.SetWarming)
+	coord.SetEndpointNamesObserver(func(names []string) error {
+		if len(names) == 0 {
+			return client.SetResourceNames(xds.EndpointType, []string{"__none__"})
+		}
+		return client.SetResourceNames(xds.EndpointType, names)
+	})
 	if opts.Secrets != nil || requiredSet[xds.SecretType] {
 		coord.SetSecretNamesObserver(func(names []string) error {
 			if len(names) == 0 {
@@ -261,6 +274,8 @@ func resolveRequiredTypes(raw []string, hasRDS bool) (map[xds.TypeURL]bool, []xd
 				return nil, nil, fmt.Errorf("istio.ads: RDS listed in required_types, but no listener configures rds")
 			}
 			add(xds.RouteType)
+		case "EDS", strings.ToUpper(string(xds.EndpointType)):
+			add(xds.EndpointType)
 		case "SDS", strings.ToUpper(string(xds.SecretType)):
 			add(xds.SecretType)
 		case "PROVIDER_POOL", strings.ToUpper(string(xds.ProviderPoolType)):

@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go-voy/pkg/aigw"
@@ -274,7 +275,12 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 
 	reqCtx := ctx.RequestContext()
 	baseCtx, cancel := context.WithTimeout(reqCtx, timeout)
-	defer cancel()
+	handoff := false
+	defer func() {
+		if !handoff {
+			cancel()
+		}
+	}()
 
 	var perTry time.Duration
 	if aiCtx.FallbackPolicy != nil {
@@ -326,7 +332,49 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 			continue
 		}
 
-		host, resp, body, latency, err := f.runOneAIAttempt(baseCtx, perTry, cluster, cand, aiCtx, attempt)
+		var (
+			host           *upstream.Host
+			resp           *nethttp.Response
+			body           []byte
+			latency        time.Duration
+			err            error
+			releaseCluster func()
+		)
+		if aiCtx.StreamRequested {
+			host, resp, releaseCluster, latency, err = f.runOneAIAttemptStream(baseCtx, perTry, cluster, cand, aiCtx, attempt)
+			if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && isSSEContentType(resp.Header.Get("Content-Type")) {
+				aiCtx.Attempts = append(aiCtx.Attempts, aigw.AttemptRecord{
+					Attempt:      attempt,
+					Provider:     cand.Provider,
+					Cluster:      cand.Cluster,
+					Pool:         cand.Pool,
+					Target:       cand.Target,
+					CredentialID: cand.CredentialSecret,
+					StatusCode:   resp.StatusCode,
+					Latency:      latency,
+					Billable:     true,
+				})
+				aiCtx.Executor.RecordAttemptResult(cand.Provider, resp.StatusCode, nil)
+				wrapped := &handoffReadCloser{
+					inner:   resp.Body,
+					release: releaseCluster,
+					cancel:  cancel,
+					onClose: func() {
+						f.stats.upstreamRqTime.Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+					},
+				}
+				handoff = true
+				f.setStreamResponse(ctx, resp, wrapped, host, cluster, attempt, latency)
+				return
+			}
+			if err == nil {
+				body, err = io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+				_ = resp.Body.Close()
+				releaseCluster()
+			}
+		} else {
+			host, resp, body, latency, err = f.runOneAIAttempt(baseCtx, perTry, cluster, cand, aiCtx, attempt)
+		}
 		if err != nil {
 			lastErr = err
 			isTimeout := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
@@ -473,6 +521,67 @@ func (f *filter) runOneAIAttempt(
 	return host, resp, body, time.Since(attemptStart), nil
 }
 
+func (f *filter) runOneAIAttemptStream(
+	baseCtx context.Context,
+	perTry time.Duration,
+	cluster *upstream.Cluster,
+	cand aigw.AttemptCandidate,
+	aiCtx *aigw.RequestContext,
+	attempt int,
+) (*upstream.Host, *nethttp.Response, func(), time.Duration, error) {
+	releaseCluster := cluster.BeginUse()
+	host := cluster.PickHost(&upstream.LBContext{Attempt: attempt})
+	if host == nil {
+		releaseCluster()
+		return nil, nil, nil, 0, fmt.Errorf("no healthy upstream in %s", cand.Cluster)
+	}
+	outreq, err := aiCtx.Executor.BuildRequest(cand, attempt, aiCtx.IdempotencyKey, host.Authority)
+	if err != nil {
+		releaseCluster()
+		return host, nil, nil, 0, err
+	}
+	attemptStart := time.Now()
+	resp, err := host.RoundTripStream(baseCtx, outreq, perTry)
+	if err != nil {
+		releaseCluster()
+		return host, nil, nil, time.Since(attemptStart), err
+	}
+	return host, resp, releaseCluster, time.Since(attemptStart), nil
+}
+
+type handoffReadCloser struct {
+	inner     io.ReadCloser
+	release   func()
+	cancel    context.CancelFunc
+	onClose   func()
+	closeOnce sync.Once
+}
+
+func (h *handoffReadCloser) Read(p []byte) (int, error) {
+	return h.inner.Read(p)
+}
+
+func (h *handoffReadCloser) Close() error {
+	var err error
+	h.closeOnce.Do(func() {
+		err = h.inner.Close()
+		if h.release != nil {
+			h.release()
+		}
+		if h.cancel != nil {
+			h.cancel()
+		}
+		if h.onClose != nil {
+			h.onClose()
+		}
+	})
+	return err
+}
+
+func isSSEContentType(ct string) bool {
+	return strings.Contains(strings.ToLower(ct), "text/event-stream")
+}
+
 func aiCanFallbackOnError(aiCtx *aigw.RequestContext, _ int, isTimeout, isReset, isConnect bool) bool {
 	fb := aiCtx.FallbackPolicy
 	if fb == nil {
@@ -574,6 +683,14 @@ func sanitizeAIError(err error) string {
 }
 
 func (f *filter) setResponse(ctx *voyhttp.StreamContext, resp *nethttp.Response, body []byte, host *upstream.Host, cluster *upstream.Cluster, attempts int, connectTime time.Duration) {
+	f.setResponseCommon(ctx, resp, body, nil, host, cluster, attempts, connectTime)
+}
+
+func (f *filter) setStreamResponse(ctx *voyhttp.StreamContext, resp *nethttp.Response, bodyStream io.ReadCloser, host *upstream.Host, cluster *upstream.Cluster, attempts int, connectTime time.Duration) {
+	f.setResponseCommon(ctx, resp, nil, bodyStream, host, cluster, attempts, connectTime)
+}
+
+func (f *filter) setResponseCommon(ctx *voyhttp.StreamContext, resp *nethttp.Response, body []byte, bodyStream io.ReadCloser, host *upstream.Host, cluster *upstream.Cluster, attempts int, connectTime time.Duration) {
 	headers := voyhttp.CloneHeader(resp.Header)
 	voyhttp.RemoveHopByHop(headers)
 	trailers := voyhttp.CloneHeader(resp.Trailer)
@@ -590,6 +707,7 @@ func (f *filter) setResponse(ctx *voyhttp.StreamContext, resp *nethttp.Response,
 		StatusCode: resp.StatusCode,
 		Headers:    headers,
 		Body:       body,
+		BodyStream: bodyStream,
 		Trailers:   trailers,
 	}
 	if ctx.StreamInfo != nil {

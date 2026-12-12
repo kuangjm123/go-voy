@@ -29,8 +29,15 @@ func parseErr(status int, format string, args ...any) *parseError {
 // true when the header block or body is incomplete. consumed counts bytes
 // belonging to the request, including headers, body and chunk framing.
 func parseRequest(data []byte, maxBytes int) (req *voyhttp.Request, consumed int, needMore bool, err error) {
-	if maxBytes <= 0 {
-		maxBytes = 1024 * 1024
+	return parseRequestWithLimits(data, maxBytes, maxBytes)
+}
+
+func parseRequestWithLimits(data []byte, maxHeaderBytes, maxBodyBytes int) (req *voyhttp.Request, consumed int, needMore bool, err error) {
+	if maxHeaderBytes <= 0 {
+		maxHeaderBytes = 64 * 1024
+	}
+	if maxBodyBytes <= 0 {
+		maxBodyBytes = 1024 * 1024
 	}
 	if len(data) == 0 {
 		return nil, 0, true, nil
@@ -38,13 +45,13 @@ func parseRequest(data []byte, maxBytes int) (req *voyhttp.Request, consumed int
 
 	headerEnd := bytes.Index(data, []byte("\r\n\r\n"))
 	if headerEnd < 0 {
-		if len(data) > maxBytes {
+		if len(data) > maxHeaderBytes {
 			return nil, 0, false, parseErr(431, "request headers too large")
 		}
 		return nil, 0, true, nil
 	}
 	headerLen := headerEnd + 4
-	if headerLen > maxBytes {
+	if headerLen > maxHeaderBytes {
 		return nil, 0, false, parseErr(431, "request headers too large")
 	}
 
@@ -137,7 +144,7 @@ func parseRequest(data []byte, maxBytes int) (req *voyhttp.Request, consumed int
 	if chunked {
 		var chunkedConsumed int
 		var more bool
-		body, trailers, chunkedConsumed, more, err = decodeChunked(data[headerLen:], maxBytes)
+		body, trailers, chunkedConsumed, more, err = decodeChunked(data[headerLen:], maxBodyBytes)
 		if err != nil {
 			return nil, 0, false, err
 		}
@@ -146,7 +153,7 @@ func parseRequest(data []byte, maxBytes int) (req *voyhttp.Request, consumed int
 		}
 		consumed = headerLen + chunkedConsumed
 	} else {
-		if contentLength > int64(maxBytes) {
+		if contentLength > int64(maxBodyBytes) {
 			return nil, 0, false, parseErr(413, "request body too large")
 		}
 		if int64(len(data)-headerLen) < contentLength {
@@ -155,7 +162,7 @@ func parseRequest(data []byte, maxBytes int) (req *voyhttp.Request, consumed int
 		consumed = headerLen + int(contentLength)
 		body = append([]byte(nil), data[headerLen:consumed]...)
 	}
-	if len(body) > maxBytes {
+	if len(body) > maxBodyBytes {
 		return nil, 0, false, parseErr(413, "request body too large")
 	}
 
@@ -229,11 +236,11 @@ func decodeChunked(data []byte, maxBytes int) (body []byte, trailers voyhttp.Hea
 	}
 }
 
-// encodeResponse serializes a response. version should be the request's
-// protocol ("HTTP/1.1" or "HTTP/1.0").
-func encodeResponse(resp *voyhttp.Response, keepAlive, head bool, version string) []byte {
+// encodeResponseHeaders serializes the status line and headers for either a
+// chunked stream or a fixed-length buffered response.
+func encodeResponseHeaders(resp *voyhttp.Response, keepAlive, head bool, version string, chunked bool) []byte {
 	if resp == nil {
-		resp = &voyhttp.Response{StatusCode: 500, Body: []byte("internal error")}
+		resp = &voyhttp.Response{StatusCode: 500}
 	}
 	if version != "HTTP/1.0" {
 		version = "HTTP/1.1"
@@ -256,11 +263,13 @@ func encodeResponse(resp *voyhttp.Response, keepAlive, head bool, version string
 	}
 
 	bodyAllowed := !head && code != 204 && code != 304 && code >= 200
-	if len(resp.Trailers) > 0 && bodyAllowed {
+	if chunked && bodyAllowed {
 		headers.Set("Transfer-Encoding", "chunked")
 		headers.Del("Content-Length")
-	} else {
+	} else if !chunked {
 		headers.Set("Content-Length", strconv.Itoa(len(resp.Body)))
+	} else {
+		headers.Set("Content-Length", "0")
 	}
 	if keepAlive {
 		if version == "HTTP/1.0" {
@@ -281,9 +290,27 @@ func encodeResponse(resp *voyhttp.Response, keepAlive, head bool, version string
 		}
 	}
 	b.WriteString("\r\n")
+	return b.Bytes()
+}
+
+// encodeResponse serializes a response. version should be the request's
+// protocol ("HTTP/1.1" or "HTTP/1.0").
+func encodeResponse(resp *voyhttp.Response, keepAlive, head bool, version string) []byte {
+	if resp == nil {
+		resp = &voyhttp.Response{StatusCode: 500, Body: []byte("internal error")}
+	}
+	code := resp.StatusCode
+	if code == 0 {
+		code = 200
+	}
+	bodyAllowed := !head && code != 204 && code != 304 && code >= 200
+	chunked := len(resp.Trailers) > 0 && bodyAllowed
+
+	var b bytes.Buffer
+	b.Write(encodeResponseHeaders(resp, keepAlive, head, version, chunked))
 
 	if bodyAllowed && len(resp.Body) > 0 {
-		if len(resp.Trailers) > 0 {
+		if chunked {
 			fmt.Fprintf(&b, "%x\r\n", len(resp.Body))
 			b.Write(resp.Body)
 			b.WriteString("\r\n0\r\n")

@@ -28,8 +28,20 @@ type ChatRequestMeta struct {
 }
 
 // ParseChatCompletionsBody validates and extracts model and stream from an
-// OpenAI-compatible JSON request body.
+// OpenAI-compatible JSON request body using default security bounds.
 func ParseChatCompletionsBody(contentType string, body []byte) (ChatRequestMeta, error) {
+	return ParseChatCompletionsBodyWithLimits(contentType, body, maxJSONDepth, maxModelLength)
+}
+
+// ParseChatCompletionsBodyWithLimits validates and extracts model and stream
+// with explicit JSON nesting depth and model name length caps.
+func ParseChatCompletionsBodyWithLimits(contentType string, body []byte, maxDepth, maxModelLen int) (ChatRequestMeta, error) {
+	if maxDepth <= 0 {
+		maxDepth = maxJSONDepth
+	}
+	if maxModelLen <= 0 {
+		maxModelLen = maxModelLength
+	}
 	if contentType != "" {
 		mediaType := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
 		if mediaType != "application/json" {
@@ -39,7 +51,7 @@ func ParseChatCompletionsBody(contentType string, body []byte) (ChatRequestMeta,
 	if len(bytes.TrimSpace(body)) == 0 {
 		return ChatRequestMeta{}, errors.New("request body is empty")
 	}
-	if err := checkJSONDepth(body, maxJSONDepth); err != nil {
+	if err := checkJSONDepth(body, maxDepth); err != nil {
 		return ChatRequestMeta{}, err
 	}
 
@@ -59,8 +71,8 @@ func ParseChatCompletionsBody(contentType string, body []byte) (ChatRequestMeta,
 	if model == "" {
 		return ChatRequestMeta{}, errors.New("field \"model\" must be non-empty")
 	}
-	if len(model) > maxModelLength {
-		return ChatRequestMeta{}, fmt.Errorf("field \"model\" exceeds %d bytes", maxModelLength)
+	if len(model) > maxModelLen {
+		return ChatRequestMeta{}, fmt.Errorf("field \"model\" exceeds %d bytes", maxModelLen)
 	}
 
 	var stream bool

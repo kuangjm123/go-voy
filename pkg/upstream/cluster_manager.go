@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -151,7 +152,7 @@ func (m *Manager) SyncDynamic(cfgs []config.Cluster) error {
 	next := make(map[string]*Cluster, len(cfgs))
 	built := make([]*Cluster, 0)
 	for _, cfg := range cfgs {
-		if existing, ok := snapshot[cfg.Name]; ok && reflect.DeepEqual(existing.cfg, cfg) {
+		if existing, ok := snapshot[cfg.Name]; ok && equalClusterConfig(existing.cfg, cfg) {
 			next[cfg.Name] = existing
 			continue
 		}
@@ -204,6 +205,14 @@ func (m *Manager) Remove(name string) {
 	if cluster != nil {
 		m.retire(cluster)
 	}
+}
+
+func equalClusterConfig(a, b config.Cluster) bool {
+	if strings.EqualFold(a.Type, "EDS") && strings.EqualFold(b.Type, "EDS") {
+		a.LoadAssignment = config.LoadAssignment{}
+		b.LoadAssignment = config.LoadAssignment{}
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 func (m *Manager) retire(c *Cluster) {

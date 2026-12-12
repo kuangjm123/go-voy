@@ -126,6 +126,7 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 			RouteHandles:      routeHandles,
 			Secrets:           s.runtime.Secrets,
 			AIGW:              s.runtime.Snapshots,
+			Security:          s.runtime.Security,
 			EnableM3Resources: cfg.AIGateway != nil,
 			Registry:          s.registry,
 			DialOptions:       o.adsDialOptions,
@@ -354,6 +355,7 @@ func buildHCM(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Reg
 				UsageReporter:   rt.Usage,
 				BillingReporter: rt.Billing,
 				Metrics:         rt.Metrics,
+				Security:        rt.Security,
 			}))
 		case "envoy.filters.http.router":
 			hasRouter = true

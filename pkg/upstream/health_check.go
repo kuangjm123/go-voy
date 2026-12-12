@@ -23,6 +23,7 @@ type healthChecker struct {
 	cluster     *Cluster
 	cfg         config.HealthCheck
 	tlsProvider TLSConfigProvider
+	hosts       []*Host
 	stopCh      chan struct{}
 	wg          sync.WaitGroup
 	client      *nethttp.Client
@@ -31,15 +32,16 @@ type healthChecker struct {
 	states map[*Host]*hostHealthState
 }
 
-func newHealthChecker(cluster *Cluster, cfg config.HealthCheck, tlsProvider TLSConfigProvider) *healthChecker {
-	states := make(map[*Host]*hostHealthState, len(cluster.hosts))
-	for _, host := range cluster.hosts {
+func newHealthChecker(cluster *Cluster, cfg config.HealthCheck, tlsProvider TLSConfigProvider, hosts []*Host) *healthChecker {
+	states := make(map[*Host]*hostHealthState, len(hosts))
+	for _, host := range hosts {
 		states[host] = &hostHealthState{}
 	}
 	return &healthChecker{
 		cluster:     cluster,
 		cfg:         cfg,
 		tlsProvider: tlsProvider,
+		hosts:       append([]*Host(nil), hosts...),
 		stopCh:      make(chan struct{}),
 		client:      &nethttp.Client{Timeout: cfg.Timeout.Std()},
 		states:      states,
@@ -47,7 +49,7 @@ func newHealthChecker(cluster *Cluster, cfg config.HealthCheck, tlsProvider TLSC
 }
 
 func (h *healthChecker) start() {
-	for _, host := range h.cluster.hosts {
+	for _, host := range h.hosts {
 		h.wg.Add(1)
 		go h.loop(host)
 	}

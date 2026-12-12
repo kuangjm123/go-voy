@@ -1,0 +1,247 @@
+package aigw
+
+import (
+	"bytes"
+	"encoding/json"
+	"time"
+)
+
+const (
+	maxSSELineBytes      = 256 * 1024
+	maxSSEEventDataBytes = 256 * 1024
+)
+
+// SSEParseResult summarizes token accounting and token timing from an SSE stream.
+type SSEParseResult struct {
+	Usage        Usage
+	FirstTokenAt time.Time
+	LastTokenAt  time.Time
+	EventsSeen   int
+	SawDone      bool
+}
+
+// SSEParser incrementally parses W3C SSE events carrying OpenAI-compatible
+// JSON chunks. It computes completion byte/token usage without storing prompt
+// or completion text in memory.
+type SSEParser struct {
+	promptEst int64
+
+	lineBuf []byte
+	dataBuf []byte
+
+	hasUsage         bool
+	promptTokens     int64
+	completionTokens int64
+	totalTokens      int64
+
+	contentBytes int64
+	eventsSeen   int
+	sawDone      bool
+	firstTokenAt time.Time
+	lastTokenAt  time.Time
+}
+
+// NewSSEParser initializes a streaming usage parser from request body bytes
+// without retaining the request payload.
+func NewSSEParser(reqBody []byte) *SSEParser {
+	var parsed struct {
+		Messages json.RawMessage `json:"messages"`
+	}
+	_ = json.Unmarshal(reqBody, &parsed)
+	promptEst := (int64(len(parsed.Messages)) + 3) / 4
+	if promptEst <= 0 {
+		promptEst = (int64(len(reqBody)) + 3) / 4
+	}
+	return &SSEParser{
+		promptEst: promptEst,
+	}
+}
+
+// Feed consumes one upstream body chunk (arbitrary split boundaries).
+func (p *SSEParser) Feed(chunk []byte) {
+	if p == nil || len(chunk) == 0 {
+		return
+	}
+	for len(chunk) > 0 {
+		idx := bytes.IndexByte(chunk, '\n')
+		if idx < 0 {
+			p.appendLine(chunk)
+			return
+		}
+		p.appendLine(chunk[:idx])
+		p.processLine()
+		p.lineBuf = p.lineBuf[:0]
+		chunk = chunk[idx+1:]
+	}
+}
+
+func (p *SSEParser) appendLine(part []byte) {
+	rem := maxSSELineBytes - len(p.lineBuf)
+	if rem <= 0 {
+		return
+	}
+	if len(part) > rem {
+		part = part[:rem]
+	}
+	p.lineBuf = append(p.lineBuf, part...)
+}
+
+func (p *SSEParser) processLine() {
+	line := p.lineBuf
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
+	if len(line) == 0 {
+		p.dispatchEvent()
+		p.dataBuf = p.dataBuf[:0]
+		return
+	}
+	if line[0] == ':' {
+		return
+	}
+	colon := bytes.IndexByte(line, ':')
+	var field, val []byte
+	if colon < 0 {
+		field = line
+	} else {
+		field = line[:colon]
+		val = line[colon+1:]
+		if len(val) > 0 && val[0] == ' ' {
+			val = val[1:]
+		}
+	}
+	if string(field) == "data" {
+		if len(p.dataBuf) > 0 && len(p.dataBuf) < maxSSEEventDataBytes {
+			p.dataBuf = append(p.dataBuf, '\n')
+		}
+		rem := maxSSEEventDataBytes - len(p.dataBuf)
+		if rem > 0 {
+			if len(val) > rem {
+				val = val[:rem]
+			}
+			p.dataBuf = append(p.dataBuf, val...)
+		}
+	}
+}
+
+func (p *SSEParser) dispatchEvent() {
+	payload := bytes.TrimSpace(p.dataBuf)
+	if len(payload) == 0 {
+		return
+	}
+	if string(payload) == "[DONE]" {
+		p.sawDone = true
+		return
+	}
+	p.eventsSeen++
+
+	var ev struct {
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				ToolCalls        []struct {
+					Function struct {
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
+		Usage *struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+			TotalTokens      int64 `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(payload, &ev); err != nil {
+		return
+	}
+
+	deltaLen := 0
+	for _, ch := range ev.Choices {
+		deltaLen += len(ch.Delta.Content) + len(ch.Delta.ReasoningContent)
+		for _, tc := range ch.Delta.ToolCalls {
+			deltaLen += len(tc.Function.Arguments)
+		}
+	}
+	if deltaLen > 0 {
+		p.contentBytes += int64(deltaLen)
+		now := time.Now()
+		if p.firstTokenAt.IsZero() {
+			p.firstTokenAt = now
+		}
+		p.lastTokenAt = now
+	}
+
+	if ev.Usage != nil {
+		u := ev.Usage
+		total := u.TotalTokens
+		if total == 0 {
+			total = u.PromptTokens + u.CompletionTokens
+		}
+		if total > 0 || u.PromptTokens > 0 || u.CompletionTokens > 0 {
+			p.hasUsage = true
+			p.promptTokens = u.PromptTokens
+			p.completionTokens = u.CompletionTokens
+			p.totalTokens = total
+		}
+	}
+}
+
+// Finish flushes any trailing buffered data and returns final token accounting.
+func (p *SSEParser) Finish(aborted bool) SSEParseResult {
+	if p == nil {
+		return SSEParseResult{Usage: Usage{Source: TokenUsageUnknown, PricingVersion: "m5-stream"}}
+	}
+	if len(p.lineBuf) > 0 {
+		p.processLine()
+		p.lineBuf = p.lineBuf[:0]
+	}
+	if len(p.dataBuf) > 0 {
+		p.dispatchEvent()
+		p.dataBuf = p.dataBuf[:0]
+	}
+
+	res := SSEParseResult{
+		FirstTokenAt: p.firstTokenAt,
+		LastTokenAt:  p.lastTokenAt,
+		EventsSeen:   p.eventsSeen,
+		SawDone:      p.sawDone,
+	}
+	switch {
+	case p.hasUsage:
+		res.Usage = Usage{
+			PromptTokens:     p.promptTokens,
+			CompletionTokens: p.completionTokens,
+			TotalTokens:      p.totalTokens,
+			Source:           TokenUsageUpstream,
+			PricingVersion:   "m5-stream",
+		}
+	case p.contentBytes > 0 || p.eventsSeen > 0:
+		comp := (p.contentBytes + 3) / 4
+		if comp < 1 {
+			comp = 1
+		}
+		res.Usage = Usage{
+			PromptTokens:     p.promptEst,
+			CompletionTokens: comp,
+			TotalTokens:      p.promptEst + comp,
+			Source:           TokenUsageEstimated,
+			PricingVersion:   "m5-stream",
+		}
+	case aborted:
+		res.Usage = Usage{
+			Source:         TokenUsageUnknown,
+			PricingVersion: "m5-stream",
+		}
+	default:
+		res.Usage = Usage{
+			PromptTokens:     p.promptEst,
+			CompletionTokens: 1,
+			TotalTokens:      p.promptEst + 1,
+			Source:           TokenUsageEstimated,
+			PricingVersion:   "m5-stream",
+		}
+	}
+	return res
+}

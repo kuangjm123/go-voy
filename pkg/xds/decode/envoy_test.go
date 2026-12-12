@@ -84,10 +84,10 @@ func TestDecodeClusterRejectsInvalid(t *testing.T) {
 			in:   &clusterv3.Cluster{Name: "b"},
 		},
 		{
-			name: "eds unsupported in M1",
+			name: "original_dst unsupported",
 			in: &clusterv3.Cluster{
 				Name:                 "b",
-				ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: clusterv3.Cluster_EDS},
+				ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: clusterv3.Cluster_ORIGINAL_DST},
 				LoadAssignment: &endpointv3.ClusterLoadAssignment{
 					Endpoints: []*endpointv3.LocalityLbEndpoints{{
 						LbEndpoints: []*endpointv3.LbEndpoint{{
@@ -241,5 +241,49 @@ func TestDecodeRouteConfigValidAndInvalid(t *testing.T) {
 	}
 	if _, err := RouteConfig(badRegex); err == nil {
 		t.Fatal("expected error for invalid regex")
+	}
+}
+
+func TestDecodeClusterEDSAndLoadAssignment(t *testing.T) {
+	c := &clusterv3.Cluster{
+		Name:                 "eds-backend",
+		ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: clusterv3.Cluster_EDS},
+		EdsClusterConfig: &clusterv3.Cluster_EdsClusterConfig{
+			ServiceName: "eds-backend-svc",
+		},
+	}
+	got, err := Cluster(c)
+	if err != nil {
+		t.Fatalf("Cluster EDS: %v", err)
+	}
+	if got.Type != "EDS" || got.EDSServiceName != "eds-backend-svc" {
+		t.Fatalf("unexpected EDS cluster: %+v", got)
+	}
+
+	laMsg := &endpointv3.ClusterLoadAssignment{
+		ClusterName: "eds-backend-svc",
+		Endpoints: []*endpointv3.LocalityLbEndpoints{{
+			LbEndpoints: []*endpointv3.LbEndpoint{{
+				HostIdentifier: &endpointv3.LbEndpoint_Endpoint{
+					Endpoint: &endpointv3.Endpoint{
+						Address: &corev3.Address{
+							Address: &corev3.Address_SocketAddress{
+								SocketAddress: &corev3.SocketAddress{
+									Address:       "10.1.2.3",
+									PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: 8443},
+								},
+							},
+						},
+					},
+				},
+			}},
+		}},
+	}
+	la, err := LoadAssignment(laMsg)
+	if err != nil {
+		t.Fatalf("LoadAssignment: %v", err)
+	}
+	if la.ClusterName != "eds-backend-svc" || len(la.Endpoints) != 1 || len(la.Endpoints[0].LBEndpoints) != 1 {
+		t.Fatalf("unexpected LoadAssignment: %+v", la)
 	}
 }

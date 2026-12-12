@@ -393,17 +393,21 @@ func (c *Client) decodeResources(typeURL xds.TypeURL, anys []*anypb.Any) ([]Reso
 	return out, nil
 }
 
-// resourceName reads the xDS "name" field by convention: every root
-// resource is addressable by a string field called "name".
+// resourceName reads the xDS resource identifier field ("name", or
+// "cluster_name" for ClusterLoadAssignment).
 func resourceName(msg proto.Message) (string, error) {
-	field := msg.ProtoReflect().Descriptor().Fields().ByName("name")
+	fields := msg.ProtoReflect().Descriptor().Fields()
+	field := fields.ByName("name")
+	if field == nil {
+		field = fields.ByName("cluster_name")
+	}
 	if field == nil {
 		return "", fmt.Errorf("message %s has no name field",
 			msg.ProtoReflect().Descriptor().FullName())
 	}
 	if field.Kind() != protoreflect.StringKind {
-		return "", fmt.Errorf("message %s: name field is %s, want string",
-			msg.ProtoReflect().Descriptor().FullName(), field.Kind())
+		return "", fmt.Errorf("message %s: %s field is %s, want string",
+			msg.ProtoReflect().Descriptor().FullName(), field.Name(), field.Kind())
 	}
 	return msg.ProtoReflect().Get(field).String(), nil
 }

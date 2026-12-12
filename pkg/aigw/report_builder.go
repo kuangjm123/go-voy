@@ -46,6 +46,7 @@ type UsageReportInput struct {
 	Usage            Usage
 	ConfigGeneration uint64
 	Attempts         []AttemptRecord
+	Streamed         bool
 }
 
 // BuildUsageReport constructs an immutable, redacted *aigwv1.UsageReport.
@@ -87,7 +88,7 @@ func BuildUsageReport(in UsageReportInput) *aigwv1.UsageReport {
 		ConfigGeneration: fmt.Sprintf("%d", in.ConfigGeneration),
 		PricingVersion:   in.Usage.PricingVersion,
 		Attempts:         buildAttemptReports(in.Attempts),
-		Streamed:         false,
+		Streamed:         in.Streamed,
 	}
 }
 

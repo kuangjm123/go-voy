@@ -225,10 +225,15 @@ func (p *connPool) roundTrip(ctx context.Context, req *nethttp.Request) (*nethtt
 	}
 
 	// Unblock a blocked write/read if the request context is canceled without
-	// a deadline. The goroutine exits with the request.
+	// a deadline. Wait for the watcher goroutine to exit before releasing pc.
 	done := make(chan struct{})
-	defer close(done)
+	watcherDone := make(chan struct{})
+	defer func() {
+		close(done)
+		<-watcherDone
+	}()
 	go func() {
+		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
 			_ = pc.conn.SetDeadline(time.Now())
@@ -269,6 +274,140 @@ func (p *connPool) roundTrip(ctx context.Context, req *nethttp.Request) (*nethtt
 	resp.ContentLength = int64(len(body))
 	reusable = !resp.Close
 	return resp, nil
+}
+
+// roundTripStream sends one HTTP/1.1 request and returns the response with a
+// live streaming Body. The caller must close resp.Body to return or close the
+// underlying pooled connection and invoke onFinish.
+func (p *connPool) roundTripStream(ctx context.Context, req *nethttp.Request, headerTimeout time.Duration, onFinish func(error)) (*nethttp.Response, error) {
+	pc, err := p.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var hdrDeadline time.Time
+	if headerTimeout > 0 {
+		hdrDeadline = time.Now().Add(headerTimeout)
+	}
+	if ctxDeadline, ok := ctx.Deadline(); ok {
+		if hdrDeadline.IsZero() || ctxDeadline.Before(hdrDeadline) {
+			hdrDeadline = ctxDeadline
+		}
+	}
+	if !hdrDeadline.IsZero() {
+		_ = pc.conn.SetDeadline(hdrDeadline)
+	}
+
+	done := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			_ = pc.conn.SetDeadline(time.Now())
+		case <-done:
+		}
+	}()
+
+	fail := func(err error) (*nethttp.Response, error) {
+		close(done)
+		<-watcherDone
+		p.release(pc, false)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+
+	req.Close = false
+	if err := req.Write(pc.conn); err != nil {
+		return fail(err)
+	}
+	resp, err := nethttp.ReadResponse(pc.reader, req)
+	if err != nil {
+		return fail(err)
+	}
+
+	if ctx.Err() == nil {
+		if ctxDeadline, ok := ctx.Deadline(); ok {
+			_ = pc.conn.SetDeadline(ctxDeadline)
+		} else {
+			_ = pc.conn.SetDeadline(time.Time{})
+		}
+	}
+
+	resp.Body = &streamBody{
+		inner:       resp.Body,
+		pool:        p,
+		pc:          pc,
+		ctx:         ctx,
+		respClose:   resp.Close,
+		done:        done,
+		watcherDone: watcherDone,
+		onFinish:    onFinish,
+	}
+	return resp, nil
+}
+
+type streamBody struct {
+	inner       io.ReadCloser
+	pool        *connPool
+	pc          *pooledConn
+	ctx         context.Context
+	respClose   bool
+	done        chan struct{}
+	watcherDone chan struct{}
+	onFinish    func(error)
+
+	mu        sync.Mutex
+	eofClean  bool
+	streamErr error
+	closeOnce sync.Once
+}
+
+func (b *streamBody) Read(p []byte) (int, error) {
+	n, err := b.inner.Read(p)
+	if err == io.EOF {
+		b.mu.Lock()
+		b.eofClean = true
+		b.mu.Unlock()
+		return n, io.EOF
+	}
+	if err != nil {
+		if b.ctx.Err() != nil {
+			err = b.ctx.Err()
+		}
+		b.mu.Lock()
+		if b.streamErr == nil {
+			b.streamErr = err
+		}
+		b.mu.Unlock()
+	}
+	return n, err
+}
+
+func (b *streamBody) Close() error {
+	var closeErr error
+	b.closeOnce.Do(func() {
+		close(b.done)
+		<-b.watcherDone
+		closeErr = b.inner.Close()
+
+		b.mu.Lock()
+		eofClean := b.eofClean
+		streamErr := b.streamErr
+		b.mu.Unlock()
+
+		reusable := eofClean && !b.respClose && b.ctx.Err() == nil && closeErr == nil
+		if reusable {
+			_ = b.pc.conn.SetDeadline(time.Time{})
+		}
+		b.pool.release(b.pc, reusable)
+		if b.onFinish != nil {
+			b.onFinish(streamErr)
+		}
+	})
+	return closeErr
 }
 
 func (p *connPool) close() {
@@ -376,6 +515,35 @@ func (h *Host) RoundTrip(ctx context.Context, req *nethttp.Request) (*nethttp.Re
 	resp, err := h.pool.roundTrip(ctx, req)
 	if err != nil {
 		h.stats.rqError.Inc()
+		return nil, err
+	}
+	return resp, nil
+}
+
+// RoundTripStream sends one request to this host and returns the response
+// with an unbuffered resp.Body stream. Active counters stay elevated until
+// resp.Body.Close() completes.
+func (h *Host) RoundTripStream(ctx context.Context, req *nethttp.Request, headerTimeout time.Duration) (*nethttp.Response, error) {
+	h.stats.rqTotal.Inc()
+	h.stats.rqActive.Inc()
+	h.active.Add(1)
+	start := time.Now()
+
+	var finishOnce sync.Once
+	finish := func(streamErr error) {
+		finishOnce.Do(func() {
+			h.active.Add(-1)
+			h.stats.rqActive.Dec()
+			h.stats.rqTime.Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+			if streamErr != nil {
+				h.stats.rqError.Inc()
+			}
+		})
+	}
+
+	resp, err := h.pool.roundTripStream(ctx, req, headerTimeout, finish)
+	if err != nil {
+		finish(err)
 		return nil, err
 	}
 	return resp, nil

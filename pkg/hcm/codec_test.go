@@ -96,3 +96,19 @@ func TestEncodeResponse(t *testing.T) {
 		t.Fatalf("unexpected body: %q", raw)
 	}
 }
+
+func TestParseRequestHeaderAndBodyLimits(t *testing.T) {
+	req431 := "GET / HTTP/1.1\r\nHost: example.com\r\nX-Big: " + strings.Repeat("a", 128) + "\r\n\r\n"
+	_, _, _, err := parseRequestWithLimits([]byte(req431), 64, 1024)
+	pe, ok := err.(*parseError)
+	if !ok || pe.status != 431 {
+		t.Fatalf("expected 431 parseError for oversized headers, got %v", err)
+	}
+
+	req413 := "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 200\r\n\r\n" + strings.Repeat("x", 200)
+	_, _, _, err = parseRequestWithLimits([]byte(req413), 1024, 100)
+	pe, ok = err.(*parseError)
+	if !ok || pe.status != 413 {
+		t.Fatalf("expected 413 parseError for oversized body, got %v", err)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	"google.golang.org/protobuf/proto"
@@ -34,14 +35,20 @@ type WarmingObserver func(typeURL xds.TypeURL, warming bool)
 // names changes so the ADS client can update its dynamic SDS subscription.
 type SecretNamesObserver func(names []string) error
 
+// EndpointNamesObserver is notified whenever the set of referenced EDS
+// service names changes so the ADS client can update its dynamic EDS subscription.
+type EndpointNamesObserver func(names []string) error
+
 // Options configures a Coordinator.
 type Options struct {
-	Clusters      *upstream.Manager
-	RouteHandles  map[string]*router.ProviderHandle
-	Secrets       *secret.Store
-	AIGW          *aigw.SnapshotStore
-	OnWarming     WarmingObserver
-	OnSecretNames SecretNamesObserver
+	Clusters        *upstream.Manager
+	RouteHandles    map[string]*router.ProviderHandle
+	Secrets         *secret.Store
+	AIGW            *aigw.SnapshotStore
+	Security        *aigw.SecurityPolicy
+	OnWarming       WarmingObserver
+	OnSecretNames   SecretNamesObserver
+	OnEndpointNames EndpointNamesObserver
 }
 
 // Status is the admin-facing view of coordinator state.
@@ -50,24 +57,28 @@ type Status struct {
 	WarmingReasons   map[string]string      `json:"warming_reasons,omitempty"`
 	LastErrors       map[string]string      `json:"last_errors,omitempty"`
 	StagedClusters   []string               `json:"staged_clusters,omitempty"`
+	StagedEndpoints  []string               `json:"staged_endpoints,omitempty"`
 	StagedRoutes     []string               `json:"staged_routes,omitempty"`
 	StagedSecrets    []secret.RedactedEntry `json:"staged_secrets,omitempty"`
 	StagedPools      []string               `json:"staged_pools,omitempty"`
 	StagedFallbacks  []string               `json:"staged_fallbacks,omitempty"`
 }
 
-// Coordinator implements ads.Applier for CDS, RDS, SDS, ProviderPool, and FallbackPolicy.
+// Coordinator implements ads.Applier for CDS, EDS, RDS, SDS, and AI resources.
 type Coordinator struct {
-	clusters      *upstream.Manager
-	routeHandles  map[string]*router.ProviderHandle
-	secrets       *secret.Store
-	aigwStore     *aigw.SnapshotStore
-	onWarming     WarmingObserver
-	onSecretNames SecretNamesObserver
+	clusters        *upstream.Manager
+	routeHandles    map[string]*router.ProviderHandle
+	secrets         *secret.Store
+	aigwStore       *aigw.SnapshotStore
+	security        *aigw.SecurityPolicy
+	onWarming       WarmingObserver
+	onSecretNames   SecretNamesObserver
+	onEndpointNames EndpointNamesObserver
 
 	mu               sync.RWMutex
 	activeGeneration uint64
 	cdsVersion       string
+	edsVersion       string
 	rdsVersion       string
 	sdsVersion       string
 	poolVersion      string
@@ -79,6 +90,7 @@ type Coordinator struct {
 
 	stagedClusters       []string
 	stagedClusterConfigs map[string]config.Cluster
+	stagedEndpoints      map[string]config.LoadAssignment
 	stagedRoutes         map[string]*config.RouteConfig
 	stagedPools          map[string]*aigw.ProviderPool
 	stagedFallbacks      map[string]*aigw.FallbackPolicy
@@ -87,6 +99,7 @@ type Coordinator struct {
 	stagedRateLimits     map[string]*aigw.RateLimitPolicy
 	stagedQuotas         map[string]*aigw.QuotaPolicy
 	lastSecretNames      []string
+	lastEndpointNames    []string
 
 	warmingReasons map[xds.TypeURL]string
 	lastErrors     map[xds.TypeURL]string
@@ -113,9 +126,12 @@ func NewWithOptions(opts Options) *Coordinator {
 		routeHandles:         handles,
 		secrets:              opts.Secrets,
 		aigwStore:            opts.AIGW,
+		security:             opts.Security,
 		onWarming:            opts.OnWarming,
 		onSecretNames:        opts.OnSecretNames,
+		onEndpointNames:      opts.OnEndpointNames,
 		stagedClusterConfigs: make(map[string]config.Cluster),
+		stagedEndpoints:      make(map[string]config.LoadAssignment),
 		stagedRoutes:         make(map[string]*config.RouteConfig),
 		stagedPools:          make(map[string]*aigw.ProviderPool),
 		stagedFallbacks:      make(map[string]*aigw.FallbackPolicy),
@@ -133,6 +149,8 @@ func Factory(typeURL xds.TypeURL) proto.Message {
 	switch typeURL {
 	case xds.ClusterType:
 		return &clusterv3.Cluster{}
+	case xds.EndpointType:
+		return &endpointv3.ClusterLoadAssignment{}
 	case xds.RouteType:
 		return &routev3.RouteConfiguration{}
 	case xds.SecretType:
@@ -168,12 +186,21 @@ func (c *Coordinator) SetSecretNamesObserver(fn SecretNamesObserver) {
 	c.mu.Unlock()
 }
 
+// SetEndpointNamesObserver attaches or replaces the dynamic EDS subscription callback.
+func (c *Coordinator) SetEndpointNamesObserver(fn EndpointNamesObserver) {
+	c.mu.Lock()
+	c.onEndpointNames = fn
+	c.mu.Unlock()
+}
+
 // Apply implements ads.Applier. An error return causes ads.Client to send a
 // NACK and leaves active runtime configuration untouched.
 func (c *Coordinator) Apply(typeURL xds.TypeURL, version string, resources []ads.Resource) error {
 	switch typeURL {
 	case xds.ClusterType:
 		return c.applyCDS(version, resources)
+	case xds.EndpointType:
+		return c.applyEDS(version, resources)
 	case xds.RouteType:
 		return c.applyRDS(version, resources)
 	case xds.SecretType:
@@ -205,6 +232,10 @@ func (c *Coordinator) applyCDS(version string, resources []ads.Resource) error {
 			c.recordError(xds.ClusterType, err.Error())
 			return err
 		}
+		if err := c.validateClusterSecurity(clusterCfg); err != nil {
+			c.recordError(xds.ClusterType, err.Error())
+			return err
+		}
 		decoded = append(decoded, clusterCfg)
 		byName[clusterCfg.Name] = clusterCfg
 		names = append(names, clusterCfg.Name)
@@ -222,9 +253,85 @@ func (c *Coordinator) applyCDS(version string, resources []ads.Resource) error {
 	c.stagedClusterConfigs = byName
 	delete(c.lastErrors, xds.ClusterType)
 	c.activeGeneration++
+	stagedEDSCopy := make(map[string]config.LoadAssignment, len(c.stagedEndpoints))
+	for k, v := range c.stagedEndpoints {
+		stagedEDSCopy[k] = v
+	}
 	c.mu.Unlock()
 
+	for _, cfg := range decoded {
+		if strings.EqualFold(cfg.Type, "EDS") {
+			if la, ok := stagedEDSCopy[cfg.EDSServiceName]; ok {
+				if cl := c.clusters.Get(cfg.Name); cl != nil {
+					if err := cl.UpdateHosts(la); err != nil {
+						c.recordError(xds.ClusterType, err.Error())
+						return err
+					}
+				}
+			}
+		}
+	}
+
 	c.syncSecretNames()
+	c.syncEndpointNames()
+	c.reconcile(nil)
+	return nil
+}
+
+func (c *Coordinator) applyEDS(version string, resources []ads.Resource) error {
+	next := make(map[string]config.LoadAssignment, len(resources))
+	for _, res := range resources {
+		la, err := decode.LoadAssignment(res.Message)
+		if err != nil {
+			c.recordError(xds.EndpointType, err.Error())
+			return err
+		}
+		if err := c.validateLoadAssignmentSecurity(la); err != nil {
+			c.recordError(xds.EndpointType, err.Error())
+			return err
+		}
+		if _, dup := next[la.ClusterName]; dup {
+			err := fmt.Errorf("eds: duplicate cluster_load_assignment %q", la.ClusterName)
+			c.recordError(xds.EndpointType, err.Error())
+			return err
+		}
+		next[la.ClusterName] = la
+	}
+
+	c.mu.RLock()
+	var targets []struct {
+		cluster *upstream.Cluster
+		la      config.LoadAssignment
+	}
+	for name, cfg := range c.stagedClusterConfigs {
+		if !strings.EqualFold(cfg.Type, "EDS") {
+			continue
+		}
+		if la, ok := next[cfg.EDSServiceName]; ok {
+			if cl := c.clusters.Get(name); cl != nil {
+				targets = append(targets, struct {
+					cluster *upstream.Cluster
+					la      config.LoadAssignment
+				}{cluster: cl, la: la})
+			}
+		}
+	}
+	c.mu.RUnlock()
+
+	for _, target := range targets {
+		if err := target.cluster.UpdateHosts(target.la); err != nil {
+			c.recordError(xds.EndpointType, err.Error())
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	c.edsVersion = version
+	c.stagedEndpoints = next
+	delete(c.lastErrors, xds.EndpointType)
+	c.activeGeneration++
+	c.mu.Unlock()
+
 	c.reconcile(nil)
 	return nil
 }
@@ -288,6 +395,18 @@ func (c *Coordinator) applyFallbackPolicies(version string, resources []ads.Reso
 		if err != nil {
 			c.recordError(xds.FallbackPolicyType, err.Error())
 			return err
+		}
+		if c.security != nil {
+			if c.security.MaxFallbackAttempts > 0 && fb.MaxAttempts > c.security.MaxFallbackAttempts {
+				err := fmt.Errorf("fallback %q max_attempts %d exceeds security ceiling %d", fb.Name, fb.MaxAttempts, c.security.MaxFallbackAttempts)
+				c.recordError(xds.FallbackPolicyType, err.Error())
+				return err
+			}
+			if c.security.MaxRetryAfter > 0 && fb.MaxRetryAfter > c.security.MaxRetryAfter {
+				err := fmt.Errorf("fallback %q max_retry_after %s exceeds security ceiling %s", fb.Name, fb.MaxRetryAfter, c.security.MaxRetryAfter)
+				c.recordError(xds.FallbackPolicyType, err.Error())
+				return err
+			}
 		}
 		fallbacks[fb.Name] = fb
 	}
@@ -464,13 +583,47 @@ func (c *Coordinator) syncSecretNames() {
 	_ = obs(names)
 }
 
+func (c *Coordinator) syncEndpointNames() {
+	c.mu.Lock()
+	obs := c.onEndpointNames
+	if obs == nil {
+		c.mu.Unlock()
+		return
+	}
+	set := make(map[string]struct{})
+	for _, cfg := range c.stagedClusterConfigs {
+		if strings.EqualFold(cfg.Type, "EDS") && cfg.EDSServiceName != "" {
+			set[cfg.EDSServiceName] = struct{}{}
+		}
+	}
+	names := make([]string, 0, len(set))
+	for name := range set {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if slices.Equal(names, c.lastEndpointNames) {
+		c.mu.Unlock()
+		return
+	}
+	c.lastEndpointNames = names
+	c.mu.Unlock()
+
+	_ = obs(names)
+}
+
 func (c *Coordinator) reconcile(precompiled map[string]*router.Provider) {
 	c.mu.Lock()
 
-	// 1. Evaluate CDS TLS secret readiness.
+	// 1. Evaluate CDS TLS secret readiness and EDS endpoint readiness.
 	var cdsProblems []string
+	var edsProblems []string
 	for _, name := range c.stagedClusters {
 		cfg := c.stagedClusterConfigs[name]
+		if strings.EqualFold(cfg.Type, "EDS") {
+			if _, ok := c.stagedEndpoints[cfg.EDSServiceName]; !ok {
+				edsProblems = append(edsProblems, fmt.Sprintf("cluster %q waiting for EDS %q", name, cfg.EDSServiceName))
+			}
+		}
 		if cfg.TLS == nil {
 			continue
 		}
@@ -486,6 +639,7 @@ func (c *Coordinator) reconcile(precompiled map[string]*router.Provider) {
 		}
 	}
 	c.setWarmingReasonLocked(xds.ClusterType, cdsProblems)
+	c.setWarmingReasonLocked(xds.EndpointType, edsProblems)
 
 	// 2. Evaluate ProviderPool readiness (clusters + generic secrets).
 	poolReady := make(map[string]bool, len(c.stagedPools))
@@ -501,6 +655,10 @@ func (c *Coordinator) reconcile(precompiled map[string]*router.Provider) {
 		for _, t := range pool.Targets {
 			if c.clusters.Get(t.Cluster) == nil {
 				probs = append(probs, fmt.Sprintf("pool %q target %q waiting for cluster %q", name, t.Name, t.Cluster))
+			} else if cfg, ok := c.stagedClusterConfigs[t.Cluster]; ok && strings.EqualFold(cfg.Type, "EDS") {
+				if _, hasEDS := c.stagedEndpoints[cfg.EDSServiceName]; !hasEDS {
+					probs = append(probs, fmt.Sprintf("pool %q target %q waiting for EDS %q", name, t.Name, cfg.EDSServiceName))
+				}
 			}
 			if c.secrets == nil || !c.secrets.Has(t.CredentialSecret, secret.KindGeneric) {
 				probs = append(probs, fmt.Sprintf("pool %q target %q waiting for generic secret %q", name, t.Name, t.CredentialSecret))
@@ -632,6 +790,7 @@ func (c *Coordinator) reconcile(precompiled map[string]*router.Provider) {
 	obs := c.onWarming
 	warmingStates := map[xds.TypeURL]bool{
 		xds.ClusterType:        len(cdsProblems) > 0,
+		xds.EndpointType:       len(edsProblems) > 0,
 		xds.ProviderPoolType:   len(poolProblems) > 0,
 		xds.FallbackPolicyType: len(fallbackProblems) > 0,
 		xds.VirtualKeyType:     len(vkProblems) > 0,
@@ -731,6 +890,12 @@ func (c *Coordinator) missingDependenciesLocked(rc *config.RouteConfig, poolRead
 				name := r.Route.Cluster
 				if c.clusters.Get(name) == nil {
 					addMissing(name)
+					continue
+				}
+				if cfg, ok := c.stagedClusterConfigs[name]; ok && strings.EqualFold(cfg.Type, "EDS") {
+					if _, hasEDS := c.stagedEndpoints[cfg.EDSServiceName]; !hasEDS {
+						addMissing("eds:" + cfg.EDSServiceName)
+					}
 				}
 				continue
 			}
@@ -783,6 +948,37 @@ func poolHasTarget(pool *aigw.ProviderPool, targetName string) bool {
 	return false
 }
 
+func (c *Coordinator) validateClusterSecurity(cfg config.Cluster) error {
+	if c.security == nil {
+		return nil
+	}
+	if cfg.Provider != nil {
+		if err := c.security.BaseURL.Validate(cfg.Provider.BaseURL); err != nil {
+			return fmt.Errorf("cds cluster %q: %w", cfg.Name, err)
+		}
+	}
+	if c.security.BaseURL.BlockPrivateIPs {
+		if err := c.validateLoadAssignmentSecurity(cfg.LoadAssignment); err != nil {
+			return fmt.Errorf("cds cluster %q: %w", cfg.Name, err)
+		}
+	}
+	return nil
+}
+
+func (c *Coordinator) validateLoadAssignmentSecurity(la config.LoadAssignment) error {
+	if c.security == nil || !c.security.BaseURL.BlockPrivateIPs {
+		return nil
+	}
+	for _, loc := range la.Endpoints {
+		for _, ep := range loc.LBEndpoints {
+			if err := aigw.ValidateEndpointHost(ep.Endpoint.Address.SocketAddress.Address, true); err != nil {
+				return fmt.Errorf("endpoint %q: %w", ep.Endpoint.Address.SocketAddress.Address, err)
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Coordinator) recordError(typeURL xds.TypeURL, reason string) {
 	c.mu.Lock()
 	c.lastErrors[typeURL] = reason
@@ -797,6 +993,13 @@ func (c *Coordinator) Status() Status {
 	out := Status{
 		ActiveGeneration: c.activeGeneration,
 		StagedClusters:   append([]string(nil), c.stagedClusters...),
+	}
+	if len(c.stagedEndpoints) > 0 {
+		out.StagedEndpoints = make([]string, 0, len(c.stagedEndpoints))
+		for k := range c.stagedEndpoints {
+			out.StagedEndpoints = append(out.StagedEndpoints, k)
+		}
+		sort.Strings(out.StagedEndpoints)
 	}
 	if c.secrets != nil {
 		out.StagedSecrets = c.secrets.SnapshotRedacted()

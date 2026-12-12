@@ -204,10 +204,11 @@ func validateIstio(b *Bootstrap) error {
 	}
 	for i, rt := range adsCfg.RequiredTypes {
 		switch strings.ToUpper(rt) {
-		case "CDS", "RDS", "SDS",
+		case "CDS", "RDS", "EDS", "SDS",
 			"TEAM_MEMBER", "VIRTUAL_KEY", "PROVIDER_POOL", "FALLBACK", "RATE_LIMIT", "QUOTA",
 			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.CLUSTER.V3.CLUSTER",
 			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.ROUTE.V3.ROUTECONFIGURATION",
+			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.ENDPOINT.V3.CLUSTERLOADASSIGNMENT",
 			"TYPE.GOOGLEAPIS.COM/ENVOY.EXTENSIONS.TRANSPORT_SOCKETS.TLS.V3.SECRET",
 			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.TEAMMEMBERCONFIG",
 			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.VIRTUALKEYCONFIG",
@@ -247,6 +248,11 @@ func validateAIGateway(b *Bootstrap) error {
 		}
 		if err := validateReportChannel("billing", b.AIGateway.Reporting.Billing, true); err != nil {
 			return err
+		}
+	}
+	if s := b.AIGateway.Security; s != nil {
+		if s.MaxJSONDepth < 0 || s.MaxModelLength < 0 || s.MaxFallbackAttempts < 0 || s.MaxRetryAfter < 0 {
+			return fmt.Errorf("ai_gateway.security: limits and durations must be >= 0")
 		}
 	}
 	return nil

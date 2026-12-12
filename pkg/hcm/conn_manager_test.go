@@ -3,7 +3,9 @@ package hcm
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -215,5 +217,84 @@ func TestHCMDownstreamDisconnectCancelsStreamContext(t *testing.T) {
 	case <-accepted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("server connection loop did not exit after disconnect")
+	}
+}
+
+type mockStreamingFilter struct {
+	voyhttp.PassThroughFilter
+	reader io.ReadCloser
+}
+
+func (f *mockStreamingFilter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, _ bool) voyhttp.FilterHeadersStatus {
+	ctx.Response = &voyhttp.Response{
+		StatusCode: 200,
+		Headers:    voyhttp.HeaderMap{"Content-Type": []string{"text/event-stream"}},
+		BodyStream: f.reader,
+	}
+	return voyhttp.StopIterationHeaders
+}
+
+func TestHCMIncrementalStreamingDelivery(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	pr, pw := io.Pipe()
+	hcmFactory := New(Config{StatPrefix: "stream"}, []voyhttp.FilterFactory{
+		func() voyhttp.StreamFilter { return &mockStreamingFilter{reader: pr} },
+	}, nil, stats.NewRegistry())
+
+	accepted := make(chan struct{})
+	go func() {
+		defer close(accepted)
+		rawConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		fm := network.NewFilterManager(network.NewConnection(rawConn, 1), []network.FilterFactory{hcmFactory})
+		fm.Run()
+	}()
+
+	clientConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer clientConn.Close()
+	if _, err := clientConn.Write([]byte("POST /v1/chat/completions HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\n\r\n{}")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// Write chunk 1 BEFORE chunk 2 exists and confirm client receives chunk 1 immediately.
+	go func() {
+		_, _ = pw.Write([]byte("data: first\n\n"))
+	}()
+
+	clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 4096)
+	var acc strings.Builder
+	for !strings.Contains(acc.String(), "data: first") {
+		n, rerr := clientConn.Read(buf)
+		if n > 0 {
+			acc.Write(buf[:n])
+		}
+		if rerr != nil {
+			t.Fatalf("read chunk 1: %v (got %q)", rerr, acc.String())
+		}
+	}
+
+	// Now write chunk 2 and EOF.
+	_, _ = pw.Write([]byte("data: [DONE]\n\n"))
+	_ = pw.Close()
+
+	for !strings.Contains(acc.String(), "[DONE]") {
+		n, rerr := clientConn.Read(buf)
+		if n > 0 {
+			acc.Write(buf[:n])
+		}
+		if rerr != nil {
+			t.Fatalf("read chunk 2: %v (got %q)", rerr, acc.String())
+		}
 	}
 }
