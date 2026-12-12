@@ -1,0 +1,53 @@
+node:
+  id: govoy-node-01
+  cluster: ai-gateway-dev
+
+admin:
+  address: 127.0.0.1:9901
+
+istio:
+  ads:
+    address: 127.0.0.1:18010
+    # 开发环境显式开启明文；生产请替换为 tls: { ca_file, cert_file, key_file }
+    insecure: true
+    initial_fetch_timeout: 15s
+    required_types: [CDS, RDS]
+
+static_resources:
+  clusters:
+    - name: static_local
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: static_local
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: 8080
+
+  listeners:
+    - name: http_ingress
+      address: 0.0.0.0:10080
+      filter_chains:
+        - name: default
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: ingress_http
+                server_name: go-voy
+                request_timeout: 15s
+                max_request_bytes: 1048576
+                rds:
+                  route_config_name: ai_routes
+                  ads: true
+                http_filters:
+                  - name: envoy.filters.http.router
+                access_log:
+                  - name: envoy.access_loggers.file
+                    typed_config:
+                      path: logs/access.log
+                      format: |
+                        [%START_TIME%] "%REQ(:METHOD)% %REQ(:PATH)% %PROTOCOL%" %RESPONSE_CODE% %RESPONSE_FLAGS% %BYTES_RECEIVED% %BYTES_SENT% %DURATION%ms "%DOWNSTREAM_REMOTE_ADDRESS%" "%UPSTREAM_HOST%" "%REQ(X-REQUEST-ID)%"
