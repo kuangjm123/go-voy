@@ -6,17 +6,23 @@ COPY third_party/ ./third_party/
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/govoy ./cmd/govoy
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/govoy ./cmd/govoy && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/govoy-agent ./cmd/govoy-agent
 
 FROM alpine:3.21 AS outbox-prep
-RUN mkdir -p /var/lib/govoy/outbox/usage /var/lib/govoy/outbox/billing && chown -R 65532:65532 /var/lib/govoy
+RUN mkdir -p /var/lib/govoy/outbox/usage /var/lib/govoy/outbox/billing /var/run/govoy && \
+    chown -R 65532:65532 /var/lib/govoy /var/run/govoy
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=builder /out/govoy /usr/local/bin/govoy
+COPY --from=builder /out/govoy-agent /usr/local/bin/govoy-agent
 COPY --from=outbox-prep --chown=65532:65532 /var/lib/govoy /var/lib/govoy
-COPY configs/aigw-m5-bootstrap.yaml /etc/govoy/bootstrap.yaml
+COPY --from=outbox-prep --chown=65532:65532 /var/run/govoy /var/run/govoy
+COPY configs/docker-bootstrap.yaml /etc/govoy/bootstrap.yaml
 
 USER 65532:65532
-EXPOSE 10080 10443 9901
-ENTRYPOINT ["/usr/local/bin/govoy"]
-CMD ["-c", "/etc/govoy/bootstrap.yaml"]
+ENV AIGW_GOVOY_BIN=/usr/local/bin/govoy \
+    AIGW_RUNTIME_DIR=/var/run/govoy
+EXPOSE 10080 10443 9901 15020 15021
+ENTRYPOINT ["/usr/local/bin/govoy-agent"]
+CMD ["-base-bootstrap", "/etc/govoy/bootstrap.yaml"]

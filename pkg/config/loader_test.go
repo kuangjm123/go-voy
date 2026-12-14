@@ -262,3 +262,71 @@ static_resources:
 		t.Fatal("expected error when listener SDS secret used without istio.ads")
 	}
 }
+
+func TestApplyEnvOverrides(t *testing.T) {
+	raw := []byte(`
+node:
+  id: static-node
+  cluster: static-cluster
+admin:
+  address: 127.0.0.1:9901
+istio:
+  ads:
+    address: 127.0.0.1:18010
+    insecure: true
+ai_gateway:
+  policy_store:
+    redis:
+      address: 127.0.0.1:6379
+  reporting:
+    usage:
+      grpc_address: 127.0.0.1:18011
+      insecure: true
+      outbox_dir: var/outbox/usage
+    billing:
+      grpc_address: 127.0.0.1:18012
+      insecure: true
+      outbox_dir: var/outbox/billing
+static_resources:
+  listeners:
+    - name: ingress
+      address: 0.0.0.0:10080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: ingress
+                rds:
+                  route_config_name: ai_routes
+                  ads: true
+`)
+	t.Setenv("POD_NAME", "govoy-pod-abc")
+	t.Setenv("AIGW_NODE_CLUSTER", "prod-cluster")
+	t.Setenv("AIGW_CONTROL_PLANE_HOST", "aigw-control-plane.aigw-system.svc.cluster.local")
+	t.Setenv("AIGW_CONTROL_PLANE_PORT", "18010")
+	t.Setenv("AIGW_REDIS_ADDRESS", "aigw-redis.aigw-system.svc.cluster.local:6379")
+
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Node.ID != "govoy-pod-abc" {
+		t.Fatalf("node.id = %q, want govoy-pod-abc", cfg.Node.ID)
+	}
+	if cfg.Node.Cluster != "prod-cluster" {
+		t.Fatalf("node.cluster = %q, want prod-cluster", cfg.Node.Cluster)
+	}
+	wantADS := "aigw-control-plane.aigw-system.svc.cluster.local:18010"
+	if cfg.Istio.ADS.Address != wantADS {
+		t.Fatalf("ads.address = %q, want %q", cfg.Istio.ADS.Address, wantADS)
+	}
+	if cfg.AIGateway.PolicyStore.Redis.Address != "aigw-redis.aigw-system.svc.cluster.local:6379" {
+		t.Fatalf("redis.address = %q", cfg.AIGateway.PolicyStore.Redis.Address)
+	}
+	if cfg.AIGateway.Reporting.Usage.GRPCAddress != "aigw-control-plane.aigw-system.svc.cluster.local:18011" {
+		t.Fatalf("usage.grpc_address = %q", cfg.AIGateway.Reporting.Usage.GRPCAddress)
+	}
+	if cfg.AIGateway.Reporting.Billing.GRPCAddress != "aigw-control-plane.aigw-system.svc.cluster.local:18012" {
+		t.Fatalf("billing.grpc_address = %q", cfg.AIGateway.Reporting.Billing.GRPCAddress)
+	}
+}

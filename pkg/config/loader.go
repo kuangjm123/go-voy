@@ -26,10 +26,82 @@ func Parse(data []byte) (*Bootstrap, error) {
 		return nil, fmt.Errorf("decode bootstrap: %w", err)
 	}
 	cfg.ApplyDefaults()
+	cfg.ApplyEnvOverrides()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// ApplyEnvOverrides applies Higress-style Pod/container environment variable
+// overrides (e.g. control-plane DNS host/port, POD_NAME, Redis/Ingest DNS) on
+// top of the static bootstrap configuration.
+func (b *Bootstrap) ApplyEnvOverrides() {
+	if v := strings.TrimSpace(os.Getenv("AIGW_NODE_ID")); v != "" {
+		b.Node.ID = v
+	} else if v := strings.TrimSpace(os.Getenv("POD_NAME")); v != "" {
+		b.Node.ID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_NODE_CLUSTER")); v != "" {
+		b.Node.Cluster = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AIGW_ADMIN_ADDRESS")); v != "" {
+		b.Admin.Address = v
+	}
+
+	cpHost := strings.TrimSpace(os.Getenv("AIGW_CONTROL_PLANE_HOST"))
+	cpPort := strings.TrimSpace(os.Getenv("AIGW_CONTROL_PLANE_PORT"))
+	if cpPort == "" {
+		cpPort = "18010"
+	}
+
+	if v := strings.TrimSpace(os.Getenv("AIGW_ADS_ADDRESS")); v != "" {
+		if b.Istio.ADS == nil {
+			b.Istio.ADS = &ADSConfig{}
+		}
+		b.Istio.ADS.Address = v
+	} else if cpHost != "" {
+		if b.Istio.ADS == nil {
+			b.Istio.ADS = &ADSConfig{}
+		}
+		b.Istio.ADS.Address = net.JoinHostPort(cpHost, cpPort)
+	}
+
+	if v := strings.TrimSpace(os.Getenv("AIGW_ADS_INSECURE")); v != "" && b.Istio.ADS != nil {
+		b.Istio.ADS.Insecure = strings.EqualFold(v, "true") || v == "1"
+	}
+
+	if b.AIGateway != nil {
+		if b.AIGateway.PolicyStore != nil && b.AIGateway.PolicyStore.Redis != nil {
+			if v := strings.TrimSpace(os.Getenv("AIGW_REDIS_ADDRESS")); v != "" {
+				b.AIGateway.PolicyStore.Redis.Address = v
+			}
+		}
+		if b.AIGateway.Reporting != nil {
+			if b.AIGateway.Reporting.Usage != nil {
+				if v := strings.TrimSpace(os.Getenv("AIGW_USAGE_GRPC_ADDRESS")); v != "" {
+					b.AIGateway.Reporting.Usage.GRPCAddress = v
+				} else if cpHost != "" {
+					usagePort := strings.TrimSpace(os.Getenv("AIGW_USAGE_PORT"))
+					if usagePort == "" {
+						usagePort = "18011"
+					}
+					b.AIGateway.Reporting.Usage.GRPCAddress = net.JoinHostPort(cpHost, usagePort)
+				}
+			}
+			if b.AIGateway.Reporting.Billing != nil {
+				if v := strings.TrimSpace(os.Getenv("AIGW_BILLING_GRPC_ADDRESS")); v != "" {
+					b.AIGateway.Reporting.Billing.GRPCAddress = v
+				} else if cpHost != "" {
+					billingPort := strings.TrimSpace(os.Getenv("AIGW_BILLING_PORT"))
+					if billingPort == "" {
+						billingPort = "18012"
+					}
+					b.AIGateway.Reporting.Billing.GRPCAddress = net.JoinHostPort(cpHost, billingPort)
+				}
+			}
+		}
+	}
 }
 
 // ApplyDefaults fills in values that Envoy normally derives from proto

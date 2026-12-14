@@ -1,0 +1,78 @@
+node:
+  id: govoy-docker-01
+  cluster: ai-gateway-docker
+
+admin:
+  address: 0.0.0.0:9901
+
+istio:
+  ads:
+    # Docker Compose 网络 DNS（也可通过 AIGW_CONTROL_PLANE_HOST / AIGW_ADS_ADDRESS 环境变量覆盖）
+    address: control-plane:18010
+    insecure: true
+    initial_fetch_timeout: 15s
+    required_types:
+      - CDS
+      - RDS
+
+ai_gateway:
+  policy_store:
+    redis:
+      address: redis:6379
+      username_env: GOVOY_REDIS_USERNAME
+      password_env: GOVOY_REDIS_PASSWORD
+      operation_timeout: 50ms
+  reporting:
+    usage:
+      grpc_address: control-plane:18011
+      insecure: true
+      batch_size: 200
+      flush_interval: 1s
+      outbox_dir: /var/lib/govoy/outbox/usage
+      max_outbox_bytes: 67108864
+    billing:
+      grpc_address: control-plane:18012
+      insecure: true
+      batch_size: 100
+      flush_interval: 500ms
+      outbox_dir: /var/lib/govoy/outbox/billing
+      max_outbox_bytes: 67108864
+  security:
+    allowed_provider_domains:
+      - api.openai.com
+      - "*.openai.azure.com"
+      - api.anthropic.com
+    block_private_ips: true
+    max_json_depth: 32
+    max_model_length: 128
+    max_fallback_attempts: 5
+    max_retry_after: 5s
+
+static_resources:
+  listeners:
+    - name: ai_ingress_http
+      address: 0.0.0.0:10080
+      max_concurrent_connections: 4096
+      filter_chains:
+        - name: default
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: ai_ingress_http
+                server_name: go-voy
+                request_timeout: 60s
+                header_read_timeout: 10s
+                idle_timeout: 60s
+                max_header_bytes: 65536
+                max_request_bytes: 4194304
+                trusted_proxies:
+                  - 10.0.0.0/8
+                  - 172.16.0.0/12
+                  - 192.168.0.0/16
+                  - 127.0.0.1/32
+                rds:
+                  route_config_name: ai_routes
+                  ads: true
+                http_filters:
+                  - name: go_voy.filters.http.aigw
+                  - name: envoy.filters.http.router

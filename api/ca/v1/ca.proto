@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package aigw.ca.v1;
+
+option go_package = "go-voy/api/ca/v1;cav1";
+
+// CertificateAuthority issues and renews short-lived SPIFFE X.509 certificates
+// for data-plane nodes after verifying their workload identity token.
+service CertificateAuthority {
+  rpc CreateCertificate(CreateCertificateRequest) returns (CreateCertificateResponse);
+}
+
+message CreateCertificateRequest {
+  string csr_pem = 1;
+  int64 validity_seconds = 2;
+}
+
+message CreateCertificateResponse {
+  repeated string cert_chain_pem = 1;
+}
