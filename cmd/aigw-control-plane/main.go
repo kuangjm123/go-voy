@@ -239,7 +239,9 @@ func loadServerCreds(caFile, certFile, keyFile string, requireClient bool) (cred
 			return nil, err
 		}
 		pool := x509.NewCertPool()
-		pool.AppendCertsFromPEM(caBytes)
+		if !pool.AppendCertsFromPEM(caBytes) {
+			return nil, fmt.Errorf("no valid CA certificates in %s", caFile)
+		}
 		tlsCfg.ClientCAs = pool
 		if requireClient {
 			tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert

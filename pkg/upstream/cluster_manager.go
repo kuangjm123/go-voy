@@ -22,12 +22,13 @@ const (
 // Manager owns all clusters. The router asks it for a cluster by name, and the
 // admin server asks it for a snapshot. It maps to Upstream::ClusterManagerImpl.
 type Manager struct {
-	mu       sync.RWMutex
-	clusters map[string]*Cluster
-	static   map[string]struct{}
-	retiring map[*Cluster]struct{}
-	scope    *stats.Scope
-	secrets  *secret.Store
+	mu              sync.RWMutex
+	clusters        map[string]*Cluster
+	static          map[string]struct{}
+	retiring        map[*Cluster]struct{}
+	scope           *stats.Scope
+	secrets         *secret.Store
+	blockPrivateIPs bool
 
 	retireGrace   time.Duration
 	retireMaxWait time.Duration
@@ -57,11 +58,33 @@ func (m *Manager) SetSecretStore(s *secret.Store) {
 	m.mu.Unlock()
 }
 
+// SetBlockPrivateIPs enables dial-time SSRF blocking of private/metadata IPs
+// across dynamically resolved upstream connections.
+func (m *Manager) SetBlockPrivateIPs(block bool) {
+	m.mu.Lock()
+	m.blockPrivateIPs = block
+	clusters := make([]*Cluster, 0, len(m.clusters))
+	for _, c := range m.clusters {
+		clusters = append(clusters, c)
+	}
+	m.mu.Unlock()
+	for _, c := range clusters {
+		c.SetBlockPrivateIPs(block)
+	}
+}
+
 func (m *Manager) secretStore() *secret.Store {
 	m.mu.RLock()
 	s := m.secrets
 	m.mu.RUnlock()
 	return s
+}
+
+func (m *Manager) isBlockPrivateIPs() bool {
+	m.mu.RLock()
+	b := m.blockPrivateIPs
+	m.mu.RUnlock()
+	return b
 }
 
 // SetRetireTiming overrides the grace period and max drain wait for retiring
@@ -87,6 +110,9 @@ func (m *Manager) AddStatic(cfg config.Cluster) error {
 	if err != nil {
 		return err
 	}
+	if m.isBlockPrivateIPs() {
+		cluster.SetBlockPrivateIPs(true)
+	}
 
 	m.mu.Lock()
 	m.clusters[cfg.Name] = cluster
@@ -102,6 +128,9 @@ func (m *Manager) AddOrUpdate(cfg config.Cluster) error {
 	cluster, err := NewClusterWithSecrets(cfg, m.scope, m.secretStore())
 	if err != nil {
 		return err
+	}
+	if m.isBlockPrivateIPs() {
+		cluster.SetBlockPrivateIPs(true)
 	}
 	m.mu.Lock()
 	old := m.clusters[cfg.Name]
@@ -162,6 +191,9 @@ func (m *Manager) SyncDynamic(cfgs []config.Cluster) error {
 				b.Close()
 			}
 			return err
+		}
+		if m.isBlockPrivateIPs() {
+			c.SetBlockPrivateIPs(true)
 		}
 		built = append(built, c)
 		next[cfg.Name] = c

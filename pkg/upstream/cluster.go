@@ -18,11 +18,6 @@ import (
 )
 
 type clusterStats struct {
-	upstreamCxTotal    *stats.Counter
-	upstreamRqTotal    *stats.Counter
-	upstreamRqError    *stats.Counter
-	upstreamRqActive   *stats.Gauge
-	upstreamRqTime     *stats.Histogram
 	membershipTotal    *stats.Gauge
 	membershipHealthy  *stats.Gauge
 	healthCheckAttempt *stats.Counter
@@ -70,11 +65,6 @@ func NewClusterWithSecrets(cfg config.Cluster, root *stats.Scope, secrets *secre
 		scope:      scope,
 		retireDone: make(chan struct{}),
 		stats: &clusterStats{
-			upstreamCxTotal:    scope.Counter("upstream_cx_total"),
-			upstreamRqTotal:    scope.Counter("upstream_rq_total"),
-			upstreamRqError:    scope.Counter("upstream_rq_error"),
-			upstreamRqActive:   scope.Gauge("upstream_rq_active"),
-			upstreamRqTime:     scope.Histogram("upstream_rq_time"),
 			membershipTotal:    scope.Gauge("membership_total"),
 			membershipHealthy:  scope.Gauge("membership_healthy"),
 			healthCheckAttempt: scope.Counter("health_check.attempt"),
@@ -120,7 +110,46 @@ func NewClusterWithSecrets(cfg config.Cluster, root *stats.Scope, secrets *secre
 	c.stats.membershipTotal.Set(int64(len(c.hosts)))
 	c.updateHealthyGauge()
 	c.startHealthCheckers(c.hosts)
+	c.startDNSRefresh()
 	return c, nil
+}
+
+func (c *Cluster) startDNSRefresh() {
+	if !strings.EqualFold(c.cfg.Type, "STRICT_DNS") {
+		return
+	}
+	hasHostname := false
+	for _, locality := range c.cfg.LoadAssignment.Endpoints {
+		for _, ep := range locality.LBEndpoints {
+			if net.ParseIP(ep.Endpoint.Address.SocketAddress.Address) == nil {
+				hasHostname = true
+				break
+			}
+		}
+	}
+	if !hasHostname {
+		return
+	}
+	c.retireWG.Add(1)
+	go func() {
+		defer c.retireWG.Done()
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-c.retireDone:
+				return
+			case <-ticker.C:
+				if c.closed.Load() {
+					return
+				}
+				c.mu.RLock()
+				la := c.cfg.LoadAssignment
+				c.mu.RUnlock()
+				_ = c.UpdateHosts(la)
+			}
+		}
+	}()
 }
 
 type resolvedEndpoint struct {
@@ -225,6 +254,18 @@ func buildTLSProvider(cfg *config.UpstreamTLSConfig, secrets *secret.Store) (TLS
 
 func sanitizeStatName(s string) string {
 	return strings.NewReplacer(":", "_", ".", "_", "[", "", "]", "").Replace(s)
+}
+
+// SetBlockPrivateIPs toggles dial-time SSRF blocking for this cluster and its hosts.
+func (c *Cluster) SetBlockPrivateIPs(block bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.poolCfg.BlockPrivateIPs = block
+	for _, h := range c.hosts {
+		if h != nil && h.pool != nil {
+			h.pool.setBlockPrivateIPs(block)
+		}
+	}
 }
 
 // Name returns the cluster name.
@@ -421,19 +462,31 @@ func equalStringMap(a, b map[string]string) bool {
 	return true
 }
 
-// PickHost selects a healthy host. It returns nil when every endpoint is
-// unhealthy; the router turns that into a 503.
+// PickHost selects a healthy (and non-ejected) host. If all healthy hosts are
+// temporarily ejected by passive outlier detection, falls back to all healthy
+// hosts rather than blackholing traffic. Returns nil only when every endpoint
+// is actively unhealthy.
 func (c *Cluster) PickHost(lbCtx *LBContext) *Host {
+	now := time.Now()
 	c.mu.RLock()
 	healthy := make([]*Host, 0, len(c.hosts))
+	var ejected []*Host
 	for _, h := range c.hosts {
-		if h.Healthy() {
-			healthy = append(healthy, h)
+		if !h.Healthy() {
+			continue
 		}
+		if h.IsEjected(now) {
+			ejected = append(ejected, h)
+			continue
+		}
+		healthy = append(healthy, h)
 	}
 	c.mu.RUnlock()
 	if len(healthy) == 0 {
-		return nil
+		if len(ejected) == 0 {
+			return nil
+		}
+		healthy = ejected
 	}
 	return c.lb.ChooseHost(healthy, lbCtx)
 }

@@ -194,6 +194,7 @@ type TargetSelectionPolicy int
 const (
 	SelectionWeightedRoundRobin TargetSelectionPolicy = iota + 1
 	SelectionWeightedRandom
+	SelectionAdaptiveEWMA
 )
 
 // CooldownScope defines the key granularity for upstream cooldowns (e.g. 429).

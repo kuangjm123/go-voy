@@ -37,6 +37,8 @@ type UsageReportInput struct {
 	OccurredAt       time.Time
 	Duration         time.Duration
 	TTFB             time.Duration
+	TTFT             time.Duration
+	TPOT             time.Duration
 	Identity         *RequestIdentity
 	RequestedModel   string
 	UpstreamModel    string
@@ -68,27 +70,32 @@ func BuildUsageReport(in UsageReportInput) *aigwv1.UsageReport {
 	}
 
 	return &aigwv1.UsageReport{
-		EventId:          in.EventID,
-		RequestUuid:      in.RequestUUID,
-		RequestId:        in.RequestID,
-		NodeId:           in.NodeID,
-		OccurredAt:       timestamppb.New(in.OccurredAt),
-		Duration:         durationpb.New(in.Duration),
-		Ttfb:             durationpb.New(in.TTFB),
-		Identity:         id,
-		RequestedModel:   truncateModel(in.RequestedModel),
-		UpstreamModel:    truncateModel(in.UpstreamModel),
-		ApiPath:          stripQuery(in.APIPath),
-		ResponseCode:     uint32(in.ResponseCode),
-		FailureReason:    in.FailureReason,
-		TokenUsageSource: toProtoUsageSource(in.Usage.Source),
-		PromptTokens:     uint64(maxInt64(in.Usage.PromptTokens, 0)),
-		CompletionTokens: uint64(maxInt64(in.Usage.CompletionTokens, 0)),
-		TotalTokens:      uint64(maxInt64(in.Usage.TotalTokens, 0)),
-		ConfigGeneration: fmt.Sprintf("%d", in.ConfigGeneration),
-		PricingVersion:   in.Usage.PricingVersion,
-		Attempts:         buildAttemptReports(in.Attempts),
-		Streamed:         in.Streamed,
+		EventId:             in.EventID,
+		RequestUuid:         in.RequestUUID,
+		RequestId:           in.RequestID,
+		NodeId:              in.NodeID,
+		OccurredAt:          timestamppb.New(in.OccurredAt),
+		Duration:            durationpb.New(in.Duration),
+		Ttfb:                durationpb.New(in.TTFB),
+		Identity:            id,
+		RequestedModel:      truncateModel(in.RequestedModel),
+		UpstreamModel:       truncateModel(in.UpstreamModel),
+		ApiPath:             stripQuery(in.APIPath),
+		ResponseCode:        uint32(in.ResponseCode),
+		FailureReason:       in.FailureReason,
+		TokenUsageSource:    toProtoUsageSource(in.Usage.Source),
+		PromptTokens:        uint64(maxInt64(in.Usage.PromptTokens, 0)),
+		CompletionTokens:    uint64(maxInt64(in.Usage.CompletionTokens, 0)),
+		TotalTokens:         uint64(maxInt64(in.Usage.TotalTokens, 0)),
+		CachedInputTokens:   uint64(maxInt64(in.Usage.CachedInputTokens, 0)),
+		CacheCreationTokens: uint64(maxInt64(in.Usage.CacheCreationTokens, 0)),
+		ReasoningTokens:     uint64(maxInt64(in.Usage.ReasoningTokens, 0)),
+		Ttft:                durationpb.New(in.TTFT),
+		Tpot:                durationpb.New(in.TPOT),
+		ConfigGeneration:    fmt.Sprintf("%d", in.ConfigGeneration),
+		PricingVersion:      in.Usage.PricingVersion,
+		Attempts:            buildAttemptReports(in.Attempts),
+		Streamed:            in.Streamed,
 	}
 }
 
@@ -106,6 +113,7 @@ type BillingEventInput struct {
 	EstimatedAmountMicros *int64
 	ActualAmountMicros    *int64
 	Usage                 Usage
+	UpstreamModel         string
 	Attempts              []AttemptRecord
 	Reason                string
 	ConfigGeneration      uint64
@@ -129,24 +137,28 @@ func BuildBillingEvent(in BillingEventInput) *aigwv1.BillingEvent {
 		}
 	}
 	ev := &aigwv1.BillingEvent{
-		EventId:          in.EventID,
-		RequestUuid:      in.RequestUUID,
-		RequestId:        in.RequestID,
-		ReservationId:    in.ReservationID,
-		IdempotencyKey:   in.IdempotencyKey,
-		OccurredAt:       timestamppb.New(in.OccurredAt),
-		Identity:         id,
-		EventType:        in.EventType,
-		Currency:         in.Currency,
-		PromptTokens:     uint64(maxInt64(in.Usage.PromptTokens, 0)),
-		CompletionTokens: uint64(maxInt64(in.Usage.CompletionTokens, 0)),
-		TotalTokens:      uint64(maxInt64(in.Usage.TotalTokens, 0)),
-		TokenUsageSource: toProtoUsageSource(in.Usage.Source),
-		PricingVersion:   in.Usage.PricingVersion,
-		Attempts:         buildAttemptReports(in.Attempts),
-		Reason:           in.Reason,
-		ConfigGeneration: fmt.Sprintf("%d", in.ConfigGeneration),
-		NodeId:           in.NodeID,
+		EventId:             in.EventID,
+		RequestUuid:         in.RequestUUID,
+		RequestId:           in.RequestID,
+		ReservationId:       in.ReservationID,
+		IdempotencyKey:      in.IdempotencyKey,
+		OccurredAt:          timestamppb.New(in.OccurredAt),
+		Identity:            id,
+		EventType:           in.EventType,
+		Currency:            in.Currency,
+		PromptTokens:        uint64(maxInt64(in.Usage.PromptTokens, 0)),
+		CompletionTokens:    uint64(maxInt64(in.Usage.CompletionTokens, 0)),
+		TotalTokens:         uint64(maxInt64(in.Usage.TotalTokens, 0)),
+		CachedInputTokens:   uint64(maxInt64(in.Usage.CachedInputTokens, 0)),
+		CacheCreationTokens: uint64(maxInt64(in.Usage.CacheCreationTokens, 0)),
+		ReasoningTokens:     uint64(maxInt64(in.Usage.ReasoningTokens, 0)),
+		TokenUsageSource:    toProtoUsageSource(in.Usage.Source),
+		PricingVersion:      in.Usage.PricingVersion,
+		UpstreamModel:       truncateModel(in.UpstreamModel),
+		Attempts:            buildAttemptReports(in.Attempts),
+		Reason:              in.Reason,
+		ConfigGeneration:    fmt.Sprintf("%d", in.ConfigGeneration),
+		NodeId:              in.NodeID,
 	}
 	if in.EstimatedAmountMicros != nil {
 		v := *in.EstimatedAmountMicros

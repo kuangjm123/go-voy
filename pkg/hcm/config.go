@@ -7,6 +7,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"go-voy/pkg/config"
+	voyhttp "go-voy/pkg/http"
 )
 
 // ADSBool accepts either a YAML boolean (`ads: true`) or an empty Envoy-style
@@ -58,6 +59,7 @@ type Config struct {
 	IdleTimeout       config.Duration           `yaml:"idle_timeout"`
 	MaxHeaderBytes    int                       `yaml:"max_header_bytes"`
 	MaxRequestBytes   int                       `yaml:"max_request_bytes"`
+	DynamicPipeline   *voyhttp.DynamicPipeline  `yaml:"-"`
 	TrustedProxies    []string                  `yaml:"trusted_proxies"`
 	CORS              *CORSConfig               `yaml:"cors"`
 	RouteConfig       *config.RouteConfig       `yaml:"route_config"`

@@ -179,9 +179,24 @@ func (s *Server) ServeConn(conn net.Conn) {
 	<-done
 }
 
+func (s *Server) drainPendingConns() {
+	for {
+		select {
+		case c := <-s.chLn.ch:
+			if c != nil {
+				_ = c.Close()
+				s.markConnDone(c)
+			}
+		default:
+			return
+		}
+	}
+}
+
 // Shutdown sends GOAWAY to active H2 connections and waits up to ctx deadline.
 func (s *Server) Shutdown(ctx context.Context) error {
 	_ = s.chLn.Close()
+	s.drainPendingConns()
 	err := s.httpSrv.Shutdown(ctx)
 	s.baseCancel()
 	return err
@@ -190,6 +205,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // Close immediately closes all tracked HTTP/2 connections.
 func (s *Server) Close() error {
 	_ = s.chLn.Close()
+	s.drainPendingConns()
 	err := s.httpSrv.Close()
 	s.baseCancel()
 	return err

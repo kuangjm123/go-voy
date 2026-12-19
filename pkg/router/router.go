@@ -289,12 +289,13 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 	}
 
 	var (
-		lastErr     error
-		lastResp    *nethttp.Response
-		lastBody    []byte
-		lastHost    *upstream.Host
-		lastCluster *upstream.Cluster
-		lastLatency time.Duration
+		lastErr      error
+		lastResp     *nethttp.Response
+		lastBody     []byte
+		lastHost     *upstream.Host
+		lastCluster  *upstream.Cluster
+		lastLatency  time.Duration
+		lastAPIStyle string
 	)
 	attempts := 0
 	start := time.Now()
@@ -434,6 +435,7 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 		lastHost = host
 		lastCluster = cluster
 		lastLatency = latency
+		lastAPIStyle = cand.APIStyle
 
 		if i < len(aiCtx.Plan)-1 && aiCanFallbackOnStatus(aiCtx, ctx.Request.Method, resp.StatusCode) && baseCtx.Err() == nil {
 			reason := fmt.Sprintf("upstream_%d", resp.StatusCode)
@@ -457,11 +459,8 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 
 	f.stats.upstreamRqTime.Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 	if lastResp != nil {
-		if len(aiCtx.Plan) > 0 {
-			idx := len(aiCtx.Attempts) - 1
-			if idx >= 0 && idx < len(aiCtx.Plan) {
-				aiCtx.UpstreamProtocol = codec.ParseProtocol(aiCtx.Plan[idx].APIStyle)
-			}
+		if lastAPIStyle != "" {
+			aiCtx.UpstreamProtocol = codec.ParseProtocol(lastAPIStyle)
 		}
 		f.setResponse(ctx, lastResp, lastBody, lastHost, lastCluster, attempts, lastLatency)
 		if lastResp.StatusCode >= 500 || lastResp.StatusCode == 429 {
@@ -500,7 +499,7 @@ func (f *filter) runOneAIAttempt(
 	releaseCluster := cluster.BeginUse()
 	defer releaseCluster()
 
-	host := cluster.PickHost(&upstream.LBContext{Attempt: attempt})
+	host := cluster.PickHost(&upstream.LBContext{HashKey: aiCtx.PrefixHash, Attempt: attempt})
 	if host == nil {
 		return nil, nil, nil, 0, fmt.Errorf("no healthy upstream in %s", cand.Cluster)
 	}
@@ -539,7 +538,7 @@ func (f *filter) runOneAIAttemptStream(
 	attempt int,
 ) (*upstream.Host, *nethttp.Response, func(), time.Duration, error) {
 	releaseCluster := cluster.BeginUse()
-	host := cluster.PickHost(&upstream.LBContext{Attempt: attempt})
+	host := cluster.PickHost(&upstream.LBContext{HashKey: aiCtx.PrefixHash, Attempt: attempt})
 	if host == nil {
 		releaseCluster()
 		return nil, nil, nil, 0, fmt.Errorf("no healthy upstream in %s", cand.Cluster)

@@ -25,8 +25,11 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	aigwv1 "go-voy/api/aigw/v1"
 	cav1 "go-voy/api/ca/v1"
 	"go-voy/pkg/config"
 )
@@ -270,5 +273,147 @@ func TestRenderBootstrapAndReadinessDrain(t *testing.T) {
 	ag.draining.Store(true)
 	if ag.isReady() {
 		t.Fatal("expected agent to report not ready while draining")
+	}
+}
+
+type mockIngestServer struct {
+	aigwv1.UnimplementedUsageIngestServer
+	aigwv1.UnimplementedBillingIngestServer
+	lastPeerSPIFFE string
+}
+
+func (m *mockIngestServer) capturePeer(ctx context.Context) error {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p.AuthInfo == nil {
+		return status.Error(codes.PermissionDenied, "missing peer auth")
+	}
+	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok || len(tlsInfo.State.VerifiedChains) == 0 || len(tlsInfo.State.VerifiedChains[0]) == 0 {
+		return status.Error(codes.PermissionDenied, "missing verified client cert")
+	}
+	leaf := tlsInfo.State.VerifiedChains[0][0]
+	if len(leaf.URIs) > 0 {
+		m.lastPeerSPIFFE = leaf.URIs[0].String()
+	}
+	return nil
+}
+
+func (m *mockIngestServer) Report(ctx context.Context, batch *aigwv1.UsageBatch) (*aigwv1.Ack, error) {
+	if err := m.capturePeer(ctx); err != nil {
+		return nil, err
+	}
+	return &aigwv1.Ack{Accepted: uint32(len(batch.GetReports()))}, nil
+}
+
+func (m *mockIngestServer) Publish(ctx context.Context, batch *aigwv1.BillingBatch) (*aigwv1.Ack, error) {
+	if err := m.capturePeer(ctx); err != nil {
+		return nil, err
+	}
+	return &aigwv1.Ack{Accepted: uint32(len(batch.GetEvents()))}, nil
+}
+
+func TestGRPCProxyUsageAndBillingEndToEnd(t *testing.T) {
+	ca := newTestCA(t)
+	rootFile := filepath.Join(t.TempDir(), "root-cert.pem")
+	if err := os.WriteFile(rootFile, ca.rootPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tokFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokFile, []byte("test-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	caLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caSrv := grpc.NewServer(grpc.Creds(ca.serverCreds(t, false)))
+	cav1.RegisterCertificateAuthorityServer(caSrv, &mockCAServer{ca: ca})
+	go func() { _ = caSrv.Serve(caLn) }()
+	defer caSrv.Stop()
+
+	ing := &mockIngestServer{}
+	usageLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	usageSrv := grpc.NewServer(grpc.Creds(ca.serverCreds(t, true)))
+	aigwv1.RegisterUsageIngestServer(usageSrv, ing)
+	go func() { _ = usageSrv.Serve(usageLn) }()
+	defer usageSrv.Stop()
+
+	billingLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	billingSrv := grpc.NewServer(grpc.Creds(ca.serverCreds(t, true)))
+	aigwv1.RegisterBillingIngestServer(billingSrv, ing)
+	go func() { _ = billingSrv.Serve(billingLn) }()
+	defer billingSrv.Stop()
+
+	wantSPIFFE := "spiffe://cluster.local/ns/aigw-system/sa/aigw-gateway"
+	cp, err := NewCertProvider(CertOptions{
+		CAAddress:  caLn.Addr().String(),
+		RootCAFile: rootFile,
+		TokenFile:  tokFile,
+		SPIFFEID:   wantSPIFFE,
+	})
+	if err != nil {
+		t.Fatalf("NewCertProvider: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cp.EnsureInitial(ctx); err != nil {
+		t.Fatalf("EnsureInitial: %v", err)
+	}
+
+	usageProxy := NewGRPCProxy("usage", "127.0.0.1:0", usageLn.Addr().String(), "localhost", cp)
+	usageProxyAddr, err := usageProxy.Start()
+	if err != nil {
+		t.Fatalf("usageProxy.Start: %v", err)
+	}
+	defer usageProxy.Stop()
+
+	billingProxy := NewGRPCProxy("billing", "127.0.0.1:0", billingLn.Addr().String(), "localhost", cp)
+	billingProxyAddr, err := billingProxy.Start()
+	if err != nil {
+		t.Fatalf("billingProxy.Start: %v", err)
+	}
+	defer billingProxy.Stop()
+
+	uConn, err := grpc.NewClient(usageProxyAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uConn.Close()
+	uAck, err := aigwv1.NewUsageIngestClient(uConn).Report(ctx, &aigwv1.UsageBatch{
+		Reports: []*aigwv1.UsageReport{{EventId: "u-1", RequestUuid: "req-1"}},
+	})
+	if err != nil {
+		t.Fatalf("UsageIngest.Report via proxy: %v", err)
+	}
+	if uAck.GetAccepted() != 1 || ing.lastPeerSPIFFE != wantSPIFFE {
+		t.Fatalf("unexpected usage ack=%+v peerSPIFFE=%q", uAck, ing.lastPeerSPIFFE)
+	}
+
+	bConn, err := grpc.NewClient(billingProxyAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bConn.Close()
+	bAck, err := aigwv1.NewBillingIngestClient(bConn).Publish(ctx, &aigwv1.BillingBatch{
+		Events: []*aigwv1.BillingEvent{{
+			EventId:               "b-1",
+			RequestUuid:           "req-1",
+			ReservationId:         "res-1",
+			EventType:             aigwv1.BillingEventType_BILLING_RESERVE,
+			EstimatedAmountMicros: proto.Int64(500),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("BillingIngest.Publish via proxy: %v", err)
+	}
+	if bAck.GetAccepted() != 1 || billingProxy.requestsTotal.Load() != 1 || usageProxy.requestsTotal.Load() != 1 {
+		t.Fatalf("unexpected billing ack=%+v usageReqs=%d billingReqs=%d", bAck, usageProxy.requestsTotal.Load(), billingProxy.requestsTotal.Load())
 	}
 }

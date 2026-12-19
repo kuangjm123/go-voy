@@ -3,8 +3,10 @@ package policy
 import (
 	"bufio"
 	"context"
+	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -55,9 +57,14 @@ func newRESPClient(cfg respConfig) (*respClient, error) {
 		if !pool.AppendCertsFromPEM(caBytes) {
 			return nil, fmt.Errorf("redis tls ca_file %q: invalid PEM", cfg.TLSCAFile)
 		}
+		serverName := cfg.Address
+		if host, _, splitErr := net.SplitHostPort(cfg.Address); splitErr == nil && host != "" {
+			serverName = host
+		}
 		tlsCfg = &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    pool,
+			ServerName: serverName,
 		}
 	}
 	return &respClient{
@@ -86,11 +93,20 @@ func (c *respClient) Close() error {
 }
 
 func (c *respClient) Eval(ctx context.Context, script string, keys []string, args ...string) (any, error) {
+	sum := sha1.Sum([]byte(script))
+	sha := hex.EncodeToString(sum[:])
+
 	cmd := make([]string, 0, 3+len(keys)+len(args))
-	cmd = append(cmd, "EVAL", script, strconv.Itoa(len(keys)))
+	cmd = append(cmd, "EVALSHA", sha, strconv.Itoa(len(keys)))
 	cmd = append(cmd, keys...)
 	cmd = append(cmd, args...)
-	return c.do(ctx, cmd...)
+	val, err := c.do(ctx, cmd...)
+	if err != nil && (strings.Contains(err.Error(), "NOSCRIPT") || strings.Contains(err.Error(), "unknown command")) {
+		cmd[0] = "EVAL"
+		cmd[1] = script
+		return c.do(ctx, cmd...)
+	}
+	return val, err
 }
 
 func (c *respClient) do(ctx context.Context, args ...string) (any, error) {
@@ -99,7 +115,11 @@ func (c *respClient) do(ctx context.Context, args ...string) (any, error) {
 		return nil, err
 	}
 	reusable := false
+	done := make(chan struct{})
+	watcherDone := make(chan struct{})
 	defer func() {
+		close(done)
+		<-watcherDone
 		if !reusable {
 			_ = rc.conn.Close()
 			return
@@ -111,9 +131,8 @@ func (c *respClient) do(ctx context.Context, args ...string) (any, error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = rc.conn.SetDeadline(deadline)
 	}
-	done := make(chan struct{})
-	defer close(done)
 	go func() {
+		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
 			_ = rc.conn.SetDeadline(time.Now())

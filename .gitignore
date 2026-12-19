@@ -1,7 +1,25 @@
+# Binaries & build artifacts
 /bin/
-/logs/
 *.exe
 *.out
 *.err
+*.test
+*.prof
+coverage.*
+
+# Logs & runtime data
+/logs/
+*.log
+*.db
+*.sqlite
+
+# IDE & OS
 .idea/
 .vscode/
+.DS_Store
+Thumbs.db
+
+# Local secrets & overrides
+.env
+.env.*
+*.local.yaml

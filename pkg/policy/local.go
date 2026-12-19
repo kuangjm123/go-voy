@@ -10,28 +10,68 @@ import (
 // localLimiter is a single-process in-memory rate limiter for BACKEND_LOCAL.
 // It must never be advertised as a global/multi-replica limit.
 type localLimiter struct {
-	mu      sync.Mutex
-	qpm     map[string]int64
-	tpm     map[string]int64
-	tpmRes  map[string]*localRes
-	conc    map[string]map[string]time.Time
-	seq     atomic.Uint64
-	nowFunc func() time.Time
+	mu          sync.Mutex
+	qpm         map[string]localBucket
+	tpm         map[string]localBucket
+	tpmRes      map[string]*localRes
+	conc        map[string]map[string]time.Time
+	lastCleanup time.Time
+	seq         atomic.Uint64
+	nowFunc     func() time.Time
+}
+
+type localBucket struct {
+	val    int64
+	bucket int64
 }
 
 type localRes struct {
 	counterKey string
 	estimated  int64
 	state      QuotaState
+	createdAt  time.Time
 }
 
 func newLocalLimiter() *localLimiter {
 	return &localLimiter{
-		qpm:     make(map[string]int64),
-		tpm:     make(map[string]int64),
+		qpm:     make(map[string]localBucket),
+		tpm:     make(map[string]localBucket),
 		tpmRes:  make(map[string]*localRes),
 		conc:    make(map[string]map[string]time.Time),
 		nowFunc: time.Now,
+	}
+}
+
+func (l *localLimiter) maybeCleanupLocked(now time.Time, curBucket int64) {
+	if !l.lastCleanup.IsZero() && now.Sub(l.lastCleanup) < time.Minute {
+		return
+	}
+	l.lastCleanup = now
+	for k, b := range l.qpm {
+		if b.bucket < curBucket-2 {
+			delete(l.qpm, k)
+		}
+	}
+	for k, b := range l.tpm {
+		if b.bucket < curBucket-2 {
+			delete(l.tpm, k)
+		}
+	}
+	resCutoff := now.Add(-15 * time.Minute)
+	for id, r := range l.tpmRes {
+		if r.createdAt.Before(resCutoff) {
+			delete(l.tpmRes, id)
+		}
+	}
+	for k, slots := range l.conc {
+		for tok, exp := range slots {
+			if !now.Before(exp) {
+				delete(slots, tok)
+			}
+		}
+		if len(slots) == 0 {
+			delete(l.conc, k)
+		}
 	}
 }
 
@@ -42,11 +82,12 @@ func (l *localLimiter) checkQPM(policyName, scopeKey string, limit uint64) (bool
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cur := l.qpm[key]
+	l.maybeCleanupLocked(now, bucket)
+	cur := l.qpm[key].val
 	if uint64(cur+1) > limit {
 		return false, retryAfter
 	}
-	l.qpm[key] = cur + 1
+	l.qpm[key] = localBucket{val: cur + 1, bucket: bucket}
 	return true, 0
 }
 
@@ -99,6 +140,7 @@ func (l *localLimiter) reserveTPM(policyName, scopeKey, reservationID string, li
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.maybeCleanupLocked(now, bucket)
 	if _, exists := l.tpmRes[reservationID]; exists {
 		return &TPMReservation{
 			ReservationID: reservationID,
@@ -108,15 +150,19 @@ func (l *localLimiter) reserveTPM(policyName, scopeKey, reservationID string, li
 			Estimated:     estimated,
 		}, true, 0
 	}
-	cur := l.tpm[cKey]
-	if uint64(cur+estimated) > limit {
+	if estimated < 0 {
 		return nil, false, retryAfter
 	}
-	l.tpm[cKey] = cur + estimated
+	cur := l.tpm[cKey].val
+	if uint64(cur)+uint64(estimated) > limit {
+		return nil, false, retryAfter
+	}
+	l.tpm[cKey] = localBucket{val: cur + estimated, bucket: bucket}
 	l.tpmRes[reservationID] = &localRes{
 		counterKey: cKey,
 		estimated:  estimated,
 		state:      QuotaReserved,
+		createdAt:  now,
 	}
 	return &TPMReservation{
 		ReservationID: reservationID,
@@ -138,11 +184,12 @@ func (l *localLimiter) settleTPM(res *TPMReservation, actual int64) {
 		return
 	}
 	delta := actual - r.estimated
-	next := l.tpm[r.counterKey] + delta
-	if next < 0 {
-		next = 0
+	b := l.tpm[r.counterKey]
+	b.val += delta
+	if b.val < 0 {
+		b.val = 0
 	}
-	l.tpm[r.counterKey] = next
+	l.tpm[r.counterKey] = b
 	r.state = QuotaSettled
 }
 
@@ -156,10 +203,11 @@ func (l *localLimiter) releaseTPM(res *TPMReservation) {
 	if r == nil || r.state != QuotaReserved {
 		return
 	}
-	next := l.tpm[r.counterKey] - r.estimated
-	if next < 0 {
-		next = 0
+	b := l.tpm[r.counterKey]
+	b.val -= r.estimated
+	if b.val < 0 {
+		b.val = 0
 	}
-	l.tpm[r.counterKey] = next
+	l.tpm[r.counterKey] = b
 	r.state = QuotaReleased
 }

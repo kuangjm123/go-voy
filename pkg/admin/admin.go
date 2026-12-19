@@ -18,6 +18,7 @@ type Dependencies struct {
 
 	Ready      func() bool
 	Stats      func() any
+	Prometheus func(w nethttp.ResponseWriter)
 	Clusters   func() any
 	Listeners  func() any
 	ConfigDump func() any
@@ -51,6 +52,14 @@ func New(deps Dependencies) *Server {
 	mux.HandleFunc("/stats", func(w nethttp.ResponseWriter, _ *nethttp.Request) {
 		writeJSON(w, deps.Stats)
 	})
+	promHandler := func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		if deps.Prometheus != nil {
+			deps.Prometheus(w)
+		}
+	}
+	mux.HandleFunc("/stats/prometheus", promHandler)
+	mux.HandleFunc("/metrics", promHandler)
 	mux.HandleFunc("/clusters", func(w nethttp.ResponseWriter, _ *nethttp.Request) {
 		writeJSON(w, deps.Clusters)
 	})

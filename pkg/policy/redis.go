@@ -99,8 +99,9 @@ func (r *redisBackend) releaseConcurrency(ctx context.Context, lease *Concurrenc
 
 func (r *redisBackend) reserveTPM(ctx context.Context, policyName, scopeKey, reservationID string, limit uint64, estimated int64) (*TPMReservation, bool, time.Duration, error) {
 	bucket, retryAfter := MinuteBucket(r.now())
-	cKey := fmt.Sprintf("aigw:tpm:%s:%s:%d", policyName, scopeKey, bucket)
-	rKey := fmt.Sprintf("aigw:tpm:res:%s", reservationID)
+	tag := fmt.Sprintf("{%s:%s}", policyName, scopeKey)
+	cKey := fmt.Sprintf("aigw:tpm:%s:%d", tag, bucket)
+	rKey := fmt.Sprintf("aigw:tpm:res:%s:%s", tag, reservationID)
 
 	val, err := r.client.Eval(ctx, luaReserveTPM, []string{cKey, rKey},
 		strconv.FormatUint(limit, 10),
@@ -128,7 +129,8 @@ func (r *redisBackend) settleTPM(ctx context.Context, res *TPMReservation, actua
 	if res == nil {
 		return nil
 	}
-	rKey := fmt.Sprintf("aigw:tpm:res:%s", res.ReservationID)
+	tag := fmt.Sprintf("{%s:%s}", res.PolicyName, res.ScopeKey)
+	rKey := fmt.Sprintf("aigw:tpm:res:%s:%s", tag, res.ReservationID)
 	_, err := r.client.Eval(ctx, luaSettleTPM, []string{res.WindowKey, rKey}, strconv.FormatInt(actual, 10))
 	return err
 }
@@ -137,7 +139,8 @@ func (r *redisBackend) releaseTPM(ctx context.Context, res *TPMReservation) erro
 	if res == nil {
 		return nil
 	}
-	rKey := fmt.Sprintf("aigw:tpm:res:%s", res.ReservationID)
+	tag := fmt.Sprintf("{%s:%s}", res.PolicyName, res.ScopeKey)
+	rKey := fmt.Sprintf("aigw:tpm:res:%s:%s", tag, res.ReservationID)
 	_, err := r.client.Eval(ctx, luaReleaseTPM, []string{res.WindowKey, rKey})
 	return err
 }
@@ -147,8 +150,9 @@ func (r *redisBackend) reserveQuota(ctx context.Context, pol *aigw.QuotaPolicy, 
 	if err != nil {
 		return nil, false, err
 	}
-	cKey := fmt.Sprintf("aigw:quota:%s:%s:%s", pol.Name, scopeKey, periodKey)
-	rKey := fmt.Sprintf("aigw:quota:res:%s", reservationID)
+	tag := fmt.Sprintf("{%s:%s}", pol.Name, scopeKey)
+	cKey := fmt.Sprintf("aigw:quota:%s:%s", tag, periodKey)
+	rKey := fmt.Sprintf("aigw:quota:res:%s:%s", tag, reservationID)
 
 	var soft uint64
 	if pol.SoftLimit != nil {
@@ -195,8 +199,9 @@ func (r *redisBackend) settleQuota(ctx context.Context, res *QuotaReservation, a
 	if res == nil {
 		return nil
 	}
-	cKey := fmt.Sprintf("aigw:quota:%s:%s:%s", res.PolicyName, res.ScopeKey, res.PeriodKey)
-	rKey := fmt.Sprintf("aigw:quota:res:%s", res.ReservationID)
+	tag := fmt.Sprintf("{%s:%s}", res.PolicyName, res.ScopeKey)
+	cKey := fmt.Sprintf("aigw:quota:%s:%s", tag, res.PeriodKey)
+	rKey := fmt.Sprintf("aigw:quota:res:%s:%s", tag, res.ReservationID)
 	_, err := r.client.Eval(ctx, luaSettleQuota, []string{cKey, rKey}, strconv.FormatInt(actual, 10))
 	return err
 }
@@ -205,8 +210,9 @@ func (r *redisBackend) releaseQuota(ctx context.Context, res *QuotaReservation) 
 	if res == nil {
 		return nil
 	}
-	cKey := fmt.Sprintf("aigw:quota:%s:%s:%s", res.PolicyName, res.ScopeKey, res.PeriodKey)
-	rKey := fmt.Sprintf("aigw:quota:res:%s", res.ReservationID)
+	tag := fmt.Sprintf("{%s:%s}", res.PolicyName, res.ScopeKey)
+	cKey := fmt.Sprintf("aigw:quota:%s:%s", tag, res.PeriodKey)
+	rKey := fmt.Sprintf("aigw:quota:res:%s:%s", tag, res.ReservationID)
 	_, err := r.client.Eval(ctx, luaReleaseQuota, []string{cKey, rKey})
 	return err
 }
@@ -215,8 +221,9 @@ func (r *redisBackend) markQuotaUnknown(ctx context.Context, res *QuotaReservati
 	if res == nil {
 		return nil
 	}
-	cKey := fmt.Sprintf("aigw:quota:%s:%s:%s", res.PolicyName, res.ScopeKey, res.PeriodKey)
-	rKey := fmt.Sprintf("aigw:quota:res:%s", res.ReservationID)
+	tag := fmt.Sprintf("{%s:%s}", res.PolicyName, res.ScopeKey)
+	cKey := fmt.Sprintf("aigw:quota:%s:%s", tag, res.PeriodKey)
+	rKey := fmt.Sprintf("aigw:quota:res:%s:%s", tag, res.ReservationID)
 	_, err := r.client.Eval(ctx, luaMarkQuotaUnknown, []string{cKey, rKey})
 	return err
 }

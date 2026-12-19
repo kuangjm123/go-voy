@@ -10,30 +10,37 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 )
 
 // Options configures the govoy-agent supervisor.
 type Options struct {
-	Cert               CertOptions
-	UpstreamADSAddr    string
-	UpstreamServerName string
-	XDSProxyListenAddr string
-	ProbeAddress       string // default 0.0.0.0:15021
-	MetricsAddress     string // default 0.0.0.0:15020
-	GovoyBinary        string // default govoy
-	GovoyAdminAddress  string // default 127.0.0.1:9901
-	RuntimeDir         string // default /var/run/govoy or os.TempDir()
-	DrainGracePeriod   time.Duration
-	Bootstrap          BootstrapOptions
+	Cert                   CertOptions
+	UpstreamADSAddr        string
+	UpstreamUsageAddr      string
+	UpstreamBillingAddr    string
+	UpstreamServerName     string
+	XDSProxyListenAddr     string
+	UsageProxyListenAddr   string
+	BillingProxyListenAddr string
+	ProbeAddress           string // default 0.0.0.0:15021
+	MetricsAddress         string // default 0.0.0.0:15020
+	GovoyBinary            string // default govoy
+	GovoyAdminAddress      string // default 127.0.0.1:9901
+	RuntimeDir             string // default /var/run/govoy or os.TempDir()
+	DrainGracePeriod       time.Duration
+	Bootstrap              BootstrapOptions
 }
 
-// Agent supervises the govoy data plane, xDS Proxy, CertProvider, and probes.
+// Agent supervises the govoy data plane, xDS/ingest proxies, CertProvider, and probes.
 type Agent struct {
-	opts     Options
-	certs    *CertProvider
-	xdsProxy *XDSProxy
+	opts         Options
+	certs        *CertProvider
+	xdsProxy     *XDSProxy
+	usageProxy   *GRPCProxy
+	billingProxy *GRPCProxy
 
 	draining   atomic.Bool
 	httpClient *http.Client
@@ -63,6 +70,12 @@ func New(opts Options) (*Agent, error) {
 	}
 	if opts.XDSProxyListenAddr == "" {
 		opts.XDSProxyListenAddr = "127.0.0.1:0"
+	}
+	if opts.UsageProxyListenAddr == "" {
+		opts.UsageProxyListenAddr = "127.0.0.1:0"
+	}
+	if opts.BillingProxyListenAddr == "" {
+		opts.BillingProxyListenAddr = "127.0.0.1:0"
 	}
 
 	certs, err := NewCertProvider(opts.Cert)
@@ -97,8 +110,30 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	defer a.xdsProxy.Stop()
 
-	// 3. Render dynamic bootstrap.yaml pointing to local xDS Proxy.
+	// 2b. Start local Usage & Billing gRPC transparent proxies (mTLS upstream, plaintext downstream).
 	bOpts := a.opts.Bootstrap
+	if a.opts.UpstreamUsageAddr != "" {
+		a.usageProxy = NewGRPCProxy("usage", a.opts.UsageProxyListenAddr, a.opts.UpstreamUsageAddr, a.opts.UpstreamServerName, a.certs)
+		usageProxyAddr, err := a.usageProxy.Start()
+		if err != nil {
+			return fmt.Errorf("agent: start usage proxy: %w", err)
+		}
+		defer a.usageProxy.Stop()
+		bOpts.UsageAddress = usageProxyAddr
+		bOpts.UsageInsecure = true
+	}
+	if a.opts.UpstreamBillingAddr != "" {
+		a.billingProxy = NewGRPCProxy("billing", a.opts.BillingProxyListenAddr, a.opts.UpstreamBillingAddr, a.opts.UpstreamServerName, a.certs)
+		billingProxyAddr, err := a.billingProxy.Start()
+		if err != nil {
+			return fmt.Errorf("agent: start billing proxy: %w", err)
+		}
+		defer a.billingProxy.Stop()
+		bOpts.BillingAddress = billingProxyAddr
+		bOpts.BillingInsecure = true
+	}
+
+	// 3. Render dynamic bootstrap.yaml pointing to local proxies.
 	bOpts.XDSProxyAddress = proxyAddr
 	if bOpts.AdminAddress == "" {
 		bOpts.AdminAddress = a.opts.GovoyAdminAddress
@@ -119,14 +154,17 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer a.stopHTTPServers()
 
 	// 5. Launch and supervise govoy child process.
+	// Strip upstream control-plane env vars so govoy's ApplyEnvOverrides does not
+	// bypass govoy-agent's local mTLS-upgrading proxies.
 	cmd := exec.Command(a.opts.GovoyBinary, "-c", bootPath)
+	cmd.Env = filterChildEnv(os.Environ())
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("agent: start govoy: %w", err)
 	}
-	log.Printf("govoy-agent started: pid=%d xds_proxy=%s probe=%s spiffe=%s",
-		cmd.Process.Pid, proxyAddr, a.opts.ProbeAddress, a.certs.opts.SPIFFEID)
+	log.Printf("govoy-agent started: pid=%d xds_proxy=%s usage_proxy=%s billing_proxy=%s probe=%s spiffe=%s",
+		cmd.Process.Pid, proxyAddr, bOpts.UsageAddress, bOpts.BillingAddress, a.opts.ProbeAddress, a.certs.opts.SPIFFEID)
 
 	childDone := make(chan error, 1)
 	go func() {
@@ -201,6 +239,7 @@ func (a *Agent) isReady() bool {
 	if err != nil {
 		return false
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	return resp.StatusCode == http.StatusOK
 }
@@ -230,9 +269,40 @@ func (a *Agent) handlePrometheus(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprintf(w, "# TYPE govoy_agent_xds_proxy_active_streams gauge\ngovoy_agent_xds_proxy_active_streams %d\n", a.xdsProxy.activeStreams.Load())
 		_, _ = fmt.Fprintf(w, "# TYPE govoy_agent_xds_proxy_reconnect_total counter\ngovoy_agent_xds_proxy_reconnect_total %d\n", a.xdsProxy.upstreamReconnects.Load())
 	}
-	if resp, err := a.httpClient.Get("http://" + a.opts.GovoyAdminAddress + "/stats"); err == nil {
-		defer resp.Body.Close()
-		_, _ = w.Write([]byte("# govoy_admin_stats "))
-		_, _ = io.Copy(w, io.LimitReader(resp.Body, 1<<20))
+	if a.usageProxy != nil {
+		_, _ = fmt.Fprintf(w, "# TYPE govoy_agent_usage_proxy_requests_total counter\ngovoy_agent_usage_proxy_requests_total %d\n", a.usageProxy.requestsTotal.Load())
+		_, _ = fmt.Fprintf(w, "# TYPE govoy_agent_usage_proxy_errors_total counter\ngovoy_agent_usage_proxy_errors_total %d\n", a.usageProxy.errorsTotal.Load())
 	}
+	if a.billingProxy != nil {
+		_, _ = fmt.Fprintf(w, "# TYPE govoy_agent_billing_proxy_requests_total counter\ngovoy_agent_billing_proxy_requests_total %d\n", a.billingProxy.requestsTotal.Load())
+		_, _ = fmt.Fprintf(w, "# TYPE govoy_agent_billing_proxy_errors_total counter\ngovoy_agent_billing_proxy_errors_total %d\n", a.billingProxy.errorsTotal.Load())
+	}
+	if resp, err := a.httpClient.Get("http://" + a.opts.GovoyAdminAddress + "/stats/prometheus"); err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			_, _ = io.Copy(w, io.LimitReader(resp.Body, 4<<20))
+		}
+	}
+}
+
+func filterChildEnv(environ []string) []string {
+	strip := map[string]struct{}{
+		"AIGW_CONTROL_PLANE_HOST":   {},
+		"AIGW_CONTROL_PLANE_PORT":   {},
+		"AIGW_ADS_ADDRESS":          {},
+		"AIGW_ADS_INSECURE":         {},
+		"AIGW_USAGE_GRPC_ADDRESS":   {},
+		"AIGW_USAGE_PORT":           {},
+		"AIGW_BILLING_GRPC_ADDRESS": {},
+		"AIGW_BILLING_PORT":         {},
+	}
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, drop := strip[k]; drop {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }

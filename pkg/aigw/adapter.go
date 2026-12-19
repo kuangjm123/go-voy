@@ -111,7 +111,20 @@ func BuildUpstreamAttemptRequest(
 	if rewrite.PrefixRewrite != "" && rewrite.MatchedPrefix != "" && strings.HasPrefix(u.Path, rewrite.MatchedPrefix) {
 		u.Path = rewrite.PrefixRewrite + strings.TrimPrefix(u.Path, rewrite.MatchedPrefix)
 	} else if fromStyle != toStyle {
-		u.Path = codec.DefaultPath(toStyle)
+		isStream := false
+		if meta, mErr := codec.ExtractRequestMeta(fromStyle, "", req.Body, maxJSONDepth, maxModelLength); mErr == nil {
+			isStream = meta.Stream
+		}
+		targetM := candidate.UpstreamModel
+		if targetM == "" {
+			targetM = requestedModel
+		}
+		u.Path = codec.DefaultPathForModel(toStyle, targetM, isStream)
+		if toStyle == codec.ProtocolGemini && isStream {
+			q := u.Query()
+			q.Set("alt", "sse")
+			u.RawQuery = q.Encode()
+		}
 	}
 
 	baseU, err := url.Parse(candidate.BaseURL)
@@ -132,7 +145,7 @@ func BuildUpstreamAttemptRequest(
 	} else if fromStyle != toStyle && candidate.UpstreamModel != "" {
 		targetModel = candidate.UpstreamModel
 	}
-	if fromStyle != toStyle || targetModel != "" {
+	if fromStyle != toStyle || targetModel != "" || toStyle == codec.ProtocolOpenAIChat {
 		encoded, err := codec.EncodeUpstreamRequest(fromStyle, toStyle, body, targetModel)
 		if err != nil {
 			return nil, fmt.Errorf("encode upstream request (%s -> %s): %w", fromStyle, toStyle, err)

@@ -336,7 +336,7 @@ func TestM3MultiReplicaConcurrencyAndQuota(t *testing.T) {
 	slowMode.Store(false)
 	fallback429.Store(true)
 	upstreamCalls.Store(0)
-	quotaKey := fmt.Sprintf("aigw:quota:quota/m3:team_m3:%s", time.Now().UTC().Format("2006-01-02"))
+	quotaKey := fmt.Sprintf("aigw:quota:{quota/m3:team_m3}:%s", time.Now().UTC().Format("2006-01-02"))
 	beforeQuota := rs.Get(quotaKey)
 	code, _ := postChat(t, "http://"+ingress1+"/v1/chat/completions", "Bearer "+rawVK,
 		`{"model":"gpt-4o","max_tokens":500,"messages":[{"role":"user","content":"hi"}]}`)

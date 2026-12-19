@@ -51,6 +51,7 @@ type RequestContext struct {
 	TTFB                 time.Duration
 	RouteName            string
 	RequestedModel       string
+	PrefixHash           uint64
 	DownstreamProtocol   codec.Protocol
 	UpstreamProtocol     codec.Protocol
 	StreamRequested      bool

@@ -42,6 +42,9 @@ end
 local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
 local est = tonumber(ARGV[2])
 local limit = tonumber(ARGV[1])
+if not est or est < 0 then
+  return 0
+end
 if cur + est > limit then
   return 0
 end
@@ -105,7 +108,7 @@ end
 local est = tonumber(ARGV[4])
 local maxRes = tonumber(ARGV[3])
 local hard = tonumber(ARGV[1])
-if est > maxRes then
+if not est or est < 0 or est > maxRes then
   return {0, 0}
 end
 local cur = tonumber(redis.call('GET', KEYS[1]) or '0')

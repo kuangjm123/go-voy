@@ -87,6 +87,7 @@ func matchAllowedDomain(host string, allowed []string) bool {
 // SecurityPolicy enforces data-plane SSRF, payload, and fallback bounds.
 type SecurityPolicy struct {
 	BaseURL             BaseURLPolicy
+	RequireAuth         bool
 	MaxJSONDepth        int
 	MaxModelLength      int
 	MaxFallbackAttempts int

@@ -7,6 +7,8 @@ import (
 
 	"go-voy/pkg/aigw"
 	"go-voy/pkg/config"
+	"go-voy/pkg/guardrails"
+	"go-voy/pkg/mcp"
 	"go-voy/pkg/policy"
 	"go-voy/pkg/report"
 	"go-voy/pkg/secret"
@@ -16,27 +18,36 @@ import (
 // GatewayRuntime holds process-wide AI Gateway state shared across all
 // listeners and HTTP connection managers.
 type GatewayRuntime struct {
-	NodeID    string
-	Secrets   *secret.Store
-	Snapshots *aigw.SnapshotStore
-	Selector  *aigw.PoolSelector
-	Cooldown  *aigw.CooldownTracker
-	Policy    policy.Engine
-	Usage     report.UsageReporter
-	Billing   report.BillingReporter
-	Metrics   *aigw.Metrics
-	Security  *aigw.SecurityPolicy
+	NodeID     string
+	Secrets    *secret.Store
+	Snapshots  *aigw.SnapshotStore
+	Selector   *aigw.PoolSelector
+	Adaptive   *aigw.AdaptiveTracker
+	Cooldown   *aigw.CooldownTracker
+	Policy     policy.Engine
+	Usage      report.UsageReporter
+	Billing    report.BillingReporter
+	Metrics    *aigw.Metrics
+	Security   *aigw.SecurityPolicy
+	Guardrails *guardrails.Chain
+	Cache      *aigw.ResponseCache
+	MCP        *mcp.Gateway
 }
 
 func buildSecurityPolicy(cfg *config.SecurityConfig) *aigw.SecurityPolicy {
 	if cfg == nil {
 		return nil
 	}
+	requireAuth := false
+	if cfg.RequireAuth != nil {
+		requireAuth = *cfg.RequireAuth
+	}
 	return &aigw.SecurityPolicy{
 		BaseURL: aigw.BaseURLPolicy{
 			AllowedDomains:  append([]string(nil), cfg.AllowedProviderDomains...),
 			BlockPrivateIPs: cfg.BlockPrivateIPs,
 		},
+		RequireAuth:         requireAuth,
 		MaxJSONDepth:        cfg.MaxJSONDepth,
 		MaxModelLength:      cfg.MaxModelLength,
 		MaxFallbackAttempts: cfg.MaxFallbackAttempts,
@@ -86,12 +97,22 @@ func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDi
 		}
 	}
 
+	selector := aigw.NewPoolSelector()
+	adaptive := aigw.NewAdaptiveTracker(0.2)
+	selector.SetAdaptiveTracker(adaptive)
+
+	cooldown := aigw.NewCooldownTracker()
+	if dist := polEngine.DistributedCooldownStore(); dist != nil {
+		cooldown.SetDistributedStore(dist)
+	}
+
 	return &GatewayRuntime{
 		NodeID:    nodeID,
 		Secrets:   secret.NewStore(),
 		Snapshots: aigw.NewSnapshotStore(),
-		Selector:  aigw.NewPoolSelector(),
-		Cooldown:  aigw.NewCooldownTracker(),
+		Selector:  selector,
+		Adaptive:  adaptive,
+		Cooldown:  cooldown,
 		Policy:    polEngine,
 		Usage:     usageRep,
 		Billing:   billingRep,

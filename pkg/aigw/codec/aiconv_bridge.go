@@ -23,6 +23,10 @@ func toAiconvProtocol(p Protocol) aiconv.Protocol {
 		return aiconv.Anthropic
 	case ProtocolOpenAIResponses:
 		return aiconv.Responses
+	case ProtocolGemini:
+		return aiconv.Gemini
+	case ProtocolOllama:
+		return aiconv.Ollama
 	default:
 		return aiconv.Chat
 	}
@@ -137,21 +141,64 @@ func RewriteModelInJSON(body []byte, upstreamModel string) ([]byte, error) {
 	return json.Marshal(obj)
 }
 
+// EnsureOpenAIStreamIncludeUsage injects stream_options.include_usage=true
+// into OpenAI Chat Completions streaming requests when the caller did not
+// explicitly supply stream_options, so upstream returns authoritative token usage.
+func EnsureOpenAIStreamIncludeUsage(body []byte) []byte {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body
+	}
+	rawStream, ok := obj["stream"]
+	if !ok {
+		return body
+	}
+	var isStream bool
+	if err := json.Unmarshal(rawStream, &isStream); err != nil || !isStream {
+		return body
+	}
+	if existing, hasOpts := obj["stream_options"]; hasOpts && len(bytes.TrimSpace(existing)) > 0 && string(bytes.TrimSpace(existing)) != "null" {
+		return body
+	}
+	obj["stream_options"] = json.RawMessage(`{"include_usage":true}`)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // EncodeUpstreamRequest produces the upstream JSON request body.
 // When from == to, it uses a zero-conversion fast path (preserving original
-// bytes or rewriting only "model"). When from != to, it delegates to aiconv.
+// bytes or rewriting only "model", plus injecting include_usage for Chat SSE).
+// When from != to, it delegates to aiconv.
 func EncodeUpstreamRequest(from, to Protocol, downstreamBody []byte, upstreamModel string) ([]byte, error) {
 	if from == to {
-		if upstreamModel == "" {
-			return downstreamBody, nil
+		out := downstreamBody
+		if upstreamModel != "" {
+			var err error
+			out, err = RewriteModelInJSON(out, upstreamModel)
+			if err != nil {
+				return nil, err
+			}
 		}
-		return RewriteModelInJSON(downstreamBody, upstreamModel)
+		if to == ProtocolOpenAIChat {
+			out = EnsureOpenAIStreamIncludeUsage(out)
+		}
+		return out, nil
 	}
 	var opt *aiconv.Options
 	if upstreamModel != "" {
 		opt = &aiconv.Options{Model: upstreamModel}
 	}
-	return aiconv.ConvertRequest(toAiconvProtocol(from), toAiconvProtocol(to), downstreamBody, opt)
+	out, err := aiconv.ConvertRequest(toAiconvProtocol(from), toAiconvProtocol(to), downstreamBody, opt)
+	if err != nil {
+		return nil, err
+	}
+	if to == ProtocolOpenAIChat {
+		out = EnsureOpenAIStreamIncludeUsage(out)
+	}
+	return out, nil
 }
 
 // ExtractReplyUsage parses canonical token usage from an upstream JSON reply
@@ -171,11 +218,74 @@ func ExtractReplyUsage(fromUpstream Protocol, statusCode int, upstreamBody []byt
 		return TokenCounts{}
 	}
 	return TokenCounts{
-		PromptTokens:     prompt,
-		CompletionTokens: comp,
-		TotalTokens:      total,
-		Found:            true,
+		PromptTokens:        prompt,
+		CompletionTokens:    comp,
+		TotalTokens:         total,
+		CachedInputTokens:   int64(reply.Usage.CacheRead),
+		CacheCreationTokens: int64(reply.Usage.CacheWrite + reply.Usage.CacheWrite1h),
+		ReasoningTokens:     int64(reply.Usage.Reasoning),
+		Found:               true,
 	}
+}
+
+// TranslateErrorBody adapts non-2xx upstream error payloads to the downstream
+// protocol shape (Anthropic vs OpenAI error envelope).
+func TranslateErrorBody(fromUpstream, toDownstream Protocol, statusCode int, upstreamBody []byte) []byte {
+	if fromUpstream == toDownstream || len(bytes.TrimSpace(upstreamBody)) == 0 {
+		return upstreamBody
+	}
+	var parsed struct {
+		Error *struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    any    `json:"code"`
+		} `json:"error"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(upstreamBody, &parsed); err != nil {
+		return upstreamBody
+	}
+	msg := parsed.Message
+	errType := "api_error"
+	codeStr := fmt.Sprintf("http_%d", statusCode)
+	if parsed.Error != nil {
+		if parsed.Error.Message != "" {
+			msg = parsed.Error.Message
+		}
+		if parsed.Error.Type != "" {
+			errType = parsed.Error.Type
+		}
+		if parsed.Error.Code != nil {
+			codeStr = fmt.Sprint(parsed.Error.Code)
+		}
+	}
+	if msg == "" {
+		return upstreamBody
+	}
+	if toDownstream == ProtocolAnthropicMessages {
+		b, err := json.Marshal(map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    errType,
+				"message": msg,
+			},
+		})
+		if err == nil {
+			return b
+		}
+		return upstreamBody
+	}
+	b, err := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"message": msg,
+			"type":    errType,
+			"code":    codeStr,
+		},
+	})
+	if err == nil {
+		return b
+	}
+	return upstreamBody
 }
 
 // ConvertReply translates a complete non-streaming upstream reply to the
@@ -183,7 +293,7 @@ func ExtractReplyUsage(fromUpstream Protocol, statusCode int, upstreamBody []byt
 // the original payload verbatim.
 func ConvertReply(fromUpstream, toDownstream Protocol, statusCode int, upstreamBody []byte) ([]byte, TokenCounts, error) {
 	if statusCode < 200 || statusCode >= 300 {
-		return upstreamBody, TokenCounts{}, nil
+		return TranslateErrorBody(fromUpstream, toDownstream, statusCode, upstreamBody), TokenCounts{}, nil
 	}
 	reply, err := aiconv.DecodeReply(toAiconvProtocol(fromUpstream), upstreamBody)
 	if err != nil {
@@ -195,10 +305,13 @@ func ConvertReply(fromUpstream, toDownstream Protocol, statusCode int, upstreamB
 	prompt := int64(reply.Usage.Prompt())
 	comp := int64(reply.Usage.Output)
 	usage := TokenCounts{
-		PromptTokens:     prompt,
-		CompletionTokens: comp,
-		TotalTokens:      prompt + comp,
-		Found:            prompt > 0 || comp > 0,
+		PromptTokens:        prompt,
+		CompletionTokens:    comp,
+		TotalTokens:         prompt + comp,
+		CachedInputTokens:   int64(reply.Usage.CacheRead),
+		CacheCreationTokens: int64(reply.Usage.CacheWrite + reply.Usage.CacheWrite1h),
+		ReasoningTokens:     int64(reply.Usage.Reasoning),
+		Found:               prompt > 0 || comp > 0,
 	}
 	if fromUpstream == toDownstream {
 		return upstreamBody, usage, nil
@@ -274,7 +387,6 @@ func (a *StreamAdapter) Transform(chunk []byte, endStream bool) ([]byte, error) 
 	if endStream {
 		a.closeOnce.Do(func() {
 			close(a.reader.closedCh)
-			close(a.reader.inCh)
 		})
 		<-a.done
 	}
@@ -297,7 +409,6 @@ func (a *StreamAdapter) Close() {
 	}
 	a.closeOnce.Do(func() {
 		close(a.reader.closedCh)
-		close(a.reader.inCh)
 	})
 	<-a.done
 }

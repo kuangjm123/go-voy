@@ -41,6 +41,14 @@ func main() {
 	if caAddr == "" && cpHost != "" {
 		caAddr = net.JoinHostPort(cpHost, envOr("AIGW_CA_PORT", "18013"))
 	}
+	usageAddr := os.Getenv("AIGW_USAGE_GRPC_ADDRESS")
+	if usageAddr == "" && cpHost != "" {
+		usageAddr = net.JoinHostPort(cpHost, envOr("AIGW_USAGE_PORT", "18011"))
+	}
+	billingAddr := os.Getenv("AIGW_BILLING_GRPC_ADDRESS")
+	if billingAddr == "" && cpHost != "" {
+		billingAddr = net.JoinHostPort(cpHost, envOr("AIGW_BILLING_PORT", "18012"))
+	}
 
 	drainGrace := 5 * time.Second
 	if raw := os.Getenv("AIGW_DRAIN_GRACE_PERIOD"); raw != "" {
@@ -58,20 +66,20 @@ func main() {
 			NodeID:     nodeID,
 			SPIFFEID:   spiffeID,
 		},
-		UpstreamADSAddr:   adsAddr,
-		ProbeAddress:      envOr("AIGW_PROBE_ADDRESS", "0.0.0.0:15021"),
-		MetricsAddress:    envOr("AIGW_METRICS_ADDRESS", "0.0.0.0:15020"),
-		GovoyBinary:       *govoyBin,
-		GovoyAdminAddress: envOr("AIGW_ADMIN_ADDRESS", "127.0.0.1:9901"),
-		RuntimeDir:        os.Getenv("AIGW_RUNTIME_DIR"),
-		DrainGracePeriod:  drainGrace,
+		UpstreamADSAddr:     adsAddr,
+		UpstreamUsageAddr:   usageAddr,
+		UpstreamBillingAddr: billingAddr,
+		ProbeAddress:        envOr("AIGW_PROBE_ADDRESS", "0.0.0.0:15021"),
+		MetricsAddress:      envOr("AIGW_METRICS_ADDRESS", "0.0.0.0:15020"),
+		GovoyBinary:         *govoyBin,
+		GovoyAdminAddress:   envOr("AIGW_ADMIN_ADDRESS", "127.0.0.1:9901"),
+		RuntimeDir:          os.Getenv("AIGW_RUNTIME_DIR"),
+		DrainGracePeriod:    drainGrace,
 		Bootstrap: agent.BootstrapOptions{
 			BaseBootstrapPath: *baseBoot,
 			NodeID:            nodeID,
 			NodeCluster:       nodeCluster,
 			RedisAddress:      os.Getenv("AIGW_REDIS_ADDRESS"),
-			UsageAddress:      os.Getenv("AIGW_USAGE_GRPC_ADDRESS"),
-			BillingAddress:    os.Getenv("AIGW_BILLING_GRPC_ADDRESS"),
 		},
 	})
 	if err != nil {

@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -59,6 +60,25 @@ func (m *MemoryStore) UpsertPricingRule(_ context.Context, rule PricingRule) err
 	defer m.mu.Unlock()
 	m.rules[pricingKey{version: rule.PricingVersion, provider: rule.Provider, model: rule.UpstreamModel}] = rule
 	return nil
+}
+
+func (m *MemoryStore) ListPricingRules(_ context.Context) ([]PricingRule, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]PricingRule, 0, len(m.rules))
+	for _, r := range m.rules {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].PricingVersion != out[j].PricingVersion {
+			return out[i].PricingVersion < out[j].PricingVersion
+		}
+		if out[i].Provider != out[j].Provider {
+			return out[i].Provider < out[j].Provider
+		}
+		return out[i].UpstreamModel < out[j].UpstreamModel
+	})
+	return out, nil
 }
 
 func (m *MemoryStore) SaveUsageReport(_ context.Context, report *aigwv1.UsageReport) (bool, error) {
@@ -315,19 +335,11 @@ func (m *MemoryStore) ApplyBillingEvent(_ context.Context, ev *aigwv1.BillingEve
 }
 
 func (m *MemoryStore) resolveActualLocked(ev *aigwv1.BillingEvent) int64 {
-	if len(ev.GetAttempts()) > 0 {
-		last := ev.GetAttempts()[len(ev.GetAttempts())-1]
-		for k, rule := range m.rules {
-			if k.version == ev.GetPricingVersion() && k.provider == last.GetProvider() {
-				return ComputeMicros(rule, ev.GetPromptTokens(), ev.GetCompletionTokens())
-			}
-		}
-	}
-	if u, ok := m.usageByReq[ev.GetRequestUuid()]; ok && u.GetUpstreamModel() != "" {
-		for k, rule := range m.rules {
-			if k.version == ev.GetPricingVersion() && k.model == u.GetUpstreamModel() {
-				return ComputeMicros(rule, ev.GetPromptTokens(), ev.GetCompletionTokens())
-			}
+	if ev.GetUpstreamModel() == "" {
+		if u, ok := m.usageByReq[ev.GetRequestUuid()]; ok && u.GetUpstreamModel() != "" {
+			cp := proto.Clone(ev).(*aigwv1.BillingEvent)
+			cp.UpstreamModel = u.GetUpstreamModel()
+			return ComputeEventActualMicros(m.rules, cp)
 		}
 	}
 	return ComputeEventActualMicros(m.rules, ev)
@@ -376,6 +388,168 @@ func (m *MemoryStore) LedgerEntries(_ context.Context, reservationID string) ([]
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]LedgerEntry(nil), m.entries[reservationID]...), nil
+}
+
+func (m *MemoryStore) ListRecentLedgerEntries(_ context.Context, teamID string, limit int) ([]LedgerEntry, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []LedgerEntry
+	for _, list := range m.entries {
+		for _, e := range list {
+			if teamID != "" && e.TeamID != teamID {
+				continue
+			}
+			out = append(out, e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ListUsageReports(_ context.Context, teamID string, limit int) ([]UsageLogRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]UsageLogRecord, 0, len(m.usageByEvent))
+	for _, r := range m.usageByEvent {
+		if teamID != "" && r.GetIdentity().GetTeamId() != teamID {
+			continue
+		}
+		var occ time.Time
+		if r.GetOccurredAt() != nil {
+			occ = r.GetOccurredAt().AsTime().UTC()
+		}
+		var durMs, ttfbMs, ttftMs, tpotMs int64
+		if r.GetDuration() != nil {
+			durMs = r.GetDuration().AsDuration().Milliseconds()
+		}
+		if r.GetTtfb() != nil {
+			ttfbMs = r.GetTtfb().AsDuration().Milliseconds()
+		}
+		if r.GetTtft() != nil {
+			ttftMs = r.GetTtft().AsDuration().Milliseconds()
+		}
+		if r.GetTpot() != nil {
+			tpotMs = r.GetTpot().AsDuration().Milliseconds()
+		}
+		out = append(out, UsageLogRecord{
+			EventID:             r.GetEventId(),
+			RequestUUID:         r.GetRequestUuid(),
+			RequestID:           r.GetRequestId(),
+			NodeID:              r.GetNodeId(),
+			OccurredAt:          occ,
+			DurationMs:          durMs,
+			TTFBMs:              ttfbMs,
+			TTFTMs:              ttftMs,
+			TPOTMs:              tpotMs,
+			TeamID:              r.GetIdentity().GetTeamId(),
+			MemberID:            r.GetIdentity().GetMemberId(),
+			VirtualKeyID:        r.GetIdentity().GetVirtualKeyId(),
+			RequestedModel:      r.GetRequestedModel(),
+			UpstreamModel:       r.GetUpstreamModel(),
+			APIPath:             r.GetApiPath(),
+			ResponseCode:        int(r.GetResponseCode()),
+			FailureReason:       r.GetFailureReason(),
+			TokenUsageSource:    r.GetTokenUsageSource().String(),
+			PromptTokens:        int64(r.GetPromptTokens()),
+			CompletionTokens:    int64(r.GetCompletionTokens()),
+			TotalTokens:         int64(r.GetTotalTokens()),
+			CachedInputTokens:   int64(r.GetCachedInputTokens()),
+			CacheCreationTokens: int64(r.GetCacheCreationTokens()),
+			ReasoningTokens:     int64(r.GetReasoningTokens()),
+			PricingVersion:      r.GetPricingVersion(),
+			Streamed:            r.GetStreamed(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].OccurredAt.After(out[j].OccurredAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) GetUsageSummary(_ context.Context, teamID string, since time.Time) (UsageSummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var sum UsageSummary
+	var durSum, ttftSum, ttftCount int64
+	byModel := make(map[string]*ModelUsageStats)
+	for _, r := range m.usageByEvent {
+		if teamID != "" && r.GetIdentity().GetTeamId() != teamID {
+			continue
+		}
+		if !since.IsZero() && r.GetOccurredAt() != nil && r.GetOccurredAt().AsTime().Before(since) {
+			continue
+		}
+		sum.TotalRequests++
+		isErr := r.GetResponseCode() >= 400 || r.GetResponseCode() == 0
+		if isErr {
+			sum.ErrorRequests++
+		}
+		sum.PromptTokens += int64(r.GetPromptTokens())
+		sum.CompletionTokens += int64(r.GetCompletionTokens())
+		sum.TotalTokens += int64(r.GetTotalTokens())
+		sum.CachedInputTokens += int64(r.GetCachedInputTokens())
+		sum.CacheCreationTokens += int64(r.GetCacheCreationTokens())
+		sum.ReasoningTokens += int64(r.GetReasoningTokens())
+		if r.GetDuration() != nil {
+			durSum += r.GetDuration().AsDuration().Milliseconds()
+		}
+		if r.GetTtft() != nil && r.GetTtft().AsDuration() > 0 {
+			ttftSum += r.GetTtft().AsDuration().Milliseconds()
+			ttftCount++
+		}
+		model := r.GetUpstreamModel()
+		if model == "" {
+			model = r.GetRequestedModel()
+		}
+		if model == "" {
+			model = "unknown"
+		}
+		ms := byModel[model]
+		if ms == nil {
+			ms = &ModelUsageStats{Model: model}
+			byModel[model] = ms
+		}
+		ms.Requests++
+		if isErr {
+			ms.Errors++
+		}
+		ms.PromptTokens += int64(r.GetPromptTokens())
+		ms.CompletionTokens += int64(r.GetCompletionTokens())
+		ms.TotalTokens += int64(r.GetTotalTokens())
+	}
+	if sum.TotalRequests > 0 {
+		sum.AvgDurationMs = durSum / sum.TotalRequests
+	}
+	if ttftCount > 0 {
+		sum.AvgTTFTMs = ttftSum / ttftCount
+	}
+	for _, list := range m.entries {
+		for _, e := range list {
+			if teamID != "" && e.TeamID != teamID {
+				continue
+			}
+			if !since.IsZero() && e.CreatedAt.Before(since) {
+				continue
+			}
+			sum.TotalSpendMicros += e.DeltaMicros
+		}
+	}
+	sum.ByModel = make([]ModelUsageStats, 0, len(byModel))
+	for _, ms := range byModel {
+		sum.ByModel = append(sum.ByModel, *ms)
+	}
+	sort.Slice(sum.ByModel, func(i, j int) bool { return sum.ByModel[i].TotalTokens > sum.ByModel[j].TotalTokens })
+	return sum, nil
 }
 
 func (m *MemoryStore) ListExpiredReservations(_ context.Context, now time.Time) ([]*ReservationRecord, error) {

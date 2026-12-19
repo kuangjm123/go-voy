@@ -469,6 +469,10 @@ enum ApiStyle {
   API_STYLE_OPENAI_RESPONSES = 2;
   // Anthropic Messages API。adapter 在 v1 之后提供。
   API_STYLE_ANTHROPIC_MESSAGES = 3;
+  // Google Gemini generateContent / streamGenerateContent API。
+  API_STYLE_GEMINI = 4;
+  // Ollama /api/chat 原生协议。
+  API_STYLE_OLLAMA = 5;
 }
 
 // ProviderClusterConfig 附加在标准 CDS Cluster 的

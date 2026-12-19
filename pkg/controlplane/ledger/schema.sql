@@ -1,13 +1,19 @@
 -- 1. Pricing rules (control-plane authoritative, integer micros per 1K tokens; never float)
 CREATE TABLE IF NOT EXISTS pricing_rules (
-    pricing_version       TEXT   NOT NULL,
-    provider              TEXT   NOT NULL,
-    upstream_model        TEXT   NOT NULL,
-    currency              TEXT   NOT NULL,
-    input_micros_per_1k   BIGINT NOT NULL CHECK (input_micros_per_1k >= 0),
-    output_micros_per_1k  BIGINT NOT NULL CHECK (output_micros_per_1k >= 0),
+    pricing_version              TEXT   NOT NULL,
+    provider                     TEXT   NOT NULL,
+    upstream_model               TEXT   NOT NULL,
+    currency                     TEXT   NOT NULL,
+    input_micros_per_1k          BIGINT NOT NULL CHECK (input_micros_per_1k >= 0),
+    output_micros_per_1k         BIGINT NOT NULL CHECK (output_micros_per_1k >= 0),
+    cached_input_micros_per_1k   BIGINT NOT NULL DEFAULT 0 CHECK (cached_input_micros_per_1k >= 0),
+    cache_creation_micros_per_1k BIGINT NOT NULL DEFAULT 0 CHECK (cache_creation_micros_per_1k >= 0),
+    reasoning_micros_per_1k      BIGINT NOT NULL DEFAULT 0 CHECK (reasoning_micros_per_1k >= 0),
     PRIMARY KEY (pricing_version, provider, upstream_model)
 );
+ALTER TABLE pricing_rules ADD COLUMN IF NOT EXISTS cached_input_micros_per_1k BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE pricing_rules ADD COLUMN IF NOT EXISTS cache_creation_micros_per_1k BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE pricing_rules ADD COLUMN IF NOT EXISTS reasoning_micros_per_1k BIGINT NOT NULL DEFAULT 0;
 
 -- 2. Usage audit reports (correlated with Billing via request_uuid; out-of-order safe)
 CREATE TABLE IF NOT EXISTS usage_reports (
@@ -33,10 +39,21 @@ CREATE TABLE IF NOT EXISTS usage_reports (
     config_generation   TEXT        NOT NULL,
     pricing_version     TEXT        NOT NULL,
     attempts_json       JSONB       NOT NULL,
-    streamed            BOOLEAN     NOT NULL DEFAULT FALSE,
-    received_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    streamed              BOOLEAN     NOT NULL DEFAULT FALSE,
+    ttft_ms               BIGINT      NOT NULL DEFAULT 0,
+    tpot_ms               BIGINT      NOT NULL DEFAULT 0,
+    cached_input_tokens   BIGINT      NOT NULL DEFAULT 0,
+    cache_creation_tokens BIGINT      NOT NULL DEFAULT 0,
+    reasoning_tokens      BIGINT      NOT NULL DEFAULT 0,
+    received_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS ttft_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS tpot_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS cached_input_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS cache_creation_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS reasoning_tokens BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_usage_reports_request_uuid ON usage_reports (request_uuid);
+CREATE INDEX IF NOT EXISTS idx_usage_reports_team_time ON usage_reports (team_id, occurred_at DESC);
 
 -- 3. Raw billing events (event_id unique idempotency constraint)
 CREATE TABLE IF NOT EXISTS billing_events (

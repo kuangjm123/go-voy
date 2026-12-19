@@ -430,6 +430,10 @@ const (
 	ApiStyle_API_STYLE_OPENAI_RESPONSES ApiStyle = 2
 	// Anthropic Messages API。adapter 在 v1 之后提供。
 	ApiStyle_API_STYLE_ANTHROPIC_MESSAGES ApiStyle = 3
+	// Google Gemini generateContent / streamGenerateContent API。
+	ApiStyle_API_STYLE_GEMINI ApiStyle = 4
+	// Ollama /api/chat 原生协议。
+	ApiStyle_API_STYLE_OLLAMA ApiStyle = 5
 )
 
 // Enum value maps for ApiStyle.
@@ -439,12 +443,16 @@ var (
 		1: "API_STYLE_OPENAI_CHAT_COMPLETIONS",
 		2: "API_STYLE_OPENAI_RESPONSES",
 		3: "API_STYLE_ANTHROPIC_MESSAGES",
+		4: "API_STYLE_GEMINI",
+		5: "API_STYLE_OLLAMA",
 	}
 	ApiStyle_value = map[string]int32{
 		"API_STYLE_UNSPECIFIED":             0,
 		"API_STYLE_OPENAI_CHAT_COMPLETIONS": 1,
 		"API_STYLE_OPENAI_RESPONSES":        2,
 		"API_STYLE_ANTHROPIC_MESSAGES":      3,
+		"API_STYLE_GEMINI":                  4,
+		"API_STYLE_OLLAMA":                  5,
 	}
 )
 
@@ -2119,12 +2127,14 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\x1cCOOLDOWN_PROVIDER_CREDENTIAL\x10\x01\x12\x15\n" +
 	"\x11COOLDOWN_PROVIDER\x10\x02\x12\x17\n" +
 	"\x13COOLDOWN_CREDENTIAL\x10\x03\x12\x12\n" +
-	"\x0eCOOLDOWN_MODEL\x10\x04*\x8e\x01\n" +
+	"\x0eCOOLDOWN_MODEL\x10\x04*\xba\x01\n" +
 	"\bApiStyle\x12\x19\n" +
 	"\x15API_STYLE_UNSPECIFIED\x10\x00\x12%\n" +
 	"!API_STYLE_OPENAI_CHAT_COMPLETIONS\x10\x01\x12\x1e\n" +
 	"\x1aAPI_STYLE_OPENAI_RESPONSES\x10\x02\x12 \n" +
-	"\x1cAPI_STYLE_ANTHROPIC_MESSAGES\x10\x03B\x1bZ\x19go-voy/api/aigw/v1;aigwv1b\x06proto3"
+	"\x1cAPI_STYLE_ANTHROPIC_MESSAGES\x10\x03\x12\x14\n" +
+	"\x10API_STYLE_GEMINI\x10\x04\x12\x14\n" +
+	"\x10API_STYLE_OLLAMA\x10\x05B\x1bZ\x19go-voy/api/aigw/v1;aigwv1b\x06proto3"
 
 var (
 	file_aigw_v1_config_proto_rawDescOnce sync.Once

@@ -175,7 +175,17 @@ func (h *HCM) handleRequest(req *voyhttp.Request) bool {
 		return keepAlive && !h.closed
 	}
 
-	filters := h.chain.NewFilters()
+	var filters []voyhttp.StreamFilter
+	if h.cfg.DynamicPipeline != nil {
+		host := req.Headers.Get("host")
+		if host == "" {
+			host = req.Headers.Get(":authority")
+		}
+		facs := h.cfg.DynamicPipeline.ResolveFactories(host, "", h.chain.Factories())
+		filters = voyhttp.NewFilterChain(facs).NewFilters()
+	} else {
+		filters = h.chain.NewFilters()
+	}
 	defer voyhttp.DestroyFilters(filters)
 
 	parentCtx := h.callbacks.Context()

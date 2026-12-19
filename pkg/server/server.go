@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	nethttp "net/http"
 	"sync/atomic"
 	"time"
 
@@ -94,6 +95,9 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 	s.runtime = rt
 	s.clusters = upstream.NewManager(s.registry.Scope("")) //scope是隔离域，前缀为空说明是根隔离域
 	s.clusters.SetSecretStore(s.runtime.Secrets)
+	if s.runtime.Security != nil && s.runtime.Security.BaseURL.BlockPrivateIPs {
+		s.clusters.SetBlockPrivateIPs(true)
+	}
 	for i, clusterCfg := range cfg.StaticResources.Clusters {
 		if err := s.clusters.AddStatic(clusterCfg); err != nil {
 			s.clusters.Close()
@@ -133,14 +137,26 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 
 	if cfg.Istio.ADS != nil {
 		mod, err := istio.New(istio.Options{
-			Node:              cfg.Node,
-			ADS:               cfg.Istio.ADS,
-			Clusters:          s.clusters,
-			RouteHandles:      routeHandles,
-			Secrets:           s.runtime.Secrets,
-			AIGW:              s.runtime.Snapshots,
-			Security:          s.runtime.Security,
-			ListenerSecrets:   listenerSecrets,
+			Node:            cfg.Node,
+			ADS:             cfg.Istio.ADS,
+			Clusters:        s.clusters,
+			RouteHandles:    routeHandles,
+			Secrets:         s.runtime.Secrets,
+			AIGW:            s.runtime.Snapshots,
+			Security:        s.runtime.Security,
+			ListenerSecrets: listenerSecrets,
+			OnListeners: func(listeners []config.Listener) error {
+				for _, lc := range listeners {
+					rc, err := buildListenerConfig(lc, s.clusters, s.registry, s.runtime, true, routeHandles)
+					if err != nil {
+						return err
+					}
+					if err := s.listeners.AddOrUpdate(rc); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
 			EnableM3Resources: cfg.AIGateway != nil,
 			Registry:          s.registry,
 			DialOptions:       o.adsDialOptions,
@@ -158,6 +174,7 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 		Address:    cfg.Admin.Address,
 		Ready:      s.ready,
 		Stats:      func() any { return s.registry.Snapshot() },
+		Prometheus: func(w nethttp.ResponseWriter) { s.registry.WritePrometheus(w) },
 		Clusters:   func() any { return s.clusters.Snapshot() },
 		Listeners:  func() any { return s.listeners.Snapshot() },
 		ConfigDump: s.configDump,
@@ -174,6 +191,9 @@ func (s *Server) Start() error {
 	if err := s.admin.Start(); err != nil { //启动admin服务器
 		s.listeners.Close()
 		s.clusters.Close()
+		if s.runtime != nil {
+			_ = s.runtime.Close(context.Background())
+		}
 		return err
 	}
 	if s.istio != nil {
@@ -298,6 +318,14 @@ func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *st
 	}
 	for _, chainCfg := range cfg.FilterChains {
 		chain := listener.FilterChainConfig{Name: chainCfg.Name}
+		if chainCfg.Match != nil {
+			chain.Match = &listener.FilterChainMatch{
+				DestinationPort:      chainCfg.Match.DestinationPort,
+				ServerNames:          append([]string(nil), chainCfg.Match.ServerNames...),
+				TransportProtocol:    chainCfg.Match.TransportProtocol,
+				ApplicationProtocols: append([]string(nil), chainCfg.Match.ApplicationProtocols...),
+			}
+		}
 		for _, filterCfg := range chainCfg.Filters {
 			if filterCfg.Name == "envoy.filters.network.http_connection_manager" {
 				hcmCfg, factories, sinks, err := buildHCMDeps(filterCfg, cm, registry, rt, hasADS, routeHandles)
@@ -305,7 +333,7 @@ func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *st
 					return listener.ListenerConfig{}, fmt.Errorf("filter_chain %q: %w", chainCfg.Name, err)
 				}
 				chain.Filters = append(chain.Filters, hcm.New(hcmCfg, factories, sinks, registry))
-				if out.TLS != nil && out.H2Handler == nil {
+				if out.TLS != nil {
 					h2Srv, err := h2.New(h2.Config{
 						StatPrefix:        hcmCfg.StatPrefix,
 						ServerName:        hcmCfg.ServerName,
@@ -322,9 +350,34 @@ func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *st
 					if err != nil {
 						return listener.ListenerConfig{}, fmt.Errorf("filter_chain %q h2: %w", chainCfg.Name, err)
 					}
-					out.H2Handler = h2Srv.ServeConn
-					out.H2Drain = h2Srv.Shutdown
-					out.H2Close = h2Srv.Close
+					chain.H2Handler = h2Srv.ServeConn
+					if out.H2Handler == nil {
+						out.H2Handler = h2Srv.ServeConn
+					}
+					prevDrain := out.H2Drain
+					out.H2Drain = func(ctx context.Context) error {
+						var e1, e2 error
+						if prevDrain != nil {
+							e1 = prevDrain(ctx)
+						}
+						e2 = h2Srv.Shutdown(ctx)
+						if e1 != nil {
+							return e1
+						}
+						return e2
+					}
+					prevClose := out.H2Close
+					out.H2Close = func() error {
+						var e1, e2 error
+						if prevClose != nil {
+							e1 = prevClose()
+						}
+						e2 = h2Srv.Close()
+						if e1 != nil {
+							return e1
+						}
+						return e2
+					}
 				}
 				continue
 			}
@@ -339,14 +392,8 @@ func buildListenerConfig(cfg config.Listener, cm *upstream.Manager, registry *st
 	return out, nil
 }
 
-func buildNetworkFilter(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, rt *GatewayRuntime, hasADS bool, routeHandles map[string]*router.ProviderHandle) (network.FilterFactory, error) {
+func buildNetworkFilter(cfg config.FilterConfig, cm *upstream.Manager, registry *stats.Registry, _ *GatewayRuntime, _ bool, _ map[string]*router.ProviderHandle) (network.FilterFactory, error) {
 	switch cfg.Name {
-	case "envoy.filters.network.http_connection_manager":
-		hcmCfg, factories, sinks, err := buildHCMDeps(cfg, cm, registry, rt, hasADS, routeHandles)
-		if err != nil {
-			return nil, err
-		}
-		return hcm.New(hcmCfg, factories, sinks, registry), nil
 	case "envoy.filters.network.tcp_proxy":
 		var proxyCfg qfilter.Config
 		if err := cfg.Decode(&proxyCfg); err != nil {
@@ -409,6 +456,10 @@ func buildHCMDeps(cfg config.FilterConfig, cm *upstream.Manager, registry *stats
 	for _, filterCfg := range hcmCfg.HTTPFilters {
 		switch filterCfg.Name {
 		case aigwfilter.FilterName:
+			requireAuth := false
+			if rt.Security != nil && rt.Security.RequireAuth {
+				requireAuth = true
+			}
 			factories = append(factories, aigwfilter.NewFactory(aigwfilter.Dependencies{
 				NodeID:          rt.NodeID,
 				RouteHandle:     handle,
@@ -421,6 +472,10 @@ func buildHCMDeps(cfg config.FilterConfig, cm *upstream.Manager, registry *stats
 				BillingReporter: rt.Billing,
 				Metrics:         rt.Metrics,
 				Security:        rt.Security,
+				Guardrails:      rt.Guardrails,
+				Cache:           rt.Cache,
+				Adaptive:        rt.Adaptive,
+				RequireAuth:     requireAuth,
 			}))
 		case "envoy.filters.http.router":
 			hasRouter = true

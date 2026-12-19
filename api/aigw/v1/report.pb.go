@@ -391,7 +391,14 @@ type UsageReport struct {
 	Attempts []*AttemptReport `protobuf:"bytes,20,rep,name=attempts,proto3" json:"attempts,omitempty"`
 	// 已有任何响应字节流式发给客户端时为 true。流式请求的结算之后不能再
 	// 上游重试。
-	Streamed      bool `protobuf:"varint,21,opt,name=streamed,proto3" json:"streamed,omitempty"`
+	Streamed bool `protobuf:"varint,21,opt,name=streamed,proto3" json:"streamed,omitempty"`
+	// 精细化 Token 拆分（支持 Prompt Cache 与深度思考模型精准计费）。
+	CachedInputTokens   uint64 `protobuf:"varint,22,opt,name=cached_input_tokens,json=cachedInputTokens,proto3" json:"cached_input_tokens,omitempty"`
+	CacheCreationTokens uint64 `protobuf:"varint,23,opt,name=cache_creation_tokens,json=cacheCreationTokens,proto3" json:"cache_creation_tokens,omitempty"`
+	ReasoningTokens     uint64 `protobuf:"varint,24,opt,name=reasoning_tokens,json=reasoningTokens,proto3" json:"reasoning_tokens,omitempty"`
+	// 首个内容 Token 延迟（TTFT）与平均每输出 Token 延迟（TPOT）。
+	Ttft          *durationpb.Duration `protobuf:"bytes,25,opt,name=ttft,proto3" json:"ttft,omitempty"`
+	Tpot          *durationpb.Duration `protobuf:"bytes,26,opt,name=tpot,proto3" json:"tpot,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -573,6 +580,41 @@ func (x *UsageReport) GetStreamed() bool {
 	return false
 }
 
+func (x *UsageReport) GetCachedInputTokens() uint64 {
+	if x != nil {
+		return x.CachedInputTokens
+	}
+	return 0
+}
+
+func (x *UsageReport) GetCacheCreationTokens() uint64 {
+	if x != nil {
+		return x.CacheCreationTokens
+	}
+	return 0
+}
+
+func (x *UsageReport) GetReasoningTokens() uint64 {
+	if x != nil {
+		return x.ReasoningTokens
+	}
+	return 0
+}
+
+func (x *UsageReport) GetTtft() *durationpb.Duration {
+	if x != nil {
+		return x.Ttft
+	}
+	return nil
+}
+
+func (x *UsageReport) GetTpot() *durationpb.Duration {
+	if x != nil {
+		return x.Tpot
+	}
+	return nil
+}
+
 // BillingEvent 驱动控制面侧的预留状态机。一个下游请求恰好产生一个
 // RESERVE，以及 SETTLE / RELEASE / UNKNOWN 三者之一（之后控制面可能再补
 // EXPIRE / ADJUST）。该请求的所有 attempt 共用同一个 reservation_id。
@@ -614,9 +656,15 @@ type BillingEvent struct {
 	Reason           string `protobuf:"bytes,18,opt,name=reason,proto3" json:"reason,omitempty"`
 	ConfigGeneration string `protobuf:"bytes,19,opt,name=config_generation,json=configGeneration,proto3" json:"config_generation,omitempty"`
 	// 控制面产生的 EXPIRE / ADJUST 事件此字段为空。
-	NodeId        string `protobuf:"bytes,20,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	NodeId string `protobuf:"bytes,20,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	// 实际发往上游的模型名（用于按 (pricing_version, provider, upstream_model) 精确计费）。
+	UpstreamModel string `protobuf:"bytes,21,opt,name=upstream_model,json=upstreamModel,proto3" json:"upstream_model,omitempty"`
+	// 精细化 Token 拆分（Prompt Cache 读/写与深度思考 Token）。
+	CachedInputTokens   uint64 `protobuf:"varint,22,opt,name=cached_input_tokens,json=cachedInputTokens,proto3" json:"cached_input_tokens,omitempty"`
+	CacheCreationTokens uint64 `protobuf:"varint,23,opt,name=cache_creation_tokens,json=cacheCreationTokens,proto3" json:"cache_creation_tokens,omitempty"`
+	ReasoningTokens     uint64 `protobuf:"varint,24,opt,name=reasoning_tokens,json=reasoningTokens,proto3" json:"reasoning_tokens,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *BillingEvent) Reset() {
@@ -787,6 +835,34 @@ func (x *BillingEvent) GetNodeId() string {
 		return x.NodeId
 	}
 	return ""
+}
+
+func (x *BillingEvent) GetUpstreamModel() string {
+	if x != nil {
+		return x.UpstreamModel
+	}
+	return ""
+}
+
+func (x *BillingEvent) GetCachedInputTokens() uint64 {
+	if x != nil {
+		return x.CachedInputTokens
+	}
+	return 0
+}
+
+func (x *BillingEvent) GetCacheCreationTokens() uint64 {
+	if x != nil {
+		return x.CacheCreationTokens
+	}
+	return 0
+}
+
+func (x *BillingEvent) GetReasoningTokens() uint64 {
+	if x != nil {
+		return x.ReasoningTokens
+	}
+	return 0
 }
 
 type UsageBatch struct {
@@ -1015,7 +1091,7 @@ const file_aigw_v1_report_proto_rawDesc = "" +
 	"\rprompt_tokens\x18\b \x01(\x04R\fpromptTokens\x12+\n" +
 	"\x11completion_tokens\x18\t \x01(\x04R\x10completionTokens\x12\x1a\n" +
 	"\bbillable\x18\n" +
-	" \x01(\bR\bbillable\"\x89\a\n" +
+	" \x01(\bR\bbillable\"\xf6\b\n" +
 	"\vUsageReport\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12!\n" +
 	"\frequest_uuid\x18\x02 \x01(\tR\vrequestUuid\x12\x1d\n" +
@@ -1040,7 +1116,12 @@ const file_aigw_v1_report_proto_rawDesc = "" +
 	"\x11config_generation\x18\x12 \x01(\tR\x10configGeneration\x12'\n" +
 	"\x0fpricing_version\x18\x13 \x01(\tR\x0epricingVersion\x128\n" +
 	"\battempts\x18\x14 \x03(\v2\x1c.govoy.aigw.v1.AttemptReportR\battempts\x12\x1a\n" +
-	"\bstreamed\x18\x15 \x01(\bR\bstreamed\"\xbe\a\n" +
+	"\bstreamed\x18\x15 \x01(\bR\bstreamed\x12.\n" +
+	"\x13cached_input_tokens\x18\x16 \x01(\x04R\x11cachedInputTokens\x122\n" +
+	"\x15cache_creation_tokens\x18\x17 \x01(\x04R\x13cacheCreationTokens\x12)\n" +
+	"\x10reasoning_tokens\x18\x18 \x01(\x04R\x0freasoningTokens\x12-\n" +
+	"\x04ttft\x18\x19 \x01(\v2\x19.google.protobuf.DurationR\x04ttft\x12-\n" +
+	"\x04tpot\x18\x1a \x01(\v2\x19.google.protobuf.DurationR\x04tpot\"\xf4\b\n" +
 	"\fBillingEvent\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12!\n" +
 	"\frequest_uuid\x18\x02 \x01(\tR\vrequestUuid\x12\x1d\n" +
@@ -1065,7 +1146,11 @@ const file_aigw_v1_report_proto_rawDesc = "" +
 	"\battempts\x18\x11 \x03(\v2\x1c.govoy.aigw.v1.AttemptReportR\battempts\x12\x16\n" +
 	"\x06reason\x18\x12 \x01(\tR\x06reason\x12+\n" +
 	"\x11config_generation\x18\x13 \x01(\tR\x10configGeneration\x12\x17\n" +
-	"\anode_id\x18\x14 \x01(\tR\x06nodeIdB\x1a\n" +
+	"\anode_id\x18\x14 \x01(\tR\x06nodeId\x12%\n" +
+	"\x0eupstream_model\x18\x15 \x01(\tR\rupstreamModel\x12.\n" +
+	"\x13cached_input_tokens\x18\x16 \x01(\x04R\x11cachedInputTokens\x122\n" +
+	"\x15cache_creation_tokens\x18\x17 \x01(\x04R\x13cacheCreationTokens\x12)\n" +
+	"\x10reasoning_tokens\x18\x18 \x01(\x04R\x0freasoningTokensB\x1a\n" +
 	"\x18_estimated_amount_microsB\x17\n" +
 	"\x15_actual_amount_micros\"B\n" +
 	"\n" +
@@ -1134,23 +1219,25 @@ var file_aigw_v1_report_proto_depIdxs = []int32{
 	2,  // 4: govoy.aigw.v1.UsageReport.identity:type_name -> govoy.aigw.v1.RequestIdentity
 	0,  // 5: govoy.aigw.v1.UsageReport.token_usage_source:type_name -> govoy.aigw.v1.TokenUsageSource
 	3,  // 6: govoy.aigw.v1.UsageReport.attempts:type_name -> govoy.aigw.v1.AttemptReport
-	11, // 7: govoy.aigw.v1.BillingEvent.occurred_at:type_name -> google.protobuf.Timestamp
-	2,  // 8: govoy.aigw.v1.BillingEvent.identity:type_name -> govoy.aigw.v1.RequestIdentity
-	1,  // 9: govoy.aigw.v1.BillingEvent.event_type:type_name -> govoy.aigw.v1.BillingEventType
-	0,  // 10: govoy.aigw.v1.BillingEvent.token_usage_source:type_name -> govoy.aigw.v1.TokenUsageSource
-	3,  // 11: govoy.aigw.v1.BillingEvent.attempts:type_name -> govoy.aigw.v1.AttemptReport
-	4,  // 12: govoy.aigw.v1.UsageBatch.reports:type_name -> govoy.aigw.v1.UsageReport
-	5,  // 13: govoy.aigw.v1.BillingBatch.events:type_name -> govoy.aigw.v1.BillingEvent
-	8,  // 14: govoy.aigw.v1.Ack.rejected:type_name -> govoy.aigw.v1.Rejection
-	6,  // 15: govoy.aigw.v1.UsageIngest.Report:input_type -> govoy.aigw.v1.UsageBatch
-	7,  // 16: govoy.aigw.v1.BillingIngest.Publish:input_type -> govoy.aigw.v1.BillingBatch
-	9,  // 17: govoy.aigw.v1.UsageIngest.Report:output_type -> govoy.aigw.v1.Ack
-	9,  // 18: govoy.aigw.v1.BillingIngest.Publish:output_type -> govoy.aigw.v1.Ack
-	17, // [17:19] is the sub-list for method output_type
-	15, // [15:17] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	10, // 7: govoy.aigw.v1.UsageReport.ttft:type_name -> google.protobuf.Duration
+	10, // 8: govoy.aigw.v1.UsageReport.tpot:type_name -> google.protobuf.Duration
+	11, // 9: govoy.aigw.v1.BillingEvent.occurred_at:type_name -> google.protobuf.Timestamp
+	2,  // 10: govoy.aigw.v1.BillingEvent.identity:type_name -> govoy.aigw.v1.RequestIdentity
+	1,  // 11: govoy.aigw.v1.BillingEvent.event_type:type_name -> govoy.aigw.v1.BillingEventType
+	0,  // 12: govoy.aigw.v1.BillingEvent.token_usage_source:type_name -> govoy.aigw.v1.TokenUsageSource
+	3,  // 13: govoy.aigw.v1.BillingEvent.attempts:type_name -> govoy.aigw.v1.AttemptReport
+	4,  // 14: govoy.aigw.v1.UsageBatch.reports:type_name -> govoy.aigw.v1.UsageReport
+	5,  // 15: govoy.aigw.v1.BillingBatch.events:type_name -> govoy.aigw.v1.BillingEvent
+	8,  // 16: govoy.aigw.v1.Ack.rejected:type_name -> govoy.aigw.v1.Rejection
+	6,  // 17: govoy.aigw.v1.UsageIngest.Report:input_type -> govoy.aigw.v1.UsageBatch
+	7,  // 18: govoy.aigw.v1.BillingIngest.Publish:input_type -> govoy.aigw.v1.BillingBatch
+	9,  // 19: govoy.aigw.v1.UsageIngest.Report:output_type -> govoy.aigw.v1.Ack
+	9,  // 20: govoy.aigw.v1.BillingIngest.Publish:output_type -> govoy.aigw.v1.Ack
+	19, // [19:21] is the sub-list for method output_type
+	17, // [17:19] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_aigw_v1_report_proto_init() }

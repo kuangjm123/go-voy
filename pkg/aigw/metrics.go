@@ -17,6 +17,8 @@ type Metrics struct {
 	QuotaRejected     *stats.Counter
 	QuotaSoftLimit    *stats.Counter
 	UpstreamTTFB      *stats.Histogram
+	UpstreamTTFT      *stats.Histogram
+	UpstreamTPOT      *stats.Histogram
 	StreamActive      *stats.Gauge
 	StreamCancelTotal *stats.Counter
 }
@@ -33,6 +35,8 @@ func NewMetrics(registry *stats.Registry) *Metrics {
 		QuotaRejected:     scope.Counter("quota_rejected_total"),
 		QuotaSoftLimit:    scope.Counter("quota_soft_limit_total"),
 		UpstreamTTFB:      scope.Histogram("upstream_ttfb"),
+		UpstreamTTFT:      scope.Histogram("gen_ai_server_time_to_first_token_ms"),
+		UpstreamTPOT:      scope.Histogram("gen_ai_server_time_per_output_token_ms"),
 		StreamActive:      scope.Gauge("stream_active"),
 		StreamCancelTotal: scope.Counter("stream_cancel_total"),
 	}
@@ -44,6 +48,22 @@ func (m *Metrics) ObserveTTFB(d time.Duration) {
 		return
 	}
 	m.UpstreamTTFB.Observe(float64(d.Microseconds()) / 1000.0)
+}
+
+// ObserveTTFT records time-to-first-content-token in milliseconds.
+func (m *Metrics) ObserveTTFT(d time.Duration) {
+	if m == nil || m.UpstreamTTFT == nil || d <= 0 {
+		return
+	}
+	m.UpstreamTTFT.Observe(float64(d.Microseconds()) / 1000.0)
+}
+
+// ObserveTPOT records time-per-output-token in milliseconds.
+func (m *Metrics) ObserveTPOT(d time.Duration) {
+	if m == nil || m.UpstreamTPOT == nil || d <= 0 {
+		return
+	}
+	m.UpstreamTPOT.Observe(float64(d.Microseconds()) / 1000.0)
 }
 
 // RecordStreamCancel increments aigw.stream_cancel_total.

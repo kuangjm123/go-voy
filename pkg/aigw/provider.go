@@ -2,8 +2,8 @@ package aigw
 
 import (
 	"math/rand/v2"
+	"sort"
 	"sync"
-	"sync/atomic"
 
 	"go-voy/pkg/config"
 )
@@ -69,28 +69,51 @@ func TargetSupportsModel(target ProviderTarget, requestedModel string) bool {
 	return false
 }
 
-// PoolSelector orders enabled, model-compatible, non-cooling targets for a pool.
+// PoolSelector orders enabled, model-compatible, non-cooling targets for a pool
+// using Smooth Weighted Round-Robin (SWRR) or Weighted Random selection.
 type PoolSelector struct {
-	mu sync.Mutex
-	rr map[string]*atomic.Uint64
+	mu       sync.RWMutex
+	swrr     map[string]*swrrState
+	adaptive *AdaptiveTracker
+}
+
+// SetAdaptiveTracker attaches an EWMA AdaptiveTracker used by SelectionAdaptiveEWMA pools.
+func (s *PoolSelector) SetAdaptiveTracker(t *AdaptiveTracker) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.adaptive = t
+	s.mu.Unlock()
+}
+
+type swrrState struct {
+	mu      sync.Mutex
+	current map[string]int64
 }
 
 // NewPoolSelector creates a PoolSelector.
 func NewPoolSelector() *PoolSelector {
 	return &PoolSelector{
-		rr: make(map[string]*atomic.Uint64),
+		swrr: make(map[string]*swrrState),
 	}
 }
 
-func (s *PoolSelector) counterFor(poolName string) *atomic.Uint64 {
+func (s *PoolSelector) stateFor(poolName string) *swrrState {
+	s.mu.RLock()
+	st, ok := s.swrr[poolName]
+	s.mu.RUnlock()
+	if ok {
+		return st
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, ok := s.rr[poolName]
-	if !ok {
-		c = &atomic.Uint64{}
-		s.rr[poolName] = c
+	if st, ok = s.swrr[poolName]; ok {
+		return st
 	}
-	return c
+	st = &swrrState{current: make(map[string]int64)}
+	s.swrr[poolName] = st
+	return st
 }
 
 // OrderTargets returns eligible targets in selection order (primary first,
@@ -126,48 +149,96 @@ func (s *PoolSelector) OrderTargets(
 		active = append(active, t)
 	}
 	if len(active) == 0 {
-		return nil
+		if len(cooling) == 0 {
+			return nil
+		}
+		return s.orderWeighted(pool.Name, pool.Selection, requestedModel, cooling)
 	}
-	ordered := s.orderWeighted(pool.Name, pool.Selection, active)
-	if len(cooling) > 0 {
-		_ = cooling
-	}
-	return ordered
+	return s.orderWeighted(pool.Name, pool.Selection, requestedModel, active)
 }
 
-func (s *PoolSelector) orderWeighted(poolName string, policy TargetSelectionPolicy, targets []ProviderTarget) []ProviderTarget {
+func (s *PoolSelector) orderWeighted(poolName string, policy TargetSelectionPolicy, requestedModel string, targets []ProviderTarget) []ProviderTarget {
 	if len(targets) <= 1 {
 		return append([]ProviderTarget(nil), targets...)
 	}
-	totalWeight := uint64(0)
-	for _, t := range targets {
-		w := uint64(t.Weight)
-		if w == 0 {
-			w = 1
+	if policy == SelectionAdaptiveEWMA {
+		s.mu.RLock()
+		tracker := s.adaptive
+		s.mu.RUnlock()
+		if tracker != nil {
+			type scored struct {
+				target ProviderTarget
+				score  float64
+				idx    int
+			}
+			items := make([]scored, len(targets))
+			for i, t := range targets {
+				sc, _ := tracker.Score(poolName, t.Name, requestedModel)
+				items[i] = scored{target: t, score: sc, idx: i}
+			}
+			sort.SliceStable(items, func(i, j int) bool {
+				if items[i].score != items[j].score {
+					return items[i].score < items[j].score
+				}
+				if items[i].target.Weight != items[j].target.Weight {
+					return items[i].target.Weight > items[j].target.Weight
+				}
+				return items[i].idx < items[j].idx
+			})
+			out := make([]ProviderTarget, len(items))
+			for i, it := range items {
+				out[i] = it.target
+			}
+			return out
 		}
-		totalWeight += w
 	}
-
-	var pick uint64
-	if policy == SelectionWeightedRandom {
-		pick = rand.Uint64N(totalWeight)
-	} else {
-		idx := s.counterFor(poolName).Add(1) - 1
-		pick = idx % totalWeight
-	}
-
 	firstIdx := 0
-	var acc uint64
-	for i, t := range targets {
-		w := uint64(t.Weight)
-		if w == 0 {
-			w = 1
+	if policy == SelectionWeightedRandom {
+		totalWeight := uint64(0)
+		for _, t := range targets {
+			w := uint64(t.Weight)
+			if w == 0 {
+				w = 1
+			}
+			totalWeight += w
 		}
-		acc += w
-		if pick < acc {
-			firstIdx = i
-			break
+		pick := rand.Uint64N(totalWeight)
+		var acc uint64
+		for i, t := range targets {
+			w := uint64(t.Weight)
+			if w == 0 {
+				w = 1
+			}
+			acc += w
+			if pick < acc {
+				firstIdx = i
+				break
+			}
 		}
+	} else {
+		// Smooth Weighted Round-Robin (Nginx algorithm) avoids sending
+		// contiguous bursts to the highest-weighted target.
+		st := s.stateFor(poolName)
+		st.mu.Lock()
+		var totalWeight int64
+		bestIdx := 0
+		var bestCur int64
+		for i, t := range targets {
+			w := int64(t.Weight)
+			if w <= 0 {
+				w = 1
+			}
+			totalWeight += w
+			cur := st.current[t.Name] + w
+			st.current[t.Name] = cur
+			if i == 0 || cur > bestCur {
+				bestCur = cur
+				bestIdx = i
+			}
+		}
+		st.current[targets[bestIdx].Name] -= totalWeight
+		st.mu.Unlock()
+		firstIdx = bestIdx
 	}
 
 	out := make([]ProviderTarget, 0, len(targets))

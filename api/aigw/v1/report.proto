@@ -178,6 +178,15 @@ message UsageReport {
   // 已有任何响应字节流式发给客户端时为 true。流式请求的结算之后不能再
   // 上游重试。
   bool streamed = 21;
+
+  // 精细化 Token 拆分（支持 Prompt Cache 与深度思考模型精准计费）。
+  uint64 cached_input_tokens = 22;
+  uint64 cache_creation_tokens = 23;
+  uint64 reasoning_tokens = 24;
+
+  // 首个内容 Token 延迟（TTFT）与平均每输出 Token 延迟（TPOT）。
+  google.protobuf.Duration ttft = 25;
+  google.protobuf.Duration tpot = 26;
 }
 
 // BillingEvent 驱动控制面侧的预留状态机。一个下游请求恰好产生一个
@@ -238,6 +247,14 @@ message BillingEvent {
 
   // 控制面产生的 EXPIRE / ADJUST 事件此字段为空。
   string node_id = 20;
+
+  // 实际发往上游的模型名（用于按 (pricing_version, provider, upstream_model) 精确计费）。
+  string upstream_model = 21;
+
+  // 精细化 Token 拆分（Prompt Cache 读/写与深度思考 Token）。
+  uint64 cached_input_tokens = 22;
+  uint64 cache_creation_tokens = 23;
+  uint64 reasoning_tokens = 24;
 }
 
 message UsageBatch {

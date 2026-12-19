@@ -39,6 +39,7 @@ type Options struct {
 	AIGW              *aigw.SnapshotStore
 	Security          *aigw.SecurityPolicy
 	ListenerSecrets   []coordinator.ListenerSecretRef
+	OnListeners       func([]config.Listener) error
 	EnableM3Resources bool
 	Registry          *stats.Registry
 	DialOptions       []grpc.DialOption
@@ -173,6 +174,7 @@ func New(opts Options) (*Module, error) {
 		AIGW:            opts.AIGW,
 		Security:        opts.Security,
 		ListenerSecrets: opts.ListenerSecrets,
+		OnListeners:     opts.OnListeners,
 	})
 	client, err := ads.New(ads.Config{
 		Node: &corev3.Node{

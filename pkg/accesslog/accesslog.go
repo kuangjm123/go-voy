@@ -5,6 +5,7 @@ package accesslog
 import (
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -176,7 +177,12 @@ func operator(command string, info *streaminfo.StreamInfo, reqHeader, respHeader
 		return orDash(info.UpstreamCluster)
 	case "UPSTREAM_ATTEMPTS":
 		return strconv.Itoa(info.Attempts)
-	case "DOWNSTREAM_REMOTE_ADDRESS", "DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT":
+	case "DOWNSTREAM_REMOTE_ADDRESS":
+		return orDash(info.DownstreamRemote)
+	case "DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT":
+		if host, _, err := net.SplitHostPort(info.DownstreamRemote); err == nil {
+			return orDash(host)
+		}
 		return orDash(info.DownstreamRemote)
 	case "DOWNSTREAM_LOCAL_ADDRESS":
 		return orDash(info.DownstreamLocal)

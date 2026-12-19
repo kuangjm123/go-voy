@@ -13,6 +13,7 @@ import (
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	"google.golang.org/protobuf/proto"
@@ -58,6 +59,7 @@ type Options struct {
 	OnWarming       WarmingObserver
 	OnSecretNames   SecretNamesObserver
 	OnEndpointNames EndpointNamesObserver
+	OnListeners     func([]config.Listener) error
 }
 
 // Status is the admin-facing view of coordinator state.
@@ -83,9 +85,11 @@ type Coordinator struct {
 	onWarming       WarmingObserver
 	onSecretNames   SecretNamesObserver
 	onEndpointNames EndpointNamesObserver
+	onListeners     func([]config.Listener) error
 
 	mu               sync.RWMutex
 	activeGeneration uint64
+	ldsVersion       string
 	cdsVersion       string
 	edsVersion       string
 	rdsVersion       string
@@ -98,6 +102,7 @@ type Coordinator struct {
 	quotaVersion     string
 
 	stagedClusters       []string
+	stagedListeners      map[string]config.Listener
 	stagedClusterConfigs map[string]config.Cluster
 	stagedEndpoints      map[string]config.LoadAssignment
 	stagedRoutes         map[string]*config.RouteConfig
@@ -140,6 +145,8 @@ func NewWithOptions(opts Options) *Coordinator {
 		onWarming:            opts.OnWarming,
 		onSecretNames:        opts.OnSecretNames,
 		onEndpointNames:      opts.OnEndpointNames,
+		onListeners:          opts.OnListeners,
+		stagedListeners:      make(map[string]config.Listener),
 		stagedClusterConfigs: make(map[string]config.Cluster),
 		stagedEndpoints:      make(map[string]config.LoadAssignment),
 		stagedRoutes:         make(map[string]*config.RouteConfig),
@@ -158,6 +165,8 @@ func NewWithOptions(opts Options) *Coordinator {
 // Factory implements ads.MessageFactory for M1/M2 xDS resources.
 func Factory(typeURL xds.TypeURL) proto.Message {
 	switch typeURL {
+	case xds.ListenerType:
+		return &listenerv3.Listener{}
 	case xds.ClusterType:
 		return &clusterv3.Cluster{}
 	case xds.EndpointType:
@@ -215,6 +224,8 @@ func (c *Coordinator) SyncListenerSecrets() {
 // NACK and leaves active runtime configuration untouched.
 func (c *Coordinator) Apply(typeURL xds.TypeURL, version string, resources []ads.Resource) error {
 	switch typeURL {
+	case xds.ListenerType:
+		return c.applyLDS(version, resources)
 	case xds.ClusterType:
 		return c.applyCDS(version, resources)
 	case xds.EndpointType:
@@ -238,6 +249,65 @@ func (c *Coordinator) Apply(typeURL xds.TypeURL, version string, resources []ads
 	default:
 		return fmt.Errorf("coordinator: unsupported type %q", typeURL)
 	}
+}
+
+func (c *Coordinator) applyLDS(version string, resources []ads.Resource) error {
+	next := make(map[string]config.Listener, len(resources))
+	ordered := make([]config.Listener, 0, len(resources))
+	for _, res := range resources {
+		lCfg, err := decode.Listener(res.Message)
+		if err != nil {
+			c.recordError(xds.ListenerType, err.Error())
+			return err
+		}
+		lCfg.ApplyDefaults()
+		next[lCfg.Name] = lCfg
+		ordered = append(ordered, lCfg)
+	}
+
+	c.mu.Lock()
+	c.ldsVersion = version
+	c.stagedListeners = next
+	delete(c.lastErrors, xds.ListenerType)
+	onListeners := c.onListeners
+	// Warming check: if any listener references a TLS secret not yet in secret.Store, mark warming.
+	warmingReason := ""
+	if c.secrets != nil {
+		for _, l := range ordered {
+			if l.TLS != nil && l.TLS.ServerCertificateSecret != "" {
+				if !c.secrets.Has(l.TLS.ServerCertificateSecret, secret.KindTLSCertificate) {
+					warmingReason = fmt.Sprintf("waiting for secret %q", l.TLS.ServerCertificateSecret)
+					break
+				}
+			}
+		}
+	}
+	if warmingReason != "" {
+		c.warmingReasons[xds.ListenerType] = warmingReason
+		onWarm := c.onWarming
+		c.mu.Unlock()
+		if onWarm != nil {
+			onWarm(xds.ListenerType, true)
+		}
+		c.syncSecretNames()
+		return nil
+	}
+	delete(c.warmingReasons, xds.ListenerType)
+	c.activeGeneration++
+	onWarm := c.onWarming
+	c.mu.Unlock()
+
+	if onWarm != nil {
+		onWarm(xds.ListenerType, false)
+	}
+	if onListeners != nil && len(ordered) > 0 {
+		if err := onListeners(ordered); err != nil {
+			c.recordError(xds.ListenerType, err.Error())
+			return err
+		}
+	}
+	c.syncSecretNames()
+	return nil
 }
 
 func (c *Coordinator) applyCDS(version string, resources []ads.Resource) error {
@@ -832,6 +902,7 @@ func (c *Coordinator) reconcile(precompiled map[string]*router.Provider) {
 
 	obs := c.onWarming
 	warmingStates := map[xds.TypeURL]bool{
+		xds.SecretType:         len(c.warmingReasons[xds.SecretType]) > 0,
 		xds.ClusterType:        len(cdsProblems) > 0,
 		xds.EndpointType:       len(edsProblems) > 0,
 		xds.ProviderPoolType:   len(poolProblems) > 0,

@@ -30,14 +30,48 @@ func (p *PostgresStore) InitSchema(ctx context.Context) error {
 
 func (p *PostgresStore) UpsertPricingRule(ctx context.Context, rule PricingRule) error {
 	_, err := p.db.ExecContext(ctx, `
-		INSERT INTO pricing_rules (pricing_version, provider, upstream_model, currency, input_micros_per_1k, output_micros_per_1k)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO pricing_rules (
+			pricing_version, provider, upstream_model, currency,
+			input_micros_per_1k, output_micros_per_1k,
+			cached_input_micros_per_1k, cache_creation_micros_per_1k, reasoning_micros_per_1k
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (pricing_version, provider, upstream_model)
 		DO UPDATE SET currency = EXCLUDED.currency,
 		              input_micros_per_1k = EXCLUDED.input_micros_per_1k,
-		              output_micros_per_1k = EXCLUDED.output_micros_per_1k
-	`, rule.PricingVersion, rule.Provider, rule.UpstreamModel, rule.Currency, rule.InputMicrosPer1K, rule.OutputMicrosPer1K)
+		              output_micros_per_1k = EXCLUDED.output_micros_per_1k,
+		              cached_input_micros_per_1k = EXCLUDED.cached_input_micros_per_1k,
+		              cache_creation_micros_per_1k = EXCLUDED.cache_creation_micros_per_1k,
+		              reasoning_micros_per_1k = EXCLUDED.reasoning_micros_per_1k
+	`, rule.PricingVersion, rule.Provider, rule.UpstreamModel, rule.Currency,
+		rule.InputMicrosPer1K, rule.OutputMicrosPer1K,
+		rule.CachedInputMicrosPer1K, rule.CacheCreationMicrosPer1K, rule.ReasoningMicrosPer1K)
 	return err
+}
+
+func (p *PostgresStore) ListPricingRules(ctx context.Context) ([]PricingRule, error) {
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT pricing_version, provider, upstream_model, currency,
+		       input_micros_per_1k, output_micros_per_1k,
+		       cached_input_micros_per_1k, cache_creation_micros_per_1k, reasoning_micros_per_1k
+		FROM pricing_rules
+		ORDER BY pricing_version ASC, provider ASC, upstream_model ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PricingRule
+	for rows.Next() {
+		var r PricingRule
+		if err := rows.Scan(&r.PricingVersion, &r.Provider, &r.UpstreamModel, &r.Currency,
+			&r.InputMicrosPer1K, &r.OutputMicrosPer1K,
+			&r.CachedInputMicrosPer1K, &r.CacheCreationMicrosPer1K, &r.ReasoningMicrosPer1K); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func (p *PostgresStore) SaveUsageReport(ctx context.Context, report *aigwv1.UsageReport) (bool, error) {
@@ -55,27 +89,35 @@ func (p *PostgresStore) SaveUsageReport(ctx context.Context, report *aigwv1.Usag
 	if report.GetOccurredAt() != nil {
 		occurred = report.GetOccurredAt().AsTime().UTC()
 	}
-	var durMs, ttfbMs int64
+	var durMs, ttfbMs, ttftMs, tpotMs int64
 	if report.GetDuration() != nil {
 		durMs = report.GetDuration().AsDuration().Milliseconds()
 	}
 	if report.GetTtfb() != nil {
 		ttfbMs = report.GetTtfb().AsDuration().Milliseconds()
 	}
+	if report.GetTtft() != nil {
+		ttftMs = report.GetTtft().AsDuration().Milliseconds()
+	}
+	if report.GetTpot() != nil {
+		tpotMs = report.GetTpot().AsDuration().Milliseconds()
+	}
 	res, err := p.db.ExecContext(ctx, `
 		INSERT INTO usage_reports (
 			event_id, request_uuid, request_id, node_id, occurred_at, duration_ms, ttfb_ms,
 			team_id, member_id, virtual_key_id, requested_model, upstream_model, api_path,
 			response_code, failure_reason, token_usage_source, prompt_tokens, completion_tokens,
-			total_tokens, config_generation, pricing_version, attempts_json, streamed
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+			total_tokens, config_generation, pricing_version, attempts_json, streamed,
+			ttft_ms, tpot_ms, cached_input_tokens, cache_creation_tokens, reasoning_tokens
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
 		ON CONFLICT (event_id) DO NOTHING
 	`, report.GetEventId(), report.GetRequestUuid(), report.GetRequestId(), report.GetNodeId(),
 		occurred, durMs, ttfbMs, teamID, memberID, vkID,
 		report.GetRequestedModel(), report.GetUpstreamModel(), report.GetApiPath(),
 		int(report.GetResponseCode()), report.GetFailureReason(), report.GetTokenUsageSource().String(),
 		int64(report.GetPromptTokens()), int64(report.GetCompletionTokens()), int64(report.GetTotalTokens()),
-		report.GetConfigGeneration(), report.GetPricingVersion(), string(attemptsJSON), report.GetStreamed())
+		report.GetConfigGeneration(), report.GetPricingVersion(), string(attemptsJSON), report.GetStreamed(),
+		ttftMs, tpotMs, int64(report.GetCachedInputTokens()), int64(report.GetCacheCreationTokens()), int64(report.GetReasoningTokens()))
 	if err != nil {
 		return false, err
 	}
@@ -271,15 +313,42 @@ func (p *PostgresStore) ApplyBillingEvent(ctx context.Context, ev *aigwv1.Billin
 func (p *PostgresStore) resolveActualPG(ctx context.Context, tx *sql.Tx, ev *aigwv1.BillingEvent) int64 {
 	if len(ev.GetAttempts()) > 0 {
 		last := ev.GetAttempts()[len(ev.GetAttempts())-1]
+		model := ev.GetUpstreamModel()
+		if model == "" && ev.GetRequestUuid() != "" {
+			_ = tx.QueryRowContext(ctx, `SELECT upstream_model FROM usage_reports WHERE request_uuid=$1 LIMIT 1`, ev.GetRequestUuid()).Scan(&model)
+		}
 		var rule PricingRule
-		err := tx.QueryRowContext(ctx, `
-			SELECT pricing_version, provider, upstream_model, currency, input_micros_per_1k, output_micros_per_1k
-			FROM pricing_rules WHERE pricing_version=$1 AND provider=$2 LIMIT 1
-		`, ev.GetPricingVersion(), last.GetProvider()).Scan(
-			&rule.PricingVersion, &rule.Provider, &rule.UpstreamModel, &rule.Currency,
-			&rule.InputMicrosPer1K, &rule.OutputMicrosPer1K)
+		var err error
+		if model != "" {
+			err = tx.QueryRowContext(ctx, `
+				SELECT pricing_version, provider, upstream_model, currency,
+				       input_micros_per_1k, output_micros_per_1k,
+				       cached_input_micros_per_1k, cache_creation_micros_per_1k, reasoning_micros_per_1k
+				FROM pricing_rules
+				WHERE pricing_version=$1 AND provider=$2 AND upstream_model IN ($3, '*')
+				ORDER BY CASE WHEN upstream_model=$3 THEN 0 ELSE 1 END
+				LIMIT 1
+			`, ev.GetPricingVersion(), last.GetProvider(), model).Scan(
+				&rule.PricingVersion, &rule.Provider, &rule.UpstreamModel, &rule.Currency,
+				&rule.InputMicrosPer1K, &rule.OutputMicrosPer1K,
+				&rule.CachedInputMicrosPer1K, &rule.CacheCreationMicrosPer1K, &rule.ReasoningMicrosPer1K)
+		} else {
+			err = tx.QueryRowContext(ctx, `
+				SELECT pricing_version, provider, upstream_model, currency,
+				       input_micros_per_1k, output_micros_per_1k,
+				       cached_input_micros_per_1k, cache_creation_micros_per_1k, reasoning_micros_per_1k
+				FROM pricing_rules
+				WHERE pricing_version=$1 AND provider=$2
+				ORDER BY CASE WHEN upstream_model='*' THEN 0 ELSE 1 END, upstream_model ASC
+				LIMIT 1
+			`, ev.GetPricingVersion(), last.GetProvider()).Scan(
+				&rule.PricingVersion, &rule.Provider, &rule.UpstreamModel, &rule.Currency,
+				&rule.InputMicrosPer1K, &rule.OutputMicrosPer1K,
+				&rule.CachedInputMicrosPer1K, &rule.CacheCreationMicrosPer1K, &rule.ReasoningMicrosPer1K)
+		}
 		if err == nil {
-			return ComputeMicros(rule, ev.GetPromptTokens(), ev.GetCompletionTokens())
+			return ComputeMicrosDetailed(rule, ev.GetPromptTokens(), ev.GetCompletionTokens(),
+				ev.GetCachedInputTokens(), ev.GetCacheCreationTokens(), ev.GetReasoningTokens())
 		}
 	}
 	if ev.ActualAmountMicros != nil {
@@ -370,6 +439,125 @@ func (p *PostgresStore) LedgerEntries(ctx context.Context, reservationID string)
 	return out, rows.Err()
 }
 
+func (p *PostgresStore) ListRecentLedgerEntries(ctx context.Context, teamID string, limit int) ([]LedgerEntry, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT event_id, reservation_id, request_uuid, team_id, entry_type, currency, delta_micros, reason, created_at
+		FROM ledger_entries
+		WHERE ($1 = '' OR team_id = $1)
+		ORDER BY entry_id DESC
+		LIMIT $2
+	`, teamID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LedgerEntry
+	for rows.Next() {
+		var e LedgerEntry
+		var et string
+		if err := rows.Scan(&e.EventID, &e.ReservationID, &e.RequestUUID, &e.TeamID, &et, &e.Currency, &e.DeltaMicros, &e.Reason, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		e.EntryType = EntryType(et)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresStore) ListUsageReports(ctx context.Context, teamID string, limit int) ([]UsageLogRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT event_id, request_uuid, request_id, node_id, occurred_at, duration_ms, ttfb_ms,
+		       ttft_ms, tpot_ms, team_id, member_id, virtual_key_id, requested_model, upstream_model,
+		       api_path, response_code, failure_reason, token_usage_source,
+		       prompt_tokens, completion_tokens, total_tokens,
+		       cached_input_tokens, cache_creation_tokens, reasoning_tokens,
+		       pricing_version, streamed
+		FROM usage_reports
+		WHERE ($1 = '' OR team_id = $1)
+		ORDER BY occurred_at DESC
+		LIMIT $2
+	`, teamID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UsageLogRecord
+	for rows.Next() {
+		var r UsageLogRecord
+		if err := rows.Scan(&r.EventID, &r.RequestUUID, &r.RequestID, &r.NodeID, &r.OccurredAt,
+			&r.DurationMs, &r.TTFBMs, &r.TTFTMs, &r.TPOTMs, &r.TeamID, &r.MemberID, &r.VirtualKeyID,
+			&r.RequestedModel, &r.UpstreamModel, &r.APIPath, &r.ResponseCode, &r.FailureReason,
+			&r.TokenUsageSource, &r.PromptTokens, &r.CompletionTokens, &r.TotalTokens,
+			&r.CachedInputTokens, &r.CacheCreationTokens, &r.ReasoningTokens,
+			&r.PricingVersion, &r.Streamed); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresStore) GetUsageSummary(ctx context.Context, teamID string, since time.Time) (UsageSummary, error) {
+	var sum UsageSummary
+	err := p.db.QueryRowContext(ctx, `
+		SELECT COUNT(*),
+		       COALESCE(SUM(CASE WHEN response_code >= 400 OR response_code = 0 THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(prompt_tokens), 0),
+		       COALESCE(SUM(completion_tokens), 0),
+		       COALESCE(SUM(total_tokens), 0),
+		       COALESCE(SUM(cached_input_tokens), 0),
+		       COALESCE(SUM(cache_creation_tokens), 0),
+		       COALESCE(SUM(reasoning_tokens), 0),
+		       COALESCE(AVG(duration_ms)::BIGINT, 0),
+		       COALESCE(AVG(NULLIF(ttft_ms, 0))::BIGINT, 0)
+		FROM usage_reports
+		WHERE ($1 = '' OR team_id = $1) AND ($2::timestamptz = '0001-01-01 00:00:00+00'::timestamptz OR occurred_at >= $2)
+	`, teamID, since.UTC()).Scan(
+		&sum.TotalRequests, &sum.ErrorRequests,
+		&sum.PromptTokens, &sum.CompletionTokens, &sum.TotalTokens,
+		&sum.CachedInputTokens, &sum.CacheCreationTokens, &sum.ReasoningTokens,
+		&sum.AvgDurationMs, &sum.AvgTTFTMs,
+	)
+	if err != nil {
+		return sum, err
+	}
+	_ = p.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(delta_micros), 0)
+		FROM ledger_entries
+		WHERE ($1 = '' OR team_id = $1) AND ($2::timestamptz = '0001-01-01 00:00:00+00'::timestamptz OR created_at >= $2)
+	`, teamID, since.UTC()).Scan(&sum.TotalSpendMicros)
+
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT COALESCE(NULLIF(upstream_model, ''), NULLIF(requested_model, ''), 'unknown') AS model,
+		       COUNT(*),
+		       COALESCE(SUM(CASE WHEN response_code >= 400 OR response_code = 0 THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(prompt_tokens), 0),
+		       COALESCE(SUM(completion_tokens), 0),
+		       COALESCE(SUM(total_tokens), 0)
+		FROM usage_reports
+		WHERE ($1 = '' OR team_id = $1) AND ($2::timestamptz = '0001-01-01 00:00:00+00'::timestamptz OR occurred_at >= $2)
+		GROUP BY 1
+		ORDER BY 6 DESC
+		LIMIT 50
+	`, teamID, since.UTC())
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var ms ModelUsageStats
+			if sErr := rows.Scan(&ms.Model, &ms.Requests, &ms.Errors, &ms.PromptTokens, &ms.CompletionTokens, &ms.TotalTokens); sErr == nil {
+				sum.ByModel = append(sum.ByModel, ms)
+			}
+		}
+	}
+	return sum, nil
+}
+
 func (p *PostgresStore) ListExpiredReservations(ctx context.Context, now time.Time) ([]*ReservationRecord, error) {
 	rows, err := p.db.QueryContext(ctx, `
 		SELECT reservation_id, request_uuid, team_id, member_id, virtual_key_id, currency, estimated_micros, pricing_version, expires_at
@@ -393,7 +581,9 @@ func (p *PostgresStore) ListExpiredReservations(ctx context.Context, now time.Ti
 func (p *PostgresStore) ListUnknownWithUsage(ctx context.Context) ([]UnknownReconcileCandidate, error) {
 	rows, err := p.db.QueryContext(ctx, `
 		SELECT r.reservation_id, r.request_uuid, r.team_id, r.member_id, r.virtual_key_id, r.state, r.currency, r.estimated_micros, r.pricing_version,
-		       u.event_id, u.prompt_tokens, u.completion_tokens, u.total_tokens, u.upstream_model
+		       u.event_id, u.prompt_tokens, u.completion_tokens, u.total_tokens,
+		       COALESCE(u.cached_input_tokens, 0), COALESCE(u.cache_creation_tokens, 0), COALESCE(u.reasoning_tokens, 0),
+		       u.upstream_model, COALESCE(u.attempts_json, '[]')
 		FROM billing_reservations r
 		JOIN usage_reports u ON r.request_uuid = u.request_uuid
 		WHERE r.state IN ('UNKNOWN', 'EXPIRED')
@@ -406,21 +596,29 @@ func (p *PostgresStore) ListUnknownWithUsage(ctx context.Context) ([]UnknownReco
 	var out []UnknownReconcileCandidate
 	for rows.Next() {
 		r := &ReservationRecord{}
-		var stateStr, uEventID, upModel string
-		var pt, ct, tt int64
-		if err := rows.Scan(&r.ReservationID, &r.RequestUUID, &r.TeamID, &r.MemberID, &r.VirtualKeyID, &stateStr, &r.Currency, &r.EstimatedMicros, &r.PricingVersion, &uEventID, &pt, &ct, &tt, &upModel); err != nil {
+		var stateStr, uEventID, upModel, attemptsRaw string
+		var pt, ct, tt, cachedIn, cacheCr, reasonTok int64
+		if err := rows.Scan(&r.ReservationID, &r.RequestUUID, &r.TeamID, &r.MemberID, &r.VirtualKeyID, &stateStr, &r.Currency, &r.EstimatedMicros, &r.PricingVersion, &uEventID, &pt, &ct, &tt, &cachedIn, &cacheCr, &reasonTok, &upModel, &attemptsRaw); err != nil {
 			return nil, err
+		}
+		var attempts []*aigwv1.AttemptReport
+		if attemptsRaw != "" && attemptsRaw != "[]" {
+			_ = json.Unmarshal([]byte(attemptsRaw), &attempts)
 		}
 		r.State = ReservationState(stateStr)
 		out = append(out, UnknownReconcileCandidate{
 			Reservation: r,
 			Usage: &aigwv1.UsageReport{
-				EventId:          uEventID,
-				RequestUuid:      r.RequestUUID,
-				PromptTokens:     uint64(pt),
-				CompletionTokens: uint64(ct),
-				TotalTokens:      uint64(tt),
-				UpstreamModel:    upModel,
+				EventId:             uEventID,
+				RequestUuid:         r.RequestUUID,
+				PromptTokens:        uint64(pt),
+				CompletionTokens:    uint64(ct),
+				TotalTokens:         uint64(tt),
+				CachedInputTokens:   uint64(cachedIn),
+				CacheCreationTokens: uint64(cacheCr),
+				ReasoningTokens:     uint64(reasonTok),
+				UpstreamModel:       upModel,
+				Attempts:            attempts,
 			},
 		})
 	}

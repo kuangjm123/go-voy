@@ -23,9 +23,10 @@ const (
 
 // OutboxConfig configures a bounded persistent FileOutbox.
 type OutboxConfig struct {
-	MaxBytes    int64
-	MaxItems    int
-	SyncOnWrite bool
+	MaxBytes          int64
+	MaxItems          int
+	SyncOnWrite       bool
+	GroupSyncInterval time.Duration
 }
 
 // OutboxRecord is one durable record stored in the outbox.
@@ -57,7 +58,10 @@ type FileOutbox struct {
 	acked       map[uint64]struct{}
 	totalAcked  int
 	payloadSize int64
+	dirtySync   bool
 	closed      bool
+	syncStop    chan struct{}
+	syncDone    chan struct{}
 }
 
 // OpenOutbox opens or creates a FileOutbox in dir and recovers unacknowledged
@@ -72,6 +76,9 @@ func OpenOutbox(dir string, cfg OutboxConfig) (*FileOutbox, error) {
 	if cfg.MaxItems <= 0 {
 		cfg.MaxItems = defaultMaxItems
 	}
+	if cfg.GroupSyncInterval <= 0 && cfg.SyncOnWrite {
+		cfg.GroupSyncInterval = 20 * time.Millisecond
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("outbox mkdir %q: %w", dir, err)
 	}
@@ -84,7 +91,31 @@ func OpenOutbox(dir string, cfg OutboxConfig) (*FileOutbox, error) {
 	if err := ob.load(); err != nil {
 		return nil, err
 	}
+	if cfg.SyncOnWrite && cfg.GroupSyncInterval > 0 {
+		ob.syncStop = make(chan struct{})
+		ob.syncDone = make(chan struct{})
+		go ob.groupSyncLoop(cfg.GroupSyncInterval)
+	}
 	return ob, nil
+}
+
+func (o *FileOutbox) groupSyncLoop(interval time.Duration) {
+	defer close(o.syncDone)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-o.syncStop:
+			return
+		case <-ticker.C:
+			o.mu.Lock()
+			if !o.closed && o.dirtySync && o.walFile != nil {
+				_ = o.walFile.Sync()
+				o.dirtySync = false
+			}
+			o.mu.Unlock()
+		}
+	}
 }
 
 func (o *FileOutbox) load() error {
@@ -191,6 +222,9 @@ func (o *FileOutbox) Enqueue(eventID string, payload []byte) (dropped bool, err 
 	}
 	o.records = append(o.records, rec)
 	o.payloadSize += int64(len(cpPayload))
+	if dropped && (o.totalAcked >= 256 || (o.cfg.MaxBytes > 0 && o.walBytes > 2*o.cfg.MaxBytes)) {
+		_ = o.compactLocked()
+	}
 	return dropped, nil
 }
 
@@ -208,7 +242,11 @@ func (o *FileOutbox) appendWAL(rec OutboxRecord) error {
 		return err
 	}
 	if o.cfg.SyncOnWrite {
-		_ = o.walFile.Sync()
+		if o.syncStop != nil {
+			o.dirtySync = true
+		} else {
+			_ = o.walFile.Sync()
+		}
 	}
 	o.walBytes += int64(walFrameHeaderSz + len(body))
 	return nil
@@ -316,8 +354,14 @@ func (o *FileOutbox) compactLocked() error {
 	_ = tmpFile.Close()
 
 	_ = o.walFile.Close()
+	o.walFile = nil
 	walPath := filepath.Join(o.dir, walFileName)
 	if err := os.Rename(tmpPath, walPath); err != nil {
+		// Reopen original WAL file so subsequent Enqueue calls do not fail on closed fd.
+		if rf, rErr := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0o644); rErr == nil {
+			_, _ = rf.Seek(0, io.SeekEnd)
+			o.walFile = rf
+		}
 		return err
 	}
 	f, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0o644)
@@ -356,13 +400,25 @@ func (o *FileOutbox) Stats() OutboxStats {
 // Close flushes and closes the WAL file.
 func (o *FileOutbox) Close() error {
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if o.closed {
+		o.mu.Unlock()
 		return nil
 	}
 	o.closed = true
+	syncStop := o.syncStop
+	syncDone := o.syncDone
+	o.mu.Unlock()
+
+	if syncStop != nil {
+		close(syncStop)
+		<-syncDone
+	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if o.walFile != nil {
 		_ = o.walFile.Sync()
+		o.dirtySync = false
 		return o.walFile.Close()
 	}
 	return nil
@@ -421,7 +477,19 @@ func writeCheckpoint(path string, acked map[uint64]struct{}) error {
 		buf = append(buf, b[:]...)
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(buf); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

@@ -5,23 +5,28 @@ networks:
 services:
   postgres:
     image: postgres:16-alpine
-    profiles: ["local-pg"]
-    networks: [aigw-net]
+    networks:
+      aigw-net:
+        aliases:
+          - postgres
     environment:
       POSTGRES_USER: ${PG_USER:-aigw}
       POSTGRES_PASSWORD: ${PG_PASSWORD:-aigw_dev_pass}
-      POSTGRES_DB: ${PG_DB:-aigw_ledger}
+      POSTGRES_DB: ${PG_DB:-aigw_cp}
     ports: ["5432:5432"]
     volumes: ["pg_data:/var/lib/postgresql/data"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-aigw} -d ${PG_DB:-aigw_ledger}"]
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-aigw} -d ${PG_DB:-aigw_cp}"]
       interval: 3s
       timeout: 3s
       retries: 10
 
   redis:
     image: redis:7-alpine
-    networks: [aigw-net]
+    networks:
+      aigw-net:
+        aliases:
+          - redis
     ports: ["6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -31,17 +36,30 @@ services:
 
   control-plane:
     build:
-      context: ..
-      dockerfile: deploy/Dockerfile.controlplane
+      context: ../..
+      dockerfile: aigw-control-plane/deploy/Dockerfile
     command: ["-c", "/etc/aigw/control-plane.yaml"]
-    networks: [aigw-net]
+    networks:
+      aigw-net:
+        aliases:
+          - control-plane
+          - aigw-control-plane
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
-      # --profile local-pg 时默认连接内置 postgres 服务；
-      # 连接外部托管 PG 时只需覆盖 AIGW_POSTGRES_DSN 环境变量即可，无需启动 postgres 服务。
-      AIGW_POSTGRES_DSN: ${AIGW_POSTGRES_DSN:-postgres://aigw:aigw_dev_pass@postgres:5432/aigw_ledger?sslmode=disable}
+      AIGW_MODE: standalone
+      AIGW_CA_ENABLED: "true"
+      AIGW_CA_DATA_DIR: /var/lib/aigw/ca
+      AIGW_JOIN_TOKEN: ${AIGW_JOIN_TOKEN:-aigw-dev-join-token}
+      AIGW_ALLOWED_SERVICE_ACCOUNTS: "docker/*"
+      # 连接外部托管 PG 时只需覆盖 AIGW_POSTGRES_DSN 环境变量即可。
+      AIGW_POSTGRES_DSN: ${AIGW_POSTGRES_DSN:-postgres://aigw:aigw_dev_pass@postgres:5432/aigw_cp?sslmode=disable}
+      AIGW_MASTER_KEY: ${AIGW_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
     volumes:
-      - ../configs/control-plane.yaml:/etc/aigw/control-plane.yaml:ro
-    ports: ["18011:18011", "18012:18012", "18080:18080"]
+      - ../../aigw-control-plane/configs/control-plane.yaml:/etc/aigw/control-plane.yaml:ro
+      - ca_data:/var/lib/aigw/ca
+    ports: ["18010:18010", "18011:18011", "18012:18012", "18013:18013", "18080:18080"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/aigw-control-plane", "-healthcheck", "http://127.0.0.1:18080/readyz"]
       interval: 5s
@@ -52,8 +70,12 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.govoy
-    command: ["-c", "/etc/govoy/bootstrap.yaml"]
-    networks: [aigw-net]
+    command: ["-base-bootstrap", "/etc/govoy/bootstrap.yaml"]
+    networks:
+      aigw-net:
+        aliases:
+          - govoy
+          - aigw-gateway
     depends_on:
       redis:
         condition: service_healthy
@@ -61,17 +83,26 @@ services:
         condition: service_healthy
     environment:
       AIGW_NODE_ID: ${AIGW_NODE_ID:-govoy-docker-01}
+      AIGW_NODE_CLUSTER: ${AIGW_NODE_CLUSTER:-ai-gateway-docker}
+      POD_NAMESPACE: docker
+      POD_SERVICE_ACCOUNT: ${AIGW_NODE_ID:-govoy-docker-01}
       AIGW_CONTROL_PLANE_HOST: control-plane
       AIGW_CONTROL_PLANE_PORT: "18010"
+      AIGW_CA_PORT: "18013"
       AIGW_ADS_ADDRESS: control-plane:18010
+      AIGW_CA_ADDRESS: control-plane:18013
+      AIGW_JOIN_TOKEN: ${AIGW_JOIN_TOKEN:-aigw-dev-join-token}
+      AIGW_ROOT_CA_FILE: /var/run/secrets/aigw/ca-root-cert/root-cert.pem
       AIGW_REDIS_ADDRESS: redis:6379
       AIGW_USAGE_GRPC_ADDRESS: control-plane:18011
       AIGW_BILLING_GRPC_ADDRESS: control-plane:18012
     volumes:
       - ../configs/docker-bootstrap.yaml:/etc/govoy/bootstrap.yaml:ro
+      - ca_data:/var/run/secrets/aigw/ca-root-cert:ro
       - govoy_outbox:/var/lib/govoy/outbox
-    ports: ["10080:10080", "10443:10443", "9901:9901"]
+    ports: ["10080:10080", "10443:10443", "9901:9901", "15020:15020", "15021:15021"]
 
 volumes:
   pg_data:
+  ca_data:
   govoy_outbox:

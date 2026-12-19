@@ -135,7 +135,7 @@ func parseRequestWithLimits(data []byte, maxHeaderBytes, maxBodyBytes int) (req 
 			}
 		}
 	}
-	if chunked && contentLength > 0 {
+	if chunked && len(headers.Values("Content-Length")) > 0 {
 		return nil, 0, false, parseErr(400, "both Transfer-Encoding and Content-Length present")
 	}
 
@@ -182,11 +182,18 @@ func parseRequestWithLimits(data []byte, maxHeaderBytes, maxBodyBytes int) (req 
 // decodeChunked decodes a chunked body and trailers. consumed is relative to
 // the start of the first chunk.
 func decodeChunked(data []byte, maxBytes int) (body []byte, trailers voyhttp.HeaderMap, consumed int, needMore bool, err error) {
+	const maxChunkLineBytes = 8192
 	pos := 0
 	for {
 		lineEnd := bytes.Index(data[pos:], []byte("\r\n"))
 		if lineEnd < 0 {
+			if len(data)-pos > maxChunkLineBytes {
+				return nil, nil, 0, false, parseErr(400, "chunk header too large")
+			}
 			return nil, nil, 0, true, nil
+		}
+		if lineEnd > maxChunkLineBytes {
+			return nil, nil, 0, false, parseErr(400, "chunk header too large")
 		}
 		line := string(data[pos : pos+lineEnd])
 		if semicolon := strings.IndexByte(line, ';'); semicolon >= 0 {
@@ -203,7 +210,13 @@ func decodeChunked(data []byte, maxBytes int) (body []byte, trailers voyhttp.Hea
 			for {
 				trailerEnd := bytes.Index(data[pos:], []byte("\r\n"))
 				if trailerEnd < 0 {
+					if len(data)-pos > maxChunkLineBytes {
+						return nil, nil, 0, false, parseErr(400, "chunk trailer too large")
+					}
 					return nil, nil, 0, true, nil
+				}
+				if trailerEnd > maxChunkLineBytes {
+					return nil, nil, 0, false, parseErr(400, "chunk trailer too large")
 				}
 				if trailerEnd == 0 {
 					pos += 2

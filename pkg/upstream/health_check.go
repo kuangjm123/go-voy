@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"crypto/tls"
+	"io"
 	"net"
 	nethttp "net/http"
 	"sync"
@@ -26,10 +27,16 @@ type healthChecker struct {
 	hosts       []*Host
 	stopCh      chan struct{}
 	wg          sync.WaitGroup
-	client      *nethttp.Client
 
-	mu     sync.Mutex
-	states map[*Host]*hostHealthState
+	mu         sync.Mutex
+	states     map[*Host]*hostHealthState
+	hostClient map[*Host]*cachedHCClient
+}
+
+type cachedHCClient struct {
+	gen    uint64
+	client *nethttp.Client
+	tr     *nethttp.Transport
 }
 
 func newHealthChecker(cluster *Cluster, cfg config.HealthCheck, tlsProvider TLSConfigProvider, hosts []*Host) *healthChecker {
@@ -43,8 +50,8 @@ func newHealthChecker(cluster *Cluster, cfg config.HealthCheck, tlsProvider TLSC
 		tlsProvider: tlsProvider,
 		hosts:       append([]*Host(nil), hosts...),
 		stopCh:      make(chan struct{}),
-		client:      &nethttp.Client{Timeout: cfg.Timeout.Std()},
 		states:      states,
+		hostClient:  make(map[*Host]*cachedHCClient, len(hosts)),
 	}
 }
 
@@ -58,13 +65,25 @@ func (h *healthChecker) start() {
 func (h *healthChecker) stop() {
 	close(h.stopCh)
 	h.wg.Wait()
+	h.mu.Lock()
+	for _, hc := range h.hostClient {
+		if hc != nil && hc.tr != nil {
+			hc.tr.CloseIdleConnections()
+		}
+	}
+	h.hostClient = nil
+	h.mu.Unlock()
 }
 
 func (h *healthChecker) loop(host *Host) {
 	defer h.wg.Done()
 	h.runCheck(host)
 
-	ticker := time.NewTicker(h.cfg.Interval.Std())
+	interval := h.cfg.Interval.Std()
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -111,32 +130,55 @@ func (h *healthChecker) runCheck(host *Host) {
 	}
 }
 
+func (h *healthChecker) clientForHost(host *Host, timeout time.Duration) (*nethttp.Client, string, error) {
+	scheme := "http"
+	var tlsCfg *tls.Config
+	var gen uint64
+	if h.tlsProvider != nil {
+		scheme = "https"
+		rawCfg, g, err := h.tlsProvider()
+		if err != nil {
+			return nil, "", err
+		}
+		cloned := rawCfg.Clone()
+		if cloned.MinVersion == 0 {
+			cloned.MinVersion = tls.VersionTLS12
+		}
+		if cloned.ServerName == "" {
+			cloned.ServerName = host.OriginalHost
+		}
+		tlsCfg = cloned
+		gen = g
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if existing := h.hostClient[host]; existing != nil && existing.gen == gen {
+		return existing.client, scheme, nil
+	} else if existing != nil && existing.tr != nil {
+		existing.tr.CloseIdleConnections()
+	}
+
+	dialAddr := host.Address
+	tr := &nethttp.Transport{
+		TLSClientConfig: tlsCfg,
+		MaxIdleConns:    2,
+		IdleConnTimeout: 30 * time.Second,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, dialAddr)
+		},
+	}
+	cli := &nethttp.Client{Timeout: timeout, Transport: tr}
+	h.hostClient[host] = &cachedHCClient{gen: gen, client: cli, tr: tr}
+	return cli, scheme, nil
+}
+
 func (h *healthChecker) check(host *Host) bool {
 	timeout := h.cfg.Timeout.Std()
 	if h.cfg.HTTPHealthCheck != nil {
-		scheme := "http"
-		client := h.client
-		if h.tlsProvider != nil {
-			scheme = "https"
-			tlsCfg, _, err := h.tlsProvider()
-			if err != nil {
-				return false
-			}
-			cloned := tlsCfg.Clone()
-			if cloned.MinVersion == 0 {
-				cloned.MinVersion = tls.VersionTLS12
-			}
-			if cloned.ServerName == "" {
-				cloned.ServerName = host.OriginalHost
-			}
-			tr := &nethttp.Transport{
-				TLSClientConfig: cloned,
-				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-					return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, host.Address)
-				},
-			}
-			defer tr.CloseIdleConnections()
-			client = &nethttp.Client{Timeout: timeout, Transport: tr}
+		client, scheme, err := h.clientForHost(host, timeout)
+		if err != nil {
+			return false
 		}
 
 		reqHost := host.Authority
@@ -153,6 +195,7 @@ func (h *healthChecker) check(host *Host) bool {
 		if err != nil {
 			return false
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		return resp.StatusCode >= 200 && resp.StatusCode < 300
 	}

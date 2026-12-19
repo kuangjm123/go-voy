@@ -147,21 +147,25 @@ func (b *Bootstrap) ApplyDefaults() {
 		}
 	}
 	for i := range b.StaticResources.Listeners {
-		l := &b.StaticResources.Listeners[i]
-		if l.TLS != nil && (l.TLS.Enabled || l.TLS.CertFile != "" || l.TLS.KeyFile != "" || l.TLS.ServerCertificateSecret != "" || l.TLS.ValidationContextSecret != "" || l.TLS.CAFile != "") {
-			l.TLS.Enabled = true
-			if len(l.TLS.ALPNProtocols) == 0 {
-				l.TLS.ALPNProtocols = []string{"h2", "http/1.1"}
-			}
-			if l.TLS.MinVersion == "" {
-				l.TLS.MinVersion = "TLS12"
-			}
+		b.StaticResources.Listeners[i].ApplyDefaults()
+	}
+}
+
+// ApplyDefaults populates zero fields on a single Listener.
+func (l *Listener) ApplyDefaults() {
+	if l.TLS != nil && (l.TLS.Enabled || l.TLS.CertFile != "" || l.TLS.KeyFile != "" || l.TLS.ServerCertificateSecret != "" || l.TLS.ValidationContextSecret != "" || l.TLS.CAFile != "") {
+		l.TLS.Enabled = true
+		if len(l.TLS.ALPNProtocols) == 0 {
+			l.TLS.ALPNProtocols = []string{"h2", "http/1.1"}
 		}
-		for j := range l.FilterChains {
-			fc := &l.FilterChains[j]
-			if fc.Name == "" {
-				fc.Name = fmt.Sprintf("%s-chain-%d", l.Name, j)
-			}
+		if l.TLS.MinVersion == "" {
+			l.TLS.MinVersion = "TLS12"
+		}
+	}
+	for j := range l.FilterChains {
+		fc := &l.FilterChains[j]
+		if fc.Name == "" {
+			fc.Name = fmt.Sprintf("%s-chain-%d", l.Name, j)
 		}
 	}
 }
@@ -169,8 +173,8 @@ func (b *Bootstrap) ApplyDefaults() {
 // Validate performs structural validation. Extension specific validation is
 // done by the server while constructing factories.
 func (b *Bootstrap) Validate() error {
-	if len(b.StaticResources.Listeners) == 0 {
-		return fmt.Errorf("bootstrap has no static listeners")
+	if len(b.StaticResources.Listeners) == 0 && (b.Istio.ADS == nil || b.Istio.ADS.Address == "") {
+		return fmt.Errorf("bootstrap has no static listeners and no istio.ads.address configured")
 	}
 
 	if err := validateIstio(b); err != nil {
@@ -198,7 +202,7 @@ func (b *Bootstrap) Validate() error {
 			return fmt.Errorf("cluster %q: static cluster has no endpoints", c.Name)
 		}
 		switch strings.ToUpper(c.LBPolicy) {
-		case "ROUND_ROBIN", "LEAST_REQUEST", "RANDOM":
+		case "ROUND_ROBIN", "LEAST_REQUEST", "RANDOM", "PREFIX_AFFINITY", "KV_CACHE_AFFINITY":
 		default:
 			return fmt.Errorf("cluster %q: unsupported lb_policy %q", c.Name, c.LBPolicy)
 		}
@@ -271,8 +275,10 @@ func validateIstio(b *Bootstrap) error {
 	if adsCfg.Address == "" {
 		return fmt.Errorf("istio.ads: address is required")
 	}
-	if _, _, err := net.SplitHostPort(adsCfg.Address); err != nil {
-		return fmt.Errorf("istio.ads: invalid address %q: %w", adsCfg.Address, err)
+	if !strings.HasPrefix(adsCfg.Address, "unix://") {
+		if _, _, err := net.SplitHostPort(adsCfg.Address); err != nil {
+			return fmt.Errorf("istio.ads: invalid address %q: %w", adsCfg.Address, err)
+		}
 	}
 	if adsCfg.TLS != nil {
 		if adsCfg.Insecure {
@@ -363,8 +369,10 @@ func validateReportChannel(name string, ch *ReportChannelConfig, requireOutbox b
 	if ch.GRPCAddress == "" {
 		return fmt.Errorf("%s: grpc_address is required", prefix)
 	}
-	if _, _, err := net.SplitHostPort(ch.GRPCAddress); err != nil {
-		return fmt.Errorf("%s: invalid grpc_address %q: %w", prefix, ch.GRPCAddress, err)
+	if !strings.HasPrefix(ch.GRPCAddress, "unix://") {
+		if _, _, err := net.SplitHostPort(ch.GRPCAddress); err != nil {
+			return fmt.Errorf("%s: invalid grpc_address %q: %w", prefix, ch.GRPCAddress, err)
+		}
 	}
 	if ch.TLS != nil {
 		if ch.Insecure {

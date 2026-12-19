@@ -5,9 +5,12 @@ package aigwfilter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	nethttp "net/http"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"go-voy/pkg/aigw"
 	"go-voy/pkg/aigw/codec"
 	"go-voy/pkg/config"
+	"go-voy/pkg/guardrails"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/policy"
 	"go-voy/pkg/report"
@@ -44,6 +48,9 @@ type Dependencies struct {
 	BillingReporter report.BillingReporter
 	Metrics         *aigw.Metrics
 	Security        *aigw.SecurityPolicy
+	Guardrails      *guardrails.Chain
+	Cache           *aigw.ResponseCache
+	Adaptive        *aigw.AdaptiveTracker
 	RequireAuth     bool
 }
 
@@ -96,6 +103,9 @@ type filter struct {
 	downstreamProto  codec.Protocol
 	sseParser        *aigw.SSEParser
 	streamAdapter    *codec.StreamAdapter
+	guardState       *guardrails.RequestState
+	cacheReqBody     []byte
+	streamBlocked    bool
 }
 
 func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, endStream bool) voyhttp.FilterHeadersStatus {
@@ -103,6 +113,12 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 	f.requestUUID = aigw.NewUUIDv4()
 	if ctx.Request != nil {
 		f.apiPath = ctx.Request.Path
+		f.downstreamProto = codec.DetectDownstreamProtocol(f.apiPath, func(k string) string {
+			if ctx.Request.Headers == nil {
+				return ""
+			}
+			return ctx.Request.Headers.Get(k)
+		})
 	}
 	if ctx.StreamInfo != nil {
 		f.requestID = ctx.StreamInfo.RequestID
@@ -150,6 +166,11 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		}
 		f.vk = vk
 		f.identity = &id
+	}
+
+	if ctx.Request != nil && strings.EqualFold(ctx.Request.Method, nethttp.MethodGet) && strings.HasSuffix(strings.TrimRight(f.apiPath, "/"), "/models") {
+		f.handleListModels(ctx)
+		return voyhttp.StopIterationHeaders
 	}
 
 	if endStream {
@@ -210,6 +231,62 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		return voyhttp.StopIterationData
 	}
 
+	// Preserve raw body before PII redaction so cache keys remain distinct per user input.
+	if f.deps.Cache != nil && !meta.Stream {
+		f.cacheReqBody = append([]byte(nil), ctx.Request.Body...)
+	}
+
+	// M10.2: Prompt Guardrails (PII redaction, prompt injection, ext_proc)
+	if f.deps.Guardrails != nil && !f.deps.Guardrails.Empty() {
+		var teamID, vkID string
+		if f.identity != nil {
+			teamID = f.identity.TeamID
+			vkID = f.identity.VirtualKeyID
+		}
+		f.guardState = guardrails.NewRequestState(teamID, meta.Model, vkID)
+		gRes, gErr := f.deps.Guardrails.CheckPrompt(ctx.RequestContext(), ctx.Request.Body, f.guardState)
+		if gErr != nil {
+			f.sendAIError(ctx, 503, "guardrail inspection failed: "+gErr.Error(), "server_error", "guardrail_error", nil)
+			f.finalize()
+			return voyhttp.StopIterationData
+		}
+		if gRes.Action == guardrails.ActionBlock {
+			reason := gRes.Reason
+			if reason == "" {
+				reason = "request blocked by guardrail policy"
+			}
+			f.sendAIError(ctx, 400, reason, "invalid_request_error", "content_policy_violation", nil)
+			f.finalize()
+			return voyhttp.StopIterationData
+		}
+		if gRes.Action == guardrails.ActionModify && len(gRes.Body) > 0 {
+			ctx.Request.Body = gRes.Body
+			ctx.Request.Headers.Del("Content-Length")
+		}
+	}
+
+	// M10.3: Two-tier Exact + Semantic Response Cache lookup (tenant & protocol isolated, non-streaming, no PII)
+	hasPII := f.guardState != nil && len(f.guardState.PlaceholderToRaw) > 0
+	if f.deps.Cache != nil && !meta.Stream && !hasPII && !strings.Contains(strings.ToLower(ctx.Request.Headers.Get("Cache-Control")), "no-cache") {
+		var teamID string
+		if f.identity != nil {
+			teamID = f.identity.TeamID
+		}
+		if hit, ok := f.deps.Cache.Lookup(ctx.RequestContext(), teamID, string(f.downstreamProto), meta.Model, f.cacheReqBody); ok {
+			f.responseCode = nethttp.StatusOK
+			extra := voyhttp.HeaderMap{
+				"X-AIGW-Cache":      []string{"HIT"},
+				"X-AIGW-Cache-Tier": []string{string(hit.Tier)},
+			}
+			ctx.SendLocalReplyWithHeaders(nethttp.StatusOK, "application/json", hit.Response, extra)
+			if ctx.StreamInfo != nil {
+				ctx.StreamInfo.ResponseCode = nethttp.StatusOK
+			}
+			f.finalize()
+			return voyhttp.StopIterationData
+		}
+	}
+
 	primaryPool := aigw.ResolveRoutePool(aiRoute, meta.Model)
 	var fb *aigw.FallbackPolicy
 	if aiRoute.FallbackPolicy != "" {
@@ -252,28 +329,28 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 			if pol.QPM != nil {
 				allowed, retryAfter, err := f.deps.Policy.CheckQPM(ctx.RequestContext(), pol, scopeKey)
 				if err != nil {
-					f.finalize()
 					f.sendAIError(ctx, 503, "policy backend unavailable", "server_error", "policy_backend_unavailable", nil)
+					f.finalize()
 					return voyhttp.StopIterationData
 				}
 				if !allowed {
 					f.deps.Metrics.RecordRateLimited(pol.Scope)
-					f.finalize()
 					f.sendAIError(ctx, 429, "QPM rate limit exceeded", "rate_limit_error", "rate_limit_exceeded", retryAfterHeader(retryAfter))
+					f.finalize()
 					return voyhttp.StopIterationData
 				}
 			}
 			if pol.Concurrency != nil {
 				lease, allowed, err := f.deps.Policy.AcquireConcurrency(ctx.RequestContext(), pol, scopeKey, 60*time.Second)
 				if err != nil {
-					f.finalize()
 					f.sendAIError(ctx, 503, "policy backend unavailable", "server_error", "policy_backend_unavailable", nil)
+					f.finalize()
 					return voyhttp.StopIterationData
 				}
 				if !allowed {
 					f.deps.Metrics.RecordRateLimited(pol.Scope)
-					f.finalize()
 					f.sendAIError(ctx, 429, "concurrency limit exceeded", "rate_limit_error", "concurrency_exceeded", nil)
+					f.finalize()
 					return voyhttp.StopIterationData
 				}
 				if lease != nil {
@@ -282,26 +359,35 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 			}
 		}
 
-		// 2. TPM reservation
+		// 2. TPM reservation (cache token estimate per strategy to avoid repeated JSON decoding)
+		estByStrategy := make(map[aigw.TokenEstimationStrategy]int64, 2)
+		estimateFor := func(strat aigw.TokenEstimationStrategy) int64 {
+			if v, ok := estByStrategy[strat]; ok {
+				return v
+			}
+			v := aigw.EstimateRequestTokens(ctx.Request.Body, strat, 0)
+			estByStrategy[strat] = v
+			return v
+		}
 		for _, pol := range rlPolicies {
 			if pol.TPM == nil {
 				continue
 			}
 			scopeKey := f.scopeKeyFor(pol.Scope, meta.Model, primaryProvider)
-			est := aigw.EstimateRequestTokens(ctx.Request.Body, pol.Estimation, 0)
+			est := estimateFor(pol.Estimation)
 			if est > estTokens {
 				estTokens = est
 			}
 			res, allowed, retryAfter, err := f.deps.Policy.ReserveTPM(ctx.RequestContext(), pol, scopeKey, resID+":"+pol.Name, est)
 			if err != nil {
-				f.finalize()
 				f.sendAIError(ctx, 503, "policy backend unavailable", "server_error", "policy_backend_unavailable", nil)
+				f.finalize()
 				return voyhttp.StopIterationData
 			}
 			if !allowed {
 				f.deps.Metrics.RecordRateLimited(pol.Scope)
-				f.finalize()
 				f.sendAIError(ctx, 429, "TPM rate limit exceeded", "rate_limit_error", "tpm_limit_exceeded", retryAfterHeader(retryAfter))
+				f.finalize()
 				return voyhttp.StopIterationData
 			}
 			if res != nil {
@@ -313,7 +399,7 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		now := time.Now()
 		for _, pol := range qPolicies {
 			if estTokens == 0 {
-				estTokens = aigw.EstimateRequestTokens(ctx.Request.Body, aigw.EstimationCharsDiv4, 0)
+				estTokens = estimateFor(aigw.EstimationCharsDiv4)
 			}
 			estAmount := aigw.EstimateQuotaAmount(pol.Unit, estTokens)
 			scopeKey := "global"
@@ -322,14 +408,14 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 			}
 			qRes, allowed, err := f.deps.Policy.ReserveQuota(ctx.RequestContext(), pol, scopeKey, resID+":"+pol.Name, estAmount, now)
 			if err != nil {
-				f.finalize()
 				f.sendAIError(ctx, 503, "policy backend unavailable", "server_error", "policy_backend_unavailable", nil)
+				f.finalize()
 				return voyhttp.StopIterationData
 			}
 			if !allowed {
 				f.deps.Metrics.RecordQuotaRejected()
-				f.finalize()
 				f.sendAIError(ctx, 429, "quota exceeded", "insufficient_quota", "quota_exceeded", nil)
+				f.finalize()
 				return voyhttp.StopIterationData
 			}
 			if qRes != nil {
@@ -397,6 +483,7 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		StartedAt:            f.startedAt,
 		RouteName:            f.route.Name,
 		RequestedModel:       meta.Model,
+		PrefixHash:           aigw.ExtractPromptPrefixHash(ctx.Request.Body, 512),
 		DownstreamProtocol:   f.downstreamProto,
 		StreamRequested:      meta.Stream,
 		PrimaryPool:          primaryPool,
@@ -481,11 +568,14 @@ func (f *filter) EncodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 				ctx.Response.Headers.Del("Content-Length")
 				if tc.Found {
 					f.aiCtx.Usage = aigw.Usage{
-						PromptTokens:     tc.PromptTokens,
-						CompletionTokens: tc.CompletionTokens,
-						TotalTokens:      tc.TotalTokens,
-						Source:           aigw.TokenUsageUpstream,
-						PricingVersion:   "m3-local-estimate",
+						PromptTokens:        tc.PromptTokens,
+						CompletionTokens:    tc.CompletionTokens,
+						TotalTokens:         tc.TotalTokens,
+						CachedInputTokens:   tc.CachedInputTokens,
+						CacheCreationTokens: tc.CacheCreationTokens,
+						ReasoningTokens:     tc.ReasoningTokens,
+						Source:              aigw.TokenUsageUpstream,
+						PricingVersion:      "m3-local-estimate",
 					}
 				} else {
 					f.aiCtx.Usage = aigw.ExtractUsageForProtocol(upstreamProto, origStatus, origBody, hasBillable)
@@ -500,7 +590,51 @@ func (f *filter) EncodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 				f.aiCtx.Usage = aigw.ExtractUsageForProtocol(upstreamProto, origStatus, origBody, hasBillable)
 			}
 		} else {
+			if upstreamProto != f.downstreamProto && origStatus >= 400 && len(origBody) > 0 {
+				if translated := codec.TranslateErrorBody(upstreamProto, f.downstreamProto, origStatus, origBody); len(translated) > 0 {
+					ctx.Response.Body = translated
+					ctx.Response.Headers.Set("Content-Type", "application/json")
+					ctx.Response.Headers.Del("Content-Length")
+				}
+			}
 			f.aiCtx.Usage = aigw.ExtractUsageForProtocol(upstreamProto, origStatus, origBody, hasBillable)
+		}
+		// M10.2: Non-streaming Response Guardrails (reversible PII restore, output moderation)
+		if f.deps.Guardrails != nil && !f.deps.Guardrails.Empty() && ctx.Response.StatusCode >= 200 && ctx.Response.StatusCode < 300 {
+			gRes, gErr := f.deps.Guardrails.CheckResponse(ctx.RequestContext(), ctx.Response.Body, f.guardState)
+			if gErr != nil {
+				ctx.Response.StatusCode = 503
+				f.responseCode = 503
+				f.failureReason = "guardrail_error"
+				ctx.Response.Body = aigw.OpenAIErrorBody("guardrail response inspection failed", "server_error", "guardrail_error")
+				ctx.Response.Headers.Set("Content-Type", "application/json")
+				ctx.Response.Headers.Del("Content-Length")
+			} else if gRes.Action == guardrails.ActionBlock {
+				ctx.Response.StatusCode = 403
+				f.responseCode = 403
+				f.failureReason = "content_policy_violation"
+				reason := gRes.Reason
+				if reason == "" {
+					reason = "response blocked by guardrail policy"
+				}
+				ctx.Response.Body = aigw.OpenAIErrorBody(reason, "invalid_request_error", "content_policy_violation")
+				ctx.Response.Headers.Set("Content-Type", "application/json")
+				ctx.Response.Headers.Del("Content-Length")
+			} else if gRes.Action == guardrails.ActionModify && len(gRes.Body) > 0 {
+				ctx.Response.Body = gRes.Body
+				ctx.Response.Headers.Del("Content-Length")
+			}
+		}
+		// M10.3: Populate Exact + Semantic Cache on non-streaming 2xx responses (skip if PII was redacted/restored)
+		hasPIIResp := f.guardState != nil && len(f.guardState.PlaceholderToRaw) > 0
+		if f.deps.Cache != nil && !hasPIIResp && len(f.cacheReqBody) > 0 && ctx.Response.StatusCode >= 200 && ctx.Response.StatusCode < 300 &&
+			!strings.Contains(strings.ToLower(ctx.Request.Headers.Get("Cache-Control")), "no-store") {
+			var teamID string
+			if f.identity != nil {
+				teamID = f.identity.TeamID
+			}
+			f.deps.Cache.Store(ctx.RequestContext(), teamID, string(f.downstreamProto), f.reqModel, f.cacheReqBody, ctx.Response.Body, f.aiCtx.Usage.TotalTokens)
+			ctx.Response.Headers.Set("X-AIGW-Cache", "MISS")
 		}
 		f.aiCtx.TTFB = f.ttfb
 		f.finalize()
@@ -514,6 +648,12 @@ func (f *filter) TransformEncodeData(ctx *voyhttp.StreamContext, data []byte, en
 	if !f.streaming {
 		return data, nil
 	}
+	if f.streamBlocked {
+		if endStream {
+			f.finishStreaming(ctx)
+		}
+		return nil, nil
+	}
 	if len(data) > 0 && f.sseParser != nil {
 		f.sseParser.Feed(data)
 	}
@@ -522,23 +662,26 @@ func (f *filter) TransformEncodeData(ctx *voyhttp.StreamContext, data []byte, en
 	if f.streamAdapter != nil {
 		out, err = f.streamAdapter.Transform(data, endStream)
 	}
+	if err == nil && f.deps.Guardrails != nil && !f.deps.Guardrails.Empty() {
+		gRes, gErr := f.deps.Guardrails.CheckStreamChunk(ctx.RequestContext(), out, endStream, f.guardState)
+		if gErr != nil {
+			err = gErr
+		} else if gRes.Action == guardrails.ActionBlock {
+			reason := gRes.Reason
+			if reason == "" {
+				reason = "stream blocked by guardrail policy"
+			}
+			out = []byte(fmt.Sprintf("event: error\ndata: %s\n\n", aigw.OpenAIErrorBody(reason, "invalid_request_error", "content_policy_violation")))
+			f.failureReason = "content_policy_violation"
+			f.streamBlocked = true
+		} else if gRes.Action == guardrails.ActionModify {
+			out = gRes.Body
+		}
+	}
 	if endStream {
 		f.finishStreaming(ctx)
 	}
 	return out, err
-}
-
-func (f *filter) EncodeData(ctx *voyhttp.StreamContext, data []byte, endStream bool) voyhttp.FilterDataStatus {
-	if !f.streaming {
-		return voyhttp.ContinueData
-	}
-	if len(data) > 0 && f.sseParser != nil {
-		f.sseParser.Feed(data)
-	}
-	if endStream {
-		f.finishStreaming(ctx)
-	}
-	return voyhttp.ContinueData
 }
 
 func (f *filter) EncodeTrailers(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap) voyhttp.FilterTrailersStatus {
@@ -576,6 +719,18 @@ func (f *filter) finishStreaming(ctx *voyhttp.StreamContext) {
 			f.aiCtx.Usage = res.Usage
 			f.aiCtx.FirstTokenAt = res.FirstTokenAt
 			f.aiCtx.LastTokenAt = res.LastTokenAt
+			if !res.FirstTokenAt.IsZero() && !f.startedAt.IsZero() {
+				ttft := res.FirstTokenAt.Sub(f.startedAt)
+				if ttft > 0 {
+					f.deps.Metrics.ObserveTTFT(ttft)
+				}
+				if !res.LastTokenAt.IsZero() && res.LastTokenAt.After(res.FirstTokenAt) && res.Usage.CompletionTokens > 1 {
+					tpot := res.LastTokenAt.Sub(res.FirstTokenAt) / time.Duration(res.Usage.CompletionTokens-1)
+					if tpot > 0 {
+						f.deps.Metrics.ObserveTPOT(tpot)
+					}
+				}
+			}
 		}
 	}
 	f.finalize()
@@ -608,6 +763,18 @@ func (f *filter) OnDestroy() {
 // UsageReport and BillingEvent exactly once, using a fresh background context.
 func (f *filter) finalize() {
 	f.finOnce.Do(func() {
+		// M10.3: Feed per-attempt EWMA latency & error stats into AdaptiveTracker
+		if f.deps.Adaptive != nil && f.aiCtx != nil {
+			for _, a := range f.aiCtx.Attempts {
+				lat := a.Latency
+				if f.aiCtx.TTFB > 0 && a.StatusCode >= 200 && a.StatusCode < 300 {
+					lat = f.aiCtx.TTFB
+				}
+				isErr := a.Error != "" || a.StatusCode == 0 || a.StatusCode == 429 || a.StatusCode >= 500
+				f.deps.Adaptive.Record(a.Pool, a.Target, f.reqModel, lat, isErr)
+			}
+		}
+
 		finCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 
@@ -681,10 +848,20 @@ func (f *filter) finalize() {
 			var usage aigw.Usage
 			var attempts []aigw.AttemptRecord
 			var idemKey string
+			var billingUpstreamModel string
 			if f.aiCtx != nil {
 				usage = f.aiCtx.Usage
 				attempts = f.aiCtx.Attempts
 				idemKey = f.aiCtx.IdempotencyKey
+				if len(f.aiCtx.Plan) > 0 {
+					idx := len(f.aiCtx.Attempts) - 1
+					if idx < 0 {
+						idx = 0
+					}
+					if idx < len(f.aiCtx.Plan) {
+						billingUpstreamModel = f.aiCtx.Plan[idx].UpstreamModel
+					}
+				}
 			}
 			var actualPtr *int64
 			if evType == aigwv1.BillingEventType_BILLING_SETTLE && f.reservedCurr != "" {
@@ -701,6 +878,7 @@ func (f *filter) finalize() {
 				Currency:           f.reservedCurr,
 				ActualAmountMicros: actualPtr,
 				Usage:              usage,
+				UpstreamModel:      billingUpstreamModel,
 				Attempts:           attempts,
 				Reason:             reason,
 				ConfigGeneration:   f.configGen,
@@ -730,12 +908,23 @@ func (f *filter) finalize() {
 			if !f.startedAt.IsZero() {
 				dur = time.Since(f.startedAt)
 			}
+			var ttft, tpot time.Duration
+			if f.aiCtx != nil && !f.aiCtx.FirstTokenAt.IsZero() && !f.startedAt.IsZero() {
+				if d := f.aiCtx.FirstTokenAt.Sub(f.startedAt); d > 0 {
+					ttft = d
+				}
+				if !f.aiCtx.LastTokenAt.IsZero() && f.aiCtx.LastTokenAt.After(f.aiCtx.FirstTokenAt) && usage.CompletionTokens > 1 {
+					tpot = f.aiCtx.LastTokenAt.Sub(f.aiCtx.FirstTokenAt) / time.Duration(usage.CompletionTokens-1)
+				}
+			}
 			_ = f.deps.UsageReporter.ReportUsage(aigw.BuildUsageReport(aigw.UsageReportInput{
 				RequestUUID:      f.requestUUID,
 				RequestID:        f.requestID,
 				NodeID:           f.deps.NodeID,
 				Duration:         dur,
 				TTFB:             f.ttfb,
+				TTFT:             ttft,
+				TPOT:             tpot,
 				Identity:         f.identity,
 				RequestedModel:   f.reqModel,
 				UpstreamModel:    upstreamModel,
@@ -832,10 +1021,93 @@ func retryAfterHeader(d time.Duration) voyhttp.HeaderMap {
 	return voyhttp.HeaderMap{"Retry-After": []string{strconv.Itoa(secs)}}
 }
 
+func (f *filter) handleListModels(ctx *voyhttp.StreamContext) {
+	seen := make(map[string]struct{})
+	addModel := func(m string) {
+		m = strings.TrimSpace(m)
+		if m == "" || m == "*" {
+			return
+		}
+		if f.vk != nil && aigw.CheckModelPermission(f.vk, m) != nil {
+			return
+		}
+		seen[m] = struct{}{}
+	}
+
+	poolNames := make(map[string]struct{})
+	if f.route != nil && f.route.AI != nil {
+		if f.route.AI.ProviderPool != "" {
+			poolNames[f.route.AI.ProviderPool] = struct{}{}
+		}
+		for _, mr := range f.route.AI.ModelRoutes {
+			addModel(mr.Model)
+			if mr.ProviderPool != "" {
+				poolNames[mr.ProviderPool] = struct{}{}
+			}
+		}
+	}
+	if f.snap != nil {
+		for pn := range poolNames {
+			pool, ok := f.snap.Pools[pn]
+			if !ok || pool == nil {
+				continue
+			}
+			for _, t := range pool.Targets {
+				for _, mm := range t.Models {
+					addModel(mm.RequestedModel)
+				}
+			}
+		}
+	}
+
+	models := make([]string, 0, len(seen))
+	for m := range seen {
+		models = append(models, m)
+	}
+	sort.Strings(models)
+
+	type modelEntry struct {
+		ID      string `json:"id"`
+		Object  string `json:"object"`
+		OwnedBy string `json:"owned_by"`
+	}
+	resp := struct {
+		Object string       `json:"object"`
+		Data   []modelEntry `json:"data"`
+	}{
+		Object: "list",
+		Data:   make([]modelEntry, 0, len(models)),
+	}
+	for _, m := range models {
+		resp.Data = append(resp.Data, modelEntry{
+			ID:      m,
+			Object:  "model",
+			OwnedBy: "aigw",
+		})
+	}
+	body, _ := json.Marshal(resp)
+	f.responseCode = nethttp.StatusOK
+	ctx.SendLocalReplyWithHeaders(nethttp.StatusOK, "application/json", body, nil)
+	if ctx.StreamInfo != nil {
+		ctx.StreamInfo.ResponseCode = nethttp.StatusOK
+	}
+}
+
 func (f *filter) sendAIError(ctx *voyhttp.StreamContext, status int, msg, errType, code string, extra voyhttp.HeaderMap) {
 	f.responseCode = status
 	f.failureReason = code
-	body := aigw.OpenAIErrorBody(msg, errType, code)
+	var body []byte
+	if f.downstreamProto == codec.ProtocolAnthropicMessages {
+		body, _ = json.Marshal(map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    errType,
+				"message": msg,
+			},
+		})
+	} else {
+		body = aigw.OpenAIErrorBody(msg, errType, code)
+	}
 	ctx.SendLocalReplyWithHeaders(status, "application/json", body, extra)
 	if ctx.StreamInfo != nil {
 		ctx.StreamInfo.ResponseCode = status

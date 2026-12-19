@@ -173,6 +173,11 @@ func NewFilterChain(factories []FilterFactory) *FilterChain {
 	return &FilterChain{factories: append([]FilterFactory(nil), factories...)}
 }
 
+// Factories returns a copy of the chain's base FilterFactories.
+func (c *FilterChain) Factories() []FilterFactory {
+	return append([]FilterFactory(nil), c.factories...)
+}
+
 // NewFilters instantiates one filter per stream.
 func (c *FilterChain) NewFilters() []StreamFilter {
 	out := make([]StreamFilter, 0, len(c.factories))

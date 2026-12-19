@@ -29,10 +29,13 @@ type SSEParser struct {
 	lineBuf []byte
 	dataBuf []byte
 
-	hasUsage         bool
-	promptTokens     int64
-	completionTokens int64
-	totalTokens      int64
+	hasUsage            bool
+	promptTokens        int64
+	completionTokens    int64
+	totalTokens         int64
+	cachedInputTokens   int64
+	cacheCreationTokens int64
+	reasoningTokens     int64
 
 	contentBytes int64
 	eventsSeen   int
@@ -46,12 +49,14 @@ type SSEParser struct {
 func NewSSEParser(reqBody []byte) *SSEParser {
 	var parsed struct {
 		Messages json.RawMessage `json:"messages"`
+		Input    json.RawMessage `json:"input"`
 	}
 	_ = json.Unmarshal(reqBody, &parsed)
-	promptEst := (int64(len(parsed.Messages)) + 3) / 4
-	if promptEst <= 0 {
-		promptEst = (int64(len(reqBody)) + 3) / 4
+	promptBytes := estimatedPromptTextBytes(parsed.Messages) + estimatedPromptTextBytes(parsed.Input)
+	if promptBytes <= 0 {
+		promptBytes = estimatedPromptTextBytes(reqBody)
 	}
+	promptEst := (promptBytes + 3) / 4
 	return &SSEParser{
 		promptEst: promptEst,
 	}
@@ -149,11 +154,17 @@ func (p *SSEParser) dispatchEvent() {
 			} `json:"delta"`
 		} `json:"choices"`
 		Usage *struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
-			CompletionTokens int64 `json:"completion_tokens"`
-			TotalTokens      int64 `json:"total_tokens"`
-			InputTokens      int64 `json:"input_tokens"`
-			OutputTokens     int64 `json:"output_tokens"`
+			PromptTokens        int64 `json:"prompt_tokens"`
+			CompletionTokens    int64 `json:"completion_tokens"`
+			TotalTokens         int64 `json:"total_tokens"`
+			InputTokens         int64 `json:"input_tokens"`
+			OutputTokens        int64 `json:"output_tokens"`
+			PromptTokensDetails *struct {
+				CachedTokens int64 `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			CompletionTokensDetails *struct {
+				ReasoningTokens int64 `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
 		} `json:"usage"`
 		Delta   json.RawMessage `json:"delta"`
 		Message *struct {
@@ -165,9 +176,15 @@ func (p *SSEParser) dispatchEvent() {
 		} `json:"message"`
 		Response *struct {
 			Usage *struct {
-				InputTokens  int64 `json:"input_tokens"`
-				OutputTokens int64 `json:"output_tokens"`
-				TotalTokens  int64 `json:"total_tokens"`
+				InputTokens        int64 `json:"input_tokens"`
+				OutputTokens       int64 `json:"output_tokens"`
+				TotalTokens        int64 `json:"total_tokens"`
+				InputTokensDetails *struct {
+					CachedTokens int64 `json:"cached_tokens"`
+				} `json:"input_tokens_details"`
+				OutputTokensDetails *struct {
+					ReasoningTokens int64 `json:"reasoning_tokens"`
+				} `json:"output_tokens_details"`
 			} `json:"usage"`
 		} `json:"response"`
 	}
@@ -187,6 +204,8 @@ func (p *SSEParser) dispatchEvent() {
 	case "message_start":
 		if ev.Message != nil && ev.Message.Usage != nil {
 			u := ev.Message.Usage
+			p.cachedInputTokens = u.CacheReadInputTokens
+			p.cacheCreationTokens = u.CacheCreationInputTokens
 			p.promptTokens = u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
 			p.totalTokens = p.promptTokens + p.completionTokens
 		}
@@ -205,7 +224,7 @@ func (p *SSEParser) dispatchEvent() {
 			if comp == 0 {
 				comp = ev.Usage.CompletionTokens
 			}
-			if comp > 0 {
+			if comp > 0 || p.promptTokens > 0 {
 				p.completionTokens = comp
 				p.totalTokens = p.promptTokens + p.completionTokens
 				p.hasUsage = true
@@ -231,6 +250,12 @@ func (p *SSEParser) dispatchEvent() {
 				p.promptTokens = u.InputTokens
 				p.completionTokens = u.OutputTokens
 				p.totalTokens = total
+				if u.InputTokensDetails != nil {
+					p.cachedInputTokens = u.InputTokensDetails.CachedTokens
+				}
+				if u.OutputTokensDetails != nil {
+					p.reasoningTokens = u.OutputTokensDetails.ReasoningTokens
+				}
 			}
 		}
 	}
@@ -255,6 +280,12 @@ func (p *SSEParser) dispatchEvent() {
 			p.promptTokens = u.PromptTokens
 			p.completionTokens = u.CompletionTokens
 			p.totalTokens = total
+			if u.PromptTokensDetails != nil {
+				p.cachedInputTokens = u.PromptTokensDetails.CachedTokens
+			}
+			if u.CompletionTokensDetails != nil {
+				p.reasoningTokens = u.CompletionTokensDetails.ReasoningTokens
+			}
 		}
 	}
 }
@@ -282,11 +313,14 @@ func (p *SSEParser) Finish(aborted bool) SSEParseResult {
 	switch {
 	case p.hasUsage:
 		res.Usage = Usage{
-			PromptTokens:     p.promptTokens,
-			CompletionTokens: p.completionTokens,
-			TotalTokens:      p.totalTokens,
-			Source:           TokenUsageUpstream,
-			PricingVersion:   "m5-stream",
+			PromptTokens:        p.promptTokens,
+			CompletionTokens:    p.completionTokens,
+			TotalTokens:         p.totalTokens,
+			CachedInputTokens:   p.cachedInputTokens,
+			CacheCreationTokens: p.cacheCreationTokens,
+			ReasoningTokens:     p.reasoningTokens,
+			Source:              TokenUsageUpstream,
+			PricingVersion:      "m5-stream",
 		}
 	case p.contentBytes > 0 || p.eventsSeen > 0:
 		comp := (p.contentBytes + 3) / 4

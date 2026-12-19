@@ -154,10 +154,16 @@ func (p *XDSProxy) runUpstreamSession(
 		return err
 	}
 
-	// Replay cached subscriptions from govoy on reconnect.
+	// Replay cached subscriptions from govoy on reconnect with cleared ResponseNonce.
 	mu.Lock()
 	for _, cached := range latestReqs {
-		if err := up.Send(cached); err != nil {
+		replay := &discoveryv3.DiscoveryRequest{
+			VersionInfo:   cached.GetVersionInfo(),
+			Node:          cached.GetNode(),
+			ResourceNames: append([]string(nil), cached.GetResourceNames()...),
+			TypeUrl:       cached.GetTypeUrl(),
+		}
+		if err := up.Send(replay); err != nil {
 			mu.Unlock()
 			return err
 		}

@@ -77,6 +77,7 @@ type AIGatewayConfig struct {
 type SecurityConfig struct {
 	AllowedProviderDomains []string `yaml:"allowed_provider_domains"`
 	BlockPrivateIPs        bool     `yaml:"block_private_ips"`
+	RequireAuth            *bool    `yaml:"require_auth,omitempty"`
 	MaxJSONDepth           int      `yaml:"max_json_depth"`
 	MaxModelLength         int      `yaml:"max_model_length"`
 	MaxFallbackAttempts    int      `yaml:"max_fallback_attempts"`
@@ -162,6 +163,20 @@ func (b *Bootstrap) Redacted() *Bootstrap {
 					tlsCopy.KeyFile = "[REDACTED]"
 				}
 				listenersCopy[i].TLS = &tlsCopy
+			}
+			if len(listenersCopy[i].FilterChains) > 0 {
+				fcCopy := make([]FilterChain, len(listenersCopy[i].FilterChains))
+				copy(fcCopy, listenersCopy[i].FilterChains)
+				for j := range fcCopy {
+					if fcCopy[j].TLS != nil {
+						tlsCopy := *fcCopy[j].TLS
+						if tlsCopy.KeyFile != "" {
+							tlsCopy.KeyFile = "[REDACTED]"
+						}
+						fcCopy[j].TLS = &tlsCopy
+					}
+				}
+				listenersCopy[i].FilterChains = fcCopy
 			}
 		}
 		cp.StaticResources.Listeners = listenersCopy
@@ -257,12 +272,21 @@ type Listener struct {
 	FilterChains             []FilterChain        `yaml:"filter_chains"`
 }
 
+// FilterChainMatch specifies connection-level match criteria for selecting a FilterChain.
+type FilterChainMatch struct {
+	DestinationPort      uint32   `yaml:"destination_port,omitempty"`
+	ServerNames          []string `yaml:"server_names,omitempty"`
+	TransportProtocol    string   `yaml:"transport_protocol,omitempty"`
+	ApplicationProtocols []string `yaml:"application_protocols,omitempty"`
+}
+
 // FilterChain is a list of network filters and the match conditions that
-// select it. Matching conditions (TLS SNI, ALPN, destination port) are
-// intentionally left for a later phase; the default chain is always used.
+// select it.
 type FilterChain struct {
-	Name    string         `yaml:"name"`
-	Filters []FilterConfig `yaml:"filters"`
+	Name    string               `yaml:"name"`
+	Match   *FilterChainMatch    `yaml:"filter_chain_match,omitempty"`
+	TLS     *DownstreamTLSConfig `yaml:"tls,omitempty"`
+	Filters []FilterConfig       `yaml:"filters"`
 }
 
 // FilterConfig is one named extension with an opaque typed_config.

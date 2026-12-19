@@ -144,7 +144,7 @@ func TestRedisQPMTPMConcurrencyAndQuotaAtomicity(t *testing.T) {
 	if err := eng.SettleQuota(ctx, qRes1, 200); err != nil {
 		t.Fatal(err)
 	}
-	cKey := fmt.Sprintf("aigw:quota:%s:%s:%s", qPol.Name, "team_1", qRes1.PeriodKey)
+	cKey := fmt.Sprintf("aigw:quota:{%s:%s}:%s", qPol.Name, "team_1", qRes1.PeriodKey)
 	if got := rs.Get(cKey); got != 200 {
 		t.Fatalf("quota counter after settle = %d, want 200", got)
 	}
@@ -163,7 +163,7 @@ func TestRedisQPMTPMConcurrencyAndQuotaAtomicity(t *testing.T) {
 	if got := rs.Get(cKey); got != 500 {
 		t.Fatalf("UNKNOWN quota must not be refunded: counter=%d, want 500", got)
 	}
-	if st := rs.HashField("aigw:quota:res:q-2", "state"); st != "UNKNOWN" {
+	if st := rs.HashField(fmt.Sprintf("aigw:quota:res:{%s:%s}:q-2", qPol.Name, "team_1"), "state"); st != "UNKNOWN" {
 		t.Fatalf("q-2 state = %q, want UNKNOWN", st)
 	}
 

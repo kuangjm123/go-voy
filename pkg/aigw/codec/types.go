@@ -15,6 +15,8 @@ const (
 	ProtocolOpenAIChat        Protocol = "API_STYLE_OPENAI_CHAT_COMPLETIONS"
 	ProtocolOpenAIResponses   Protocol = "API_STYLE_OPENAI_RESPONSES"
 	ProtocolAnthropicMessages Protocol = "API_STYLE_ANTHROPIC_MESSAGES"
+	ProtocolGemini            Protocol = "API_STYLE_GEMINI"
+	ProtocolOllama            Protocol = "API_STYLE_OLLAMA"
 )
 
 const (
@@ -31,10 +33,13 @@ type RequestMeta struct {
 
 // TokenCounts holds canonical integer token counts extracted from a reply.
 type TokenCounts struct {
-	PromptTokens     int64
-	CompletionTokens int64
-	TotalTokens      int64
-	Found            bool
+	PromptTokens        int64
+	CompletionTokens    int64
+	TotalTokens         int64
+	CachedInputTokens   int64
+	CacheCreationTokens int64
+	ReasoningTokens     int64
+	Found               bool
 }
 
 // ParseProtocol normalizes an API style string (proto enum string or short alias)
@@ -46,6 +51,10 @@ func ParseProtocol(apiStyle string) Protocol {
 		return ProtocolAnthropicMessages
 	case string(ProtocolOpenAIResponses), "OPENAI_RESPONSES", "RESPONSES":
 		return ProtocolOpenAIResponses
+	case string(ProtocolGemini), "GEMINI", "GOOGLE_GEMINI":
+		return ProtocolGemini
+	case string(ProtocolOllama), "OLLAMA":
+		return ProtocolOllama
 	default:
 		return ProtocolOpenAIChat
 	}
@@ -59,9 +68,29 @@ func DefaultPath(p Protocol) string {
 		return "/v1/messages"
 	case ProtocolOpenAIResponses:
 		return "/v1/responses"
+	case ProtocolGemini:
+		return "/v1beta/models/gemini-2.5-flash:generateContent"
+	case ProtocolOllama:
+		return "/api/chat"
 	default:
 		return "/v1/chat/completions"
 	}
+}
+
+// DefaultPathForModel returns the canonical upstream path for p, incorporating
+// model and streaming semantics when required by the wire protocol (e.g. Gemini).
+func DefaultPathForModel(p Protocol, model string, stream bool) string {
+	if p == ProtocolGemini {
+		m := strings.TrimSpace(model)
+		if m == "" {
+			m = "gemini-2.5-flash"
+		}
+		if stream {
+			return "/v1beta/models/" + m + ":streamGenerateContent"
+		}
+		return "/v1beta/models/" + m + ":generateContent"
+	}
+	return DefaultPath(p)
 }
 
 // DetectDownstreamProtocol infers the client's wire protocol from the request path
@@ -77,6 +106,10 @@ func DetectDownstreamProtocol(rawPath string, headerLookup func(string) string) 
 		return ProtocolAnthropicMessages
 	case strings.HasSuffix(path, "/responses"):
 		return ProtocolOpenAIResponses
+	case strings.Contains(path, ":generatecontent"), strings.Contains(path, ":streamgeneratecontent"):
+		return ProtocolGemini
+	case strings.HasSuffix(path, "/api/chat"), strings.HasSuffix(path, "/api/generate"):
+		return ProtocolOllama
 	case strings.HasSuffix(path, "/chat/completions"), strings.HasSuffix(path, "/completions"):
 		return ProtocolOpenAIChat
 	}
@@ -101,17 +134,22 @@ func ApplyUpstreamAuth(style Protocol, provider, apiKey string, headers nethttp.
 	headers.Del("Proxy-Authorization")
 	headers.Del("X-Api-Key")
 	headers.Del("Api-Key")
+	headers.Del("X-Goog-Api-Key")
 
 	provLower := strings.ToLower(strings.TrimSpace(provider))
 	switch {
 	case strings.Contains(provLower, "azure"):
 		headers.Set("Api-Key", apiKey)
+	case style == ProtocolGemini || provLower == "gemini" || provLower == "google":
+		headers.Set("X-Goog-Api-Key", apiKey)
 	case style == ProtocolAnthropicMessages || provLower == "anthropic":
 		headers.Set("X-Api-Key", apiKey)
 		if headers.Get("Anthropic-Version") == "" {
 			headers.Set("Anthropic-Version", DefaultAnthropicVersion)
 		}
 	default:
-		headers.Set("Authorization", "Bearer "+apiKey)
+		if apiKey != "" {
+			headers.Set("Authorization", "Bearer "+apiKey)
+		}
 	}
 }

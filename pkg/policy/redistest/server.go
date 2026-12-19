@@ -20,6 +20,7 @@ type Server struct {
 	ln     net.Listener
 	mu     sync.Mutex
 	kv     map[string]string
+	exp    map[string]time.Time
 	hashes map[string]map[string]string
 	zsets  map[string]map[string]int64
 	conns  map[net.Conn]struct{}
@@ -37,6 +38,7 @@ func New(t testing.TB) *Server {
 	s := &Server{
 		ln:     ln,
 		kv:     make(map[string]string),
+		exp:    make(map[string]time.Time),
 		hashes: make(map[string]map[string]string),
 		zsets:  make(map[string]map[string]int64),
 		conns:  make(map[net.Conn]struct{}),
@@ -139,6 +141,53 @@ func (s *Server) serveConn(c net.Conn) {
 			_, _ = w.WriteString("+PONG\r\n")
 		case "AUTH", "SELECT":
 			_, _ = w.WriteString("+OK\r\n")
+		case "SET":
+			if len(args) < 3 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				s.kv[args[1]] = args[2]
+				delete(s.exp, args[1])
+				for i := 3; i+1 < len(args); i += 2 {
+					opt := strings.ToUpper(args[i])
+					n, err := strconv.ParseInt(args[i+1], 10, 64)
+					if err == nil && n > 0 {
+						switch opt {
+						case "PX":
+							s.exp[args[1]] = time.Now().Add(time.Duration(n) * time.Millisecond)
+						case "EX":
+							s.exp[args[1]] = time.Now().Add(time.Duration(n) * time.Second)
+						}
+					}
+				}
+				s.mu.Unlock()
+				_, _ = w.WriteString("+OK\r\n")
+			}
+		case "PTTL":
+			if len(args) < 2 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				_, exists := s.kv[args[1]]
+				expAt, hasExp := s.exp[args[1]]
+				if exists && hasExp && !time.Now().Before(expAt) {
+					delete(s.kv, args[1])
+					delete(s.exp, args[1])
+					exists = false
+				}
+				s.mu.Unlock()
+				if !exists {
+					_, _ = w.WriteString(":-2\r\n")
+				} else if !hasExp {
+					_, _ = w.WriteString(":-1\r\n")
+				} else {
+					ms := time.Until(expAt).Milliseconds()
+					if ms < 1 {
+						ms = 1
+					}
+					_, _ = fmt.Fprintf(w, ":%d\r\n", ms)
+				}
+			}
 		case "GET":
 			if len(args) < 2 {
 				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")

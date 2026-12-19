@@ -18,7 +18,9 @@ type BootstrapOptions struct {
 	XDSProxyAddress   string
 	RedisAddress      string
 	UsageAddress      string
+	UsageInsecure     bool
 	BillingAddress    string
+	BillingInsecure   bool
 	HTTPPort          int
 }
 
@@ -105,9 +107,17 @@ func RenderBootstrap(opts BootstrapOptions) ([]byte, error) {
 	}
 	if opts.UsageAddress != "" && cfg.AIGateway != nil && cfg.AIGateway.Reporting != nil && cfg.AIGateway.Reporting.Usage != nil {
 		cfg.AIGateway.Reporting.Usage.GRPCAddress = opts.UsageAddress
+		if opts.UsageInsecure {
+			cfg.AIGateway.Reporting.Usage.Insecure = true
+			cfg.AIGateway.Reporting.Usage.TLS = nil
+		}
 	}
 	if opts.BillingAddress != "" && cfg.AIGateway != nil && cfg.AIGateway.Reporting != nil && cfg.AIGateway.Reporting.Billing != nil {
 		cfg.AIGateway.Reporting.Billing.GRPCAddress = opts.BillingAddress
+		if opts.BillingInsecure {
+			cfg.AIGateway.Reporting.Billing.Insecure = true
+			cfg.AIGateway.Reporting.Billing.TLS = nil
+		}
 	}
 
 	cfg.ApplyDefaults()
