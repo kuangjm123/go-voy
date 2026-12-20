@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	nethttp "net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,6 +105,7 @@ type filter struct {
 	guardState       *guardrails.RequestState
 	cacheReqBody     []byte
 	streamBlocked    bool
+	modelRoute       parsedModelRoute
 }
 
 func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, endStream bool) voyhttp.FilterHeadersStatus {
@@ -124,12 +124,20 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		f.requestID = ctx.StreamInfo.RequestID
 	}
 
+	var parsedModel parsedModelRoute
+	if ctx.Request != nil {
+		parsedModel = parseModelEndpoint(ctx.Request.Method, ctx.Request.Path)
+	}
+
 	provider := f.deps.RouteHandle.Get()
 	if provider == nil {
 		f.sendAIError(ctx, 503, "route configuration warming", "server_error", "warming", nil)
 		return voyhttp.StopIterationHeaders
 	}
 	route := provider.Match(ctx.Request)
+	if route == nil && isRootLevelModelEndpoint(parsedModel.kind, f.apiPath) {
+		route = matchDefaultV1Route(provider, ctx.Request)
+	}
 	if route == nil {
 		f.sendAIError(ctx, 404, "no route match", "invalid_request_error", "no_route", nil)
 		return voyhttp.StopIterationHeaders
@@ -139,6 +147,7 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 	}
 	f.route = route
 	f.isAIRoute = true
+	f.modelRoute = parsedModel
 
 	snap := f.deps.Snapshots.Get()
 	if snap == nil {
@@ -147,6 +156,13 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 	}
 	f.snap = snap
 	f.configGen = snap.Generation
+
+	// /api/version is an unauthenticated Ollama capability probe (like /healthz);
+	// all other model listing endpoints enforce VirtualKey auth + permissions.
+	if parsedModel.kind == modelEndpointOllamaVersion {
+		f.handleOllamaVersion(ctx)
+		return voyhttp.StopIterationHeaders
+	}
 
 	if f.deps.RequireAuth || len(snap.VirtualKeys) > 0 {
 		vk, id, authErr := aigw.AuthenticateVirtualKeyHeaders(snap, f.deps.Secrets, ctx.Request.Headers.Get("Authorization"), ctx.Request.Headers.Get("X-Api-Key"))
@@ -168,12 +184,16 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		f.identity = &id
 	}
 
-	if ctx.Request != nil && strings.EqualFold(ctx.Request.Method, nethttp.MethodGet) && strings.HasSuffix(strings.TrimRight(f.apiPath, "/"), "/models") {
-		f.handleListModels(ctx)
+	if parsedModel.kind != modelEndpointNone && parsedModel.kind != modelEndpointOllamaShow {
+		f.handleModelEndpoint(ctx, parsedModel)
 		return voyhttp.StopIterationHeaders
 	}
 
 	if endStream {
+		if parsedModel.kind == modelEndpointOllamaShow {
+			f.handleOllamaShow(ctx)
+			return voyhttp.StopIterationHeaders
+		}
 		f.sendAIError(ctx, 400, "request body is required for AI route", "invalid_request_error", "invalid_request", nil)
 		return voyhttp.StopIterationHeaders
 	}
@@ -183,6 +203,10 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool) voyhttp.FilterDataStatus {
 	if !endStream || f.route == nil || f.route.AI == nil {
 		return voyhttp.ContinueData
+	}
+	if f.modelRoute.kind == modelEndpointOllamaShow {
+		f.handleOllamaShow(ctx)
+		return voyhttp.StopIterationData
 	}
 
 	if f.deps.Metrics != nil && f.deps.Metrics.ActiveRequests != nil {
@@ -1019,78 +1043,6 @@ func retryAfterHeader(d time.Duration) voyhttp.HeaderMap {
 		secs = 1
 	}
 	return voyhttp.HeaderMap{"Retry-After": []string{strconv.Itoa(secs)}}
-}
-
-func (f *filter) handleListModels(ctx *voyhttp.StreamContext) {
-	seen := make(map[string]struct{})
-	addModel := func(m string) {
-		m = strings.TrimSpace(m)
-		if m == "" || m == "*" {
-			return
-		}
-		if f.vk != nil && aigw.CheckModelPermission(f.vk, m) != nil {
-			return
-		}
-		seen[m] = struct{}{}
-	}
-
-	poolNames := make(map[string]struct{})
-	if f.route != nil && f.route.AI != nil {
-		if f.route.AI.ProviderPool != "" {
-			poolNames[f.route.AI.ProviderPool] = struct{}{}
-		}
-		for _, mr := range f.route.AI.ModelRoutes {
-			addModel(mr.Model)
-			if mr.ProviderPool != "" {
-				poolNames[mr.ProviderPool] = struct{}{}
-			}
-		}
-	}
-	if f.snap != nil {
-		for pn := range poolNames {
-			pool, ok := f.snap.Pools[pn]
-			if !ok || pool == nil {
-				continue
-			}
-			for _, t := range pool.Targets {
-				for _, mm := range t.Models {
-					addModel(mm.RequestedModel)
-				}
-			}
-		}
-	}
-
-	models := make([]string, 0, len(seen))
-	for m := range seen {
-		models = append(models, m)
-	}
-	sort.Strings(models)
-
-	type modelEntry struct {
-		ID      string `json:"id"`
-		Object  string `json:"object"`
-		OwnedBy string `json:"owned_by"`
-	}
-	resp := struct {
-		Object string       `json:"object"`
-		Data   []modelEntry `json:"data"`
-	}{
-		Object: "list",
-		Data:   make([]modelEntry, 0, len(models)),
-	}
-	for _, m := range models {
-		resp.Data = append(resp.Data, modelEntry{
-			ID:      m,
-			Object:  "model",
-			OwnedBy: "aigw",
-		})
-	}
-	body, _ := json.Marshal(resp)
-	f.responseCode = nethttp.StatusOK
-	ctx.SendLocalReplyWithHeaders(nethttp.StatusOK, "application/json", body, nil)
-	if ctx.StreamInfo != nil {
-		ctx.StreamInfo.ResponseCode = nethttp.StatusOK
-	}
 }
 
 func (f *filter) sendAIError(ctx *voyhttp.StreamContext, status int, msg, errType, code string, extra voyhttp.HeaderMap) {

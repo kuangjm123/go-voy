@@ -42,8 +42,9 @@ type HCM struct {
 	stats       *hcmStats
 	trustedNets []*net.IPNet
 
-	buf    []byte
-	closed bool
+	buf          []byte
+	sentContinue bool
+	closed       bool
 }
 
 // New creates a network filter factory.
@@ -100,6 +101,13 @@ func (h *HCM) OnData(data *buffer.Buffer, endStream bool) network.FilterStatus {
 				h.close()
 				return network.StopIteration
 			}
+			if !h.sentContinue && wants100Continue(h.buf) {
+				h.sentContinue = true
+				if err := h.callbacks.Write([]byte("HTTP/1.1 100 Continue\r\n\r\n")); err != nil {
+					h.close()
+					return network.StopIteration
+				}
+			}
 			if len(h.buf) > 0 {
 				setConnReadTimeout(conn, h.cfg.HeaderReadTimeout.Std())
 			}
@@ -110,6 +118,7 @@ func (h *HCM) OnData(data *buffer.Buffer, endStream bool) network.FilterStatus {
 			return network.StopIteration
 		}
 		h.buf = h.buf[consumed:]
+		h.sentContinue = false
 
 		// Clear read deadline while request executes; watchDownstreamClose manages
 		// its own socket monitoring for active streams.
@@ -481,6 +490,15 @@ func (h *HCM) writeResponse(resp *voyhttp.Response, keepAlive, head bool, versio
 		return 0
 	}
 	return len(data)
+}
+
+func wants100Continue(buf []byte) bool {
+	end := bytes.Index(buf, []byte("\r\n\r\n"))
+	if end <= 0 {
+		return false
+	}
+	head := strings.ToLower(string(buf[:end]))
+	return strings.Contains(head, "\r\nexpect:") && strings.Contains(head, "100-continue")
 }
 
 func (h *HCM) close() {

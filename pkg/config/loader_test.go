@@ -177,7 +177,7 @@ static_resources:
 }
 
 func TestLoadExampleConfigs(t *testing.T) {
-	for _, rel := range []string{"../../configs/bootstrap.yaml", "../../configs/ads-bootstrap.yaml", "../../configs/tcp-proxy.yaml", "../../configs/aigw-m2-bootstrap.yaml", "../../configs/aigw-m3-bootstrap.yaml", "../../configs/aigw-m4-bootstrap.yaml", "../../configs/aigw-m5-bootstrap.yaml", "../../configs/aigw-m6-bootstrap.yaml"} {
+	for _, rel := range []string{"../../configs/bootstrap.yaml", "../../configs/ads-bootstrap.yaml", "../../configs/tcp-proxy.yaml", "../../configs/aigw-dev-bootstrap.yaml", "../../configs/docker-bootstrap.yaml", "../../configs/aigw-m2-bootstrap.yaml", "../../configs/aigw-m3-bootstrap.yaml", "../../configs/aigw-m4-bootstrap.yaml", "../../configs/aigw-m5-bootstrap.yaml", "../../configs/aigw-m6-bootstrap.yaml"} {
 		if _, err := Load(rel); err != nil {
 			t.Fatalf("Load(%s): %v", rel, err)
 		}

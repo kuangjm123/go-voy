@@ -285,13 +285,14 @@ func (p *connPool) roundTrip(ctx context.Context, req *nethttp.Request) (*nethtt
 	}()
 
 	req.Close = false
+	req.Header.Del("Expect")
 	if err := req.Write(pc.conn); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, err
 	}
-	resp, err := nethttp.ReadResponse(pc.reader, req)
+	resp, err := readFinalHTTPResponse(pc.reader, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -363,10 +364,11 @@ func (p *connPool) roundTripStream(ctx context.Context, req *nethttp.Request, he
 	}
 
 	req.Close = false
+	req.Header.Del("Expect")
 	if err := req.Write(pc.conn); err != nil {
 		return fail(err)
 	}
-	resp, err := nethttp.ReadResponse(pc.reader, req)
+	resp, err := readFinalHTTPResponse(pc.reader, req)
 	if err != nil {
 		return fail(err)
 	}
@@ -390,6 +392,25 @@ func (p *connPool) roundTripStream(ctx context.Context, req *nethttp.Request, he
 		onFinish:    onFinish,
 	}
 	return resp, nil
+}
+
+// readFinalHTTPResponse skips any 1xx interim responses (e.g. 100 Continue,
+// 102 Processing, 103 Early Hints) and returns the final HTTP response.
+func readFinalHTTPResponse(r *bufio.Reader, req *nethttp.Request) (*nethttp.Response, error) {
+	for i := 0; i < 8; i++ {
+		resp, err := nethttp.ReadResponse(r, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != nethttp.StatusSwitchingProtocols {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			continue
+		}
+		return resp, nil
+	}
+	return nil, errors.New("too many 1xx interim upstream responses")
 }
 
 type streamBody struct {

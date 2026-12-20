@@ -9,6 +9,7 @@ coverage.*
 
 # Logs & runtime data
 /logs/
+/var/
 *.log
 *.db
 *.sqlite
