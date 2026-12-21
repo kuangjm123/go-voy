@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -21,6 +22,10 @@ type BootstrapOptions struct {
 	UsageInsecure     bool
 	BillingAddress    string
 	BillingInsecure   bool
+	ReportingBackend  string   // "" | "grpc" | "kafka"
+	KafkaBrokers      []string // optional override when ReportingBackend == "kafka"
+	KafkaUsageTopic   string
+	KafkaBillingTopic string
 	HTTPPort          int
 }
 
@@ -105,19 +110,9 @@ func RenderBootstrap(opts BootstrapOptions) ([]byte, error) {
 		}
 		cfg.AIGateway.PolicyStore.Redis.Address = opts.RedisAddress
 	}
-	if opts.UsageAddress != "" && cfg.AIGateway != nil && cfg.AIGateway.Reporting != nil && cfg.AIGateway.Reporting.Usage != nil {
-		cfg.AIGateway.Reporting.Usage.GRPCAddress = opts.UsageAddress
-		if opts.UsageInsecure {
-			cfg.AIGateway.Reporting.Usage.Insecure = true
-			cfg.AIGateway.Reporting.Usage.TLS = nil
-		}
-	}
-	if opts.BillingAddress != "" && cfg.AIGateway != nil && cfg.AIGateway.Reporting != nil && cfg.AIGateway.Reporting.Billing != nil {
-		cfg.AIGateway.Reporting.Billing.GRPCAddress = opts.BillingAddress
-		if opts.BillingInsecure {
-			cfg.AIGateway.Reporting.Billing.Insecure = true
-			cfg.AIGateway.Reporting.Billing.TLS = nil
-		}
+	if cfg.AIGateway != nil && cfg.AIGateway.Reporting != nil {
+		applyAgentReportingChannel(cfg.AIGateway.Reporting.Usage, opts.ReportingBackend, opts.UsageAddress, opts.UsageInsecure, opts.KafkaBrokers, opts.KafkaUsageTopic, "aigw.usage.v1")
+		applyAgentReportingChannel(cfg.AIGateway.Reporting.Billing, opts.ReportingBackend, opts.BillingAddress, opts.BillingInsecure, opts.KafkaBrokers, opts.KafkaBillingTopic, "aigw.billing.v1")
 	}
 
 	cfg.ApplyDefaults()
@@ -125,4 +120,44 @@ func RenderBootstrap(opts BootstrapOptions) ([]byte, error) {
 		return nil, err
 	}
 	return yaml.Marshal(cfg)
+}
+
+func applyAgentReportingChannel(
+	ch *config.ReportChannelConfig,
+	reportingBackend string,
+	grpcAddr string,
+	grpcInsecure bool,
+	kafkaBrokers []string,
+	kafkaTopic string,
+	defaultTopic string,
+) {
+	if ch == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(reportingBackend), "kafka") || ch.EffectiveBackend() == "kafka" {
+		ch.Backend = "kafka"
+		ch.GRPCAddress = ""
+		ch.ServerName = ""
+		ch.TLS = nil
+		ch.Insecure = false
+		if ch.Kafka == nil {
+			ch.Kafka = &config.KafkaChannelConfig{}
+		}
+		if len(kafkaBrokers) > 0 {
+			ch.Kafka.Brokers = append([]string(nil), kafkaBrokers...)
+		}
+		if strings.TrimSpace(kafkaTopic) != "" {
+			ch.Kafka.Topic = strings.TrimSpace(kafkaTopic)
+		} else if ch.Kafka.Topic == "" {
+			ch.Kafka.Topic = defaultTopic
+		}
+		return
+	}
+	if grpcAddr != "" {
+		ch.GRPCAddress = grpcAddr
+		if grpcInsecure {
+			ch.Insecure = true
+			ch.TLS = nil
+		}
+	}
 }

@@ -68,24 +68,6 @@ func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDi
 		}
 	}
 
-	polEngine, err := policy.NewEngine(redisCfg, registry)
-	if err != nil {
-		return nil, err
-	}
-
-	usageRep, err := report.NewGRPCUsageReporter(usageCfg, registry, reportDialOpts...)
-	if err != nil {
-		_ = polEngine.Close()
-		return nil, err
-	}
-
-	billingRep, err := report.NewGRPCBillingReporter(billingCfg, registry, reportDialOpts...)
-	if err != nil {
-		_ = usageRep.Close(context.Background())
-		_ = polEngine.Close()
-		return nil, err
-	}
-
 	var (
 		nodeID   string
 		security *aigw.SecurityPolicy
@@ -95,6 +77,24 @@ func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDi
 		if cfg.AIGateway != nil {
 			security = buildSecurityPolicy(cfg.AIGateway.Security)
 		}
+	}
+
+	polEngine, err := policy.NewEngine(redisCfg, registry)
+	if err != nil {
+		return nil, err
+	}
+
+	usageRep, err := report.NewUsageReporter(usageCfg, nodeID, registry, reportDialOpts...)
+	if err != nil {
+		_ = polEngine.Close()
+		return nil, err
+	}
+
+	billingRep, err := report.NewBillingReporter(billingCfg, nodeID, registry, reportDialOpts...)
+	if err != nil {
+		_ = usageRep.Close(context.Background())
+		_ = polEngine.Close()
+		return nil, err
 	}
 
 	selector := aigw.NewPoolSelector()

@@ -78,28 +78,8 @@ func (b *Bootstrap) ApplyEnvOverrides() {
 			}
 		}
 		if b.AIGateway.Reporting != nil {
-			if b.AIGateway.Reporting.Usage != nil {
-				if v := strings.TrimSpace(os.Getenv("AIGW_USAGE_GRPC_ADDRESS")); v != "" {
-					b.AIGateway.Reporting.Usage.GRPCAddress = v
-				} else if cpHost != "" {
-					usagePort := strings.TrimSpace(os.Getenv("AIGW_USAGE_PORT"))
-					if usagePort == "" {
-						usagePort = "18011"
-					}
-					b.AIGateway.Reporting.Usage.GRPCAddress = net.JoinHostPort(cpHost, usagePort)
-				}
-			}
-			if b.AIGateway.Reporting.Billing != nil {
-				if v := strings.TrimSpace(os.Getenv("AIGW_BILLING_GRPC_ADDRESS")); v != "" {
-					b.AIGateway.Reporting.Billing.GRPCAddress = v
-				} else if cpHost != "" {
-					billingPort := strings.TrimSpace(os.Getenv("AIGW_BILLING_PORT"))
-					if billingPort == "" {
-						billingPort = "18012"
-					}
-					b.AIGateway.Reporting.Billing.GRPCAddress = net.JoinHostPort(cpHost, billingPort)
-				}
-			}
+			applyReportChannelEnv("usage", b.AIGateway.Reporting.Usage, cpHost, "AIGW_USAGE_GRPC_ADDRESS", "AIGW_USAGE_PORT", "18011", "AIGW_USAGE_BACKEND", "AIGW_KAFKA_USAGE_TOPIC", "aigw.usage.v1", "AIGW_KAFKA_USAGE_REQUIRED_ACKS")
+			applyReportChannelEnv("billing", b.AIGateway.Reporting.Billing, cpHost, "AIGW_BILLING_GRPC_ADDRESS", "AIGW_BILLING_PORT", "18012", "AIGW_BILLING_BACKEND", "AIGW_KAFKA_BILLING_TOPIC", "aigw.billing.v1", "AIGW_KAFKA_BILLING_REQUIRED_ACKS")
 		}
 	}
 }
@@ -361,32 +341,219 @@ func validateAIGateway(b *Bootstrap) error {
 	return nil
 }
 
+func applyReportChannelEnv(
+	_ string,
+	ch *ReportChannelConfig,
+	cpHost string,
+	grpcAddrEnv, grpcPortEnv, defaultPort string,
+	chanBackendEnv, topicEnv, defaultTopic, acksEnv string,
+) {
+	if ch == nil {
+		return
+	}
+	envBackend := strings.ToLower(strings.TrimSpace(os.Getenv(chanBackendEnv)))
+	if envBackend == "" {
+		envBackend = strings.ToLower(strings.TrimSpace(os.Getenv("AIGW_REPORTING_BACKEND")))
+	}
+	if envBackend != "" {
+		ch.Backend = envBackend
+	}
+
+	brokers := splitCSVEnv(os.Getenv("AIGW_KAFKA_BROKERS"))
+	envSwitchedToKafka := envBackend == "kafka" ||
+		(strings.TrimSpace(ch.Backend) == "" && len(brokers) > 0 && strings.TrimSpace(os.Getenv(grpcAddrEnv)) == "")
+	if envSwitchedToKafka {
+		ch.Backend = "kafka"
+		ch.GRPCAddress = ""
+		ch.ServerName = ""
+		ch.TLS = nil
+		ch.Insecure = false
+	}
+
+	if ch.EffectiveBackend() == "kafka" {
+		if ch.Kafka == nil {
+			ch.Kafka = &KafkaChannelConfig{}
+		}
+		if len(brokers) > 0 {
+			ch.Kafka.Brokers = brokers
+		}
+		if v := strings.TrimSpace(os.Getenv(topicEnv)); v != "" {
+			ch.Kafka.Topic = v
+		} else if ch.Kafka.Topic == "" {
+			ch.Kafka.Topic = defaultTopic
+		}
+		if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_CLIENT_ID")); v != "" {
+			ch.Kafka.ClientID = v
+		}
+		if v := strings.TrimSpace(os.Getenv(acksEnv)); v != "" {
+			ch.Kafka.RequiredAcks = strings.ToLower(v)
+		}
+		if v := strings.TrimSpace(os.Getenv("AIGW_KAFKA_COMPRESSION")); v != "" {
+			ch.Kafka.Compression = strings.ToLower(v)
+		}
+		applyKafkaSecurityEnv(ch.Kafka)
+		return
+	}
+
+	if v := strings.TrimSpace(os.Getenv(grpcAddrEnv)); v != "" {
+		ch.GRPCAddress = v
+	} else if cpHost != "" {
+		port := strings.TrimSpace(os.Getenv(grpcPortEnv))
+		if port == "" {
+			port = defaultPort
+		}
+		ch.GRPCAddress = net.JoinHostPort(cpHost, port)
+	}
+}
+
+func applyKafkaSecurityEnv(k *KafkaChannelConfig) {
+	if k == nil {
+		return
+	}
+	tlsEnabledEnv := strings.TrimSpace(os.Getenv("AIGW_KAFKA_TLS_ENABLED"))
+	caFile := strings.TrimSpace(os.Getenv("AIGW_KAFKA_TLS_CA_FILE"))
+	certFile := strings.TrimSpace(os.Getenv("AIGW_KAFKA_TLS_CERT_FILE"))
+	keyFile := strings.TrimSpace(os.Getenv("AIGW_KAFKA_TLS_KEY_FILE"))
+	skipVerify := strings.TrimSpace(os.Getenv("AIGW_KAFKA_TLS_INSECURE_SKIP_VERIFY"))
+	if tlsEnabledEnv != "" || caFile != "" || certFile != "" || keyFile != "" || skipVerify != "" {
+		if k.TLS == nil {
+			k.TLS = &KafkaTLSConfig{}
+		}
+		if tlsEnabledEnv != "" {
+			k.TLS.Enabled = strings.EqualFold(tlsEnabledEnv, "true") || tlsEnabledEnv == "1"
+		} else if caFile != "" || certFile != "" || keyFile != "" {
+			k.TLS.Enabled = true
+		}
+		if caFile != "" {
+			k.TLS.CAFile = caFile
+		}
+		if certFile != "" {
+			k.TLS.CertFile = certFile
+		}
+		if keyFile != "" {
+			k.TLS.KeyFile = keyFile
+		}
+		if skipVerify != "" {
+			k.TLS.InsecureSkipVerify = strings.EqualFold(skipVerify, "true") || skipVerify == "1"
+		}
+	}
+
+	mech := strings.TrimSpace(os.Getenv("AIGW_KAFKA_SASL_MECHANISM"))
+	userEnv := strings.TrimSpace(os.Getenv("AIGW_KAFKA_SASL_USERNAME_ENV"))
+	passEnv := strings.TrimSpace(os.Getenv("AIGW_KAFKA_SASL_PASSWORD_ENV"))
+	if mech != "" || userEnv != "" || passEnv != "" {
+		if k.SASL == nil {
+			k.SASL = &KafkaSASLConfig{}
+		}
+		if mech != "" {
+			k.SASL.Mechanism = strings.ToUpper(mech)
+		}
+		if userEnv != "" {
+			k.SASL.UsernameEnv = userEnv
+		} else if k.SASL.UsernameEnv == "" {
+			k.SASL.UsernameEnv = "AIGW_KAFKA_SASL_USERNAME"
+		}
+		if passEnv != "" {
+			k.SASL.PasswordEnv = passEnv
+		} else if k.SASL.PasswordEnv == "" {
+			k.SASL.PasswordEnv = "AIGW_KAFKA_SASL_PASSWORD"
+		}
+	}
+}
+
+func splitCSVEnv(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func validateReportChannel(name string, ch *ReportChannelConfig, requireOutbox bool) error {
 	if ch == nil {
 		return nil
 	}
 	prefix := "ai_gateway.reporting." + name
-	if ch.GRPCAddress == "" {
-		return fmt.Errorf("%s: grpc_address is required", prefix)
+	backend := ch.EffectiveBackend()
+	hasGRPC := strings.TrimSpace(ch.GRPCAddress) != ""
+	hasKafka := ch.Kafka != nil && len(ch.Kafka.Brokers) > 0
+	if hasGRPC && hasKafka {
+		return fmt.Errorf("%s: grpc_address and kafka.brokers cannot both be configured (single backend per channel)", prefix)
 	}
-	if !strings.HasPrefix(ch.GRPCAddress, "unix://") {
-		if _, _, err := net.SplitHostPort(ch.GRPCAddress); err != nil {
-			return fmt.Errorf("%s: invalid grpc_address %q: %w", prefix, ch.GRPCAddress, err)
+
+	switch backend {
+	case "grpc":
+		if ch.GRPCAddress == "" {
+			return fmt.Errorf("%s: grpc_address is required", prefix)
 		}
+		if !strings.HasPrefix(ch.GRPCAddress, "unix://") {
+			if _, _, err := net.SplitHostPort(ch.GRPCAddress); err != nil {
+				return fmt.Errorf("%s: invalid grpc_address %q: %w", prefix, ch.GRPCAddress, err)
+			}
+		}
+		if ch.TLS != nil {
+			if ch.Insecure {
+				return fmt.Errorf("%s: tls and insecure cannot both be set", prefix)
+			}
+			if ch.TLS.CAFile == "" {
+				return fmt.Errorf("%s.tls: ca_file is required", prefix)
+			}
+			if (ch.TLS.CertFile == "") != (ch.TLS.KeyFile == "") {
+				return fmt.Errorf("%s.tls: cert_file and key_file must be set together", prefix)
+			}
+		} else if !ch.Insecure {
+			return fmt.Errorf("%s: either tls or insecure: true is required", prefix)
+		}
+	case "kafka":
+		if ch.Kafka == nil {
+			return fmt.Errorf("%s: kafka configuration is required when backend=kafka", prefix)
+		}
+		if len(ch.Kafka.Brokers) == 0 {
+			return fmt.Errorf("%s.kafka: at least one broker is required", prefix)
+		}
+		for i, b := range ch.Kafka.Brokers {
+			if _, _, err := net.SplitHostPort(strings.TrimSpace(b)); err != nil {
+				return fmt.Errorf("%s.kafka: brokers[%d] %q invalid: %w", prefix, i, b, err)
+			}
+		}
+		if strings.TrimSpace(ch.Kafka.Topic) == "" {
+			return fmt.Errorf("%s.kafka: topic is required", prefix)
+		}
+		switch strings.ToLower(strings.TrimSpace(ch.Kafka.RequiredAcks)) {
+		case "", "all", "leader", "none":
+		default:
+			return fmt.Errorf("%s.kafka: unsupported required_acks %q (supported: all, leader, none)", prefix, ch.Kafka.RequiredAcks)
+		}
+		switch strings.ToLower(strings.TrimSpace(ch.Kafka.Compression)) {
+		case "", "snappy", "lz4", "gzip", "none":
+		default:
+			return fmt.Errorf("%s.kafka: unsupported compression %q (supported: snappy, lz4, gzip, none)", prefix, ch.Kafka.Compression)
+		}
+		if ch.Kafka.TLS != nil && ch.Kafka.TLS.Enabled {
+			if (ch.Kafka.TLS.CertFile == "") != (ch.Kafka.TLS.KeyFile == "") {
+				return fmt.Errorf("%s.kafka.tls: cert_file and key_file must be set together", prefix)
+			}
+		}
+		if ch.Kafka.SASL != nil && strings.TrimSpace(ch.Kafka.SASL.Mechanism) != "" {
+			switch strings.ToUpper(strings.TrimSpace(ch.Kafka.SASL.Mechanism)) {
+			case "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512":
+			default:
+				return fmt.Errorf("%s.kafka.sasl: unsupported mechanism %q", prefix, ch.Kafka.SASL.Mechanism)
+			}
+			if strings.TrimSpace(ch.Kafka.SASL.UsernameEnv) == "" || strings.TrimSpace(ch.Kafka.SASL.PasswordEnv) == "" {
+				return fmt.Errorf("%s.kafka.sasl: username_env and password_env are required", prefix)
+			}
+		}
+	default:
+		return fmt.Errorf("%s: unsupported backend %q (supported: grpc, kafka)", prefix, ch.Backend)
 	}
-	if ch.TLS != nil {
-		if ch.Insecure {
-			return fmt.Errorf("%s: tls and insecure cannot both be set", prefix)
-		}
-		if ch.TLS.CAFile == "" {
-			return fmt.Errorf("%s.tls: ca_file is required", prefix)
-		}
-		if (ch.TLS.CertFile == "") != (ch.TLS.KeyFile == "") {
-			return fmt.Errorf("%s.tls: cert_file and key_file must be set together", prefix)
-		}
-	} else if !ch.Insecure {
-		return fmt.Errorf("%s: either tls or insecure: true is required", prefix)
-	}
+
 	if requireOutbox && strings.TrimSpace(ch.OutboxDir) == "" {
 		return fmt.Errorf("%s: outbox_dir is required", prefix)
 	}

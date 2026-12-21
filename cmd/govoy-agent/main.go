@@ -41,13 +41,25 @@ func main() {
 	if caAddr == "" && cpHost != "" {
 		caAddr = net.JoinHostPort(cpHost, envOr("AIGW_CA_PORT", "18013"))
 	}
-	usageAddr := os.Getenv("AIGW_USAGE_GRPC_ADDRESS")
-	if usageAddr == "" && cpHost != "" {
-		usageAddr = net.JoinHostPort(cpHost, envOr("AIGW_USAGE_PORT", "18011"))
-	}
-	billingAddr := os.Getenv("AIGW_BILLING_GRPC_ADDRESS")
-	if billingAddr == "" && cpHost != "" {
-		billingAddr = net.JoinHostPort(cpHost, envOr("AIGW_BILLING_PORT", "18012"))
+	reportingBackend := strings.ToLower(strings.TrimSpace(os.Getenv("AIGW_REPORTING_BACKEND")))
+	kafkaBrokersRaw := strings.TrimSpace(os.Getenv("AIGW_KAFKA_BROKERS"))
+	useKafka := reportingBackend == "kafka" ||
+		(reportingBackend == "" && kafkaBrokersRaw != "" &&
+			strings.TrimSpace(os.Getenv("AIGW_USAGE_GRPC_ADDRESS")) == "" &&
+			strings.TrimSpace(os.Getenv("AIGW_BILLING_GRPC_ADDRESS")) == "")
+
+	var usageAddr, billingAddr string
+	if !useKafka {
+		usageAddr = os.Getenv("AIGW_USAGE_GRPC_ADDRESS")
+		if usageAddr == "" && cpHost != "" {
+			usageAddr = net.JoinHostPort(cpHost, envOr("AIGW_USAGE_PORT", "18011"))
+		}
+		billingAddr = os.Getenv("AIGW_BILLING_GRPC_ADDRESS")
+		if billingAddr == "" && cpHost != "" {
+			billingAddr = net.JoinHostPort(cpHost, envOr("AIGW_BILLING_PORT", "18012"))
+		}
+	} else {
+		reportingBackend = "kafka"
 	}
 
 	drainGrace := 5 * time.Second
@@ -80,6 +92,10 @@ func main() {
 			NodeID:            nodeID,
 			NodeCluster:       nodeCluster,
 			RedisAddress:      os.Getenv("AIGW_REDIS_ADDRESS"),
+			ReportingBackend:  reportingBackend,
+			KafkaBrokers:      splitCSV(kafkaBrokersRaw),
+			KafkaUsageTopic:   os.Getenv("AIGW_KAFKA_USAGE_TOPIC"),
+			KafkaBillingTopic: os.Getenv("AIGW_KAFKA_BILLING_TOPIC"),
 		},
 	})
 	if err != nil {
@@ -99,4 +115,18 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }

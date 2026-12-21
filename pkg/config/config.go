@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -90,18 +91,78 @@ type ReportingConfig struct {
 	Billing *ReportChannelConfig `yaml:"billing"`
 }
 
-// ReportChannelConfig configures one batch gRPC + persistent outbox channel.
+// ReportChannelConfig configures one Usage or Billing reporting channel
+// backed by persistent local FileOutbox over either unary batch gRPC or Kafka.
 type ReportChannelConfig struct {
-	GRPCAddress    string        `yaml:"grpc_address"`
-	ServerName     string        `yaml:"server_name"`
-	TLS            *ADSTLSConfig `yaml:"tls"`
-	Insecure       bool          `yaml:"insecure"`
-	BatchSize      int           `yaml:"batch_size"`
-	FlushInterval  Duration      `yaml:"flush_interval"`
-	RequestTimeout Duration      `yaml:"request_timeout"`
-	OutboxDir      string        `yaml:"outbox_dir"`
-	MaxOutboxBytes int64         `yaml:"max_outbox_bytes"`
-	MaxQueueItems  int           `yaml:"max_queue_items"`
+	Backend        string              `yaml:"backend,omitempty"` // "grpc" (default) | "kafka"
+	GRPCAddress    string              `yaml:"grpc_address,omitempty"`
+	ServerName     string              `yaml:"server_name,omitempty"`
+	TLS            *ADSTLSConfig       `yaml:"tls,omitempty"`
+	Insecure       bool                `yaml:"insecure,omitempty"`
+	Kafka          *KafkaChannelConfig `yaml:"kafka,omitempty"`
+	BatchSize      int                 `yaml:"batch_size,omitempty"`
+	FlushInterval  Duration            `yaml:"flush_interval,omitempty"`
+	RequestTimeout Duration            `yaml:"request_timeout,omitempty"`
+	OutboxDir      string              `yaml:"outbox_dir,omitempty"`
+	MaxOutboxBytes int64               `yaml:"max_outbox_bytes,omitempty"`
+	MaxQueueItems  int                 `yaml:"max_queue_items,omitempty"`
+}
+
+// EffectiveBackend returns the normalized reporting backend ("grpc" or "kafka").
+func (c *ReportChannelConfig) EffectiveBackend() string {
+	if c == nil {
+		return "grpc"
+	}
+	if b := strings.ToLower(strings.TrimSpace(c.Backend)); b != "" {
+		return b
+	}
+	if c.Kafka != nil && len(c.Kafka.Brokers) > 0 && strings.TrimSpace(c.GRPCAddress) == "" {
+		return "kafka"
+	}
+	return "grpc"
+}
+
+// KafkaChannelConfig configures Kafka producer settings for one reporting channel.
+type KafkaChannelConfig struct {
+	Brokers      []string         `yaml:"brokers"`
+	Topic        string           `yaml:"topic"`
+	ClientID     string           `yaml:"client_id,omitempty"`
+	RequiredAcks string           `yaml:"required_acks,omitempty"` // "all" | "leader" | "none"
+	Compression  string           `yaml:"compression,omitempty"`   // "snappy" | "lz4" | "gzip" | "none"
+	TLS          *KafkaTLSConfig  `yaml:"tls,omitempty"`
+	SASL         *KafkaSASLConfig `yaml:"sasl,omitempty"`
+}
+
+// KafkaTLSConfig holds TLS/mTLS file paths for Kafka connections.
+type KafkaTLSConfig struct {
+	Enabled            bool   `yaml:"enabled"`
+	CAFile             string `yaml:"ca_file,omitempty"`
+	CertFile           string `yaml:"cert_file,omitempty"`
+	KeyFile            string `yaml:"key_file,omitempty"`
+	InsecureSkipVerify bool   `yaml:"insecure_skip_verify,omitempty"`
+}
+
+// KafkaSASLConfig references SASL credentials via environment variable names.
+type KafkaSASLConfig struct {
+	Mechanism   string `yaml:"mechanism"` // "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512"
+	UsernameEnv string `yaml:"username_env"`
+	PasswordEnv string `yaml:"password_env"`
+}
+
+// SASLUsernameEnv returns the configured username env var name.
+func (s *KafkaSASLConfig) SASLUsernameEnv() string {
+	if s == nil || strings.TrimSpace(s.UsernameEnv) == "" {
+		return "AIGW_KAFKA_SASL_USERNAME"
+	}
+	return strings.TrimSpace(s.UsernameEnv)
+}
+
+// SASLPasswordEnv returns the configured password env var name.
+func (s *KafkaSASLConfig) SASLPasswordEnv() string {
+	if s == nil || strings.TrimSpace(s.PasswordEnv) == "" {
+		return "AIGW_KAFKA_SASL_PASSWORD"
+	}
+	return strings.TrimSpace(s.PasswordEnv)
 }
 
 // PolicyStoreConfig configures the rate-limit and quota policy backend.
@@ -195,6 +256,24 @@ func (b *Bootstrap) Redacted() *Bootstrap {
 					tlsCopy.KeyFile = "[REDACTED]"
 				}
 				c.TLS = &tlsCopy
+			}
+			if ch.Kafka != nil {
+				kCopy := *ch.Kafka
+				if len(ch.Kafka.Brokers) > 0 {
+					kCopy.Brokers = append([]string(nil), ch.Kafka.Brokers...)
+				}
+				if ch.Kafka.TLS != nil {
+					ktCopy := *ch.Kafka.TLS
+					if ktCopy.KeyFile != "" {
+						ktCopy.KeyFile = "[REDACTED]"
+					}
+					kCopy.TLS = &ktCopy
+				}
+				if ch.Kafka.SASL != nil {
+					ksCopy := *ch.Kafka.SASL
+					kCopy.SASL = &ksCopy
+				}
+				c.Kafka = &kCopy
 			}
 			return &c
 		}

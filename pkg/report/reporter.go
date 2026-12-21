@@ -6,9 +6,34 @@ package report
 import (
 	"context"
 
+	"google.golang.org/grpc"
+
 	aigwv1 "go-voy/api/aigw/v1"
+	"go-voy/pkg/config"
 	"go-voy/pkg/stats"
 )
+
+// NewUsageReporter constructs either a gRPC or Kafka UsageReporter based on cfg.EffectiveBackend().
+func NewUsageReporter(cfg *config.ReportChannelConfig, nodeID string, registry *stats.Registry, dialOpts ...grpc.DialOption) (UsageReporter, error) {
+	if cfg == nil {
+		return NoopUsageReporter{}, nil
+	}
+	if cfg.EffectiveBackend() == "kafka" {
+		return NewKafkaUsageReporter(cfg, nodeID, registry)
+	}
+	return NewGRPCUsageReporter(cfg, registry, dialOpts...)
+}
+
+// NewBillingReporter constructs either a gRPC or Kafka BillingReporter based on cfg.EffectiveBackend().
+func NewBillingReporter(cfg *config.ReportChannelConfig, nodeID string, registry *stats.Registry, dialOpts ...grpc.DialOption) (BillingReporter, error) {
+	if cfg == nil {
+		return NoopBillingReporter{}, nil
+	}
+	if cfg.EffectiveBackend() == "kafka" {
+		return NewKafkaBillingReporter(cfg, nodeID, registry)
+	}
+	return NewGRPCBillingReporter(cfg, registry, dialOpts...)
+}
 
 // ChannelStatus is the admin-facing snapshot of one reporting channel.
 type ChannelStatus struct {

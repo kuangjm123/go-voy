@@ -34,6 +34,48 @@ services:
       timeout: 3s
       retries: 10
 
+  kafka:
+    image: apache/kafka:3.9.0
+    networks:
+      aigw-net:
+        aliases:
+          - kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+    ports: ["9092:9092"]
+    volumes: ["kafka_data:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --list >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  kafka-init:
+    image: apache/kafka:3.9.0
+    networks:
+      aigw-net: {}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic aigw.usage.v1 --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic aigw.billing.v1 --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic aigw.usage.dlq.v1 --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic aigw.billing.dlq.v1 --partitions 1 --replication-factor 1
+
   control-plane:
     build:
       context: ../..
@@ -47,6 +89,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     environment:
       AIGW_MODE: standalone
       AIGW_CA_ENABLED: "true"
@@ -56,6 +100,11 @@ services:
       # 连接外部托管 PG 时只需覆盖 AIGW_POSTGRES_DSN 环境变量即可。
       AIGW_POSTGRES_DSN: ${AIGW_POSTGRES_DSN:-postgres://aigw:aigw_dev_pass@postgres:5432/aigw_cp?sslmode=disable}
       AIGW_MASTER_KEY: ${AIGW_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      AIGW_INGEST_GRPC_ENABLED: "false"
+      AIGW_KAFKA_ENABLED: "true"
+      AIGW_KAFKA_BROKERS: ${AIGW_KAFKA_BROKERS:-kafka:9092}
+      AIGW_KAFKA_USAGE_TOPIC: ${AIGW_KAFKA_USAGE_TOPIC:-aigw.usage.v1}
+      AIGW_KAFKA_BILLING_TOPIC: ${AIGW_KAFKA_BILLING_TOPIC:-aigw.billing.v1}
     volumes:
       - ../../aigw-control-plane/configs/control-plane.yaml:/etc/aigw/control-plane.yaml:ro
       - ca_data:/var/lib/aigw/ca
@@ -79,6 +128,8 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
       control-plane:
         condition: service_healthy
     environment:
@@ -94,8 +145,10 @@ services:
       AIGW_JOIN_TOKEN: ${AIGW_JOIN_TOKEN:-aigw-dev-join-token}
       AIGW_ROOT_CA_FILE: /var/run/secrets/aigw/ca-root-cert/root-cert.pem
       AIGW_REDIS_ADDRESS: redis:6379
-      AIGW_USAGE_GRPC_ADDRESS: control-plane:18011
-      AIGW_BILLING_GRPC_ADDRESS: control-plane:18012
+      AIGW_REPORTING_BACKEND: kafka
+      AIGW_KAFKA_BROKERS: ${AIGW_KAFKA_BROKERS:-kafka:9092}
+      AIGW_KAFKA_USAGE_TOPIC: ${AIGW_KAFKA_USAGE_TOPIC:-aigw.usage.v1}
+      AIGW_KAFKA_BILLING_TOPIC: ${AIGW_KAFKA_BILLING_TOPIC:-aigw.billing.v1}
     volumes:
       - ../configs/docker-bootstrap.yaml:/etc/govoy/bootstrap.yaml:ro
       - ca_data:/var/run/secrets/aigw/ca-root-cert:ro
@@ -104,5 +157,6 @@ services:
 
 volumes:
   pg_data:
+  kafka_data:
   ca_data:
   govoy_outbox:

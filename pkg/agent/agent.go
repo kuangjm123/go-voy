@@ -110,27 +110,30 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	defer a.xdsProxy.Stop()
 
-	// 2b. Start local Usage & Billing gRPC transparent proxies (mTLS upstream, plaintext downstream).
+	// 2b. Start local Usage & Billing gRPC transparent proxies (mTLS upstream, plaintext downstream)
+	// only when reporting uses gRPC; Kafka mode connects directly to Kafka brokers.
 	bOpts := a.opts.Bootstrap
-	if a.opts.UpstreamUsageAddr != "" {
-		a.usageProxy = NewGRPCProxy("usage", a.opts.UsageProxyListenAddr, a.opts.UpstreamUsageAddr, a.opts.UpstreamServerName, a.certs)
-		usageProxyAddr, err := a.usageProxy.Start()
-		if err != nil {
-			return fmt.Errorf("agent: start usage proxy: %w", err)
+	if !strings.EqualFold(bOpts.ReportingBackend, "kafka") {
+		if a.opts.UpstreamUsageAddr != "" {
+			a.usageProxy = NewGRPCProxy("usage", a.opts.UsageProxyListenAddr, a.opts.UpstreamUsageAddr, a.opts.UpstreamServerName, a.certs)
+			usageProxyAddr, err := a.usageProxy.Start()
+			if err != nil {
+				return fmt.Errorf("agent: start usage proxy: %w", err)
+			}
+			defer a.usageProxy.Stop()
+			bOpts.UsageAddress = usageProxyAddr
+			bOpts.UsageInsecure = true
 		}
-		defer a.usageProxy.Stop()
-		bOpts.UsageAddress = usageProxyAddr
-		bOpts.UsageInsecure = true
-	}
-	if a.opts.UpstreamBillingAddr != "" {
-		a.billingProxy = NewGRPCProxy("billing", a.opts.BillingProxyListenAddr, a.opts.UpstreamBillingAddr, a.opts.UpstreamServerName, a.certs)
-		billingProxyAddr, err := a.billingProxy.Start()
-		if err != nil {
-			return fmt.Errorf("agent: start billing proxy: %w", err)
+		if a.opts.UpstreamBillingAddr != "" {
+			a.billingProxy = NewGRPCProxy("billing", a.opts.BillingProxyListenAddr, a.opts.UpstreamBillingAddr, a.opts.UpstreamServerName, a.certs)
+			billingProxyAddr, err := a.billingProxy.Start()
+			if err != nil {
+				return fmt.Errorf("agent: start billing proxy: %w", err)
+			}
+			defer a.billingProxy.Stop()
+			bOpts.BillingAddress = billingProxyAddr
+			bOpts.BillingInsecure = true
 		}
-		defer a.billingProxy.Stop()
-		bOpts.BillingAddress = billingProxyAddr
-		bOpts.BillingInsecure = true
 	}
 
 	// 3. Render dynamic bootstrap.yaml pointing to local proxies.
