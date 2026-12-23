@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	aigwv1 "go-voy/api/aigw/v1"
+	"go-voy/pkg/controlplane/pricing"
 )
 
 const defaultReservationTTL = 15 * time.Minute
@@ -23,9 +24,10 @@ type MemoryStore struct {
 	usageByEvent map[string]*aigwv1.UsageReport
 	usageByReq   map[string]*aigwv1.UsageReport
 	billingSeen  map[string]*aigwv1.BillingEvent
-	reservations map[string]*ReservationRecord
-	entries      map[string][]LedgerEntry
-	ttl          time.Duration
+	reservations  map[string]*ReservationRecord
+	entries       map[string][]LedgerEntry
+	ttl           time.Duration
+	pricingEngine *pricing.Engine
 }
 
 // NewMemoryStore creates an initialized MemoryStore.
@@ -45,6 +47,14 @@ func NewMemoryStore() *MemoryStore {
 func (m *MemoryStore) SetReservationTTL(d time.Duration) {
 	m.mu.Lock()
 	m.ttl = d
+	m.mu.Unlock()
+}
+
+// SetPricingEngine attaches a dynamic pricing engine for automatic settlement
+// pricing and query-time cost computation.
+func (m *MemoryStore) SetPricingEngine(engine *pricing.Engine) {
+	m.mu.Lock()
+	m.pricingEngine = engine
 	m.mu.Unlock()
 }
 
@@ -335,14 +345,16 @@ func (m *MemoryStore) ApplyBillingEvent(_ context.Context, ev *aigwv1.BillingEve
 }
 
 func (m *MemoryStore) resolveActualLocked(ev *aigwv1.BillingEvent) int64 {
-	if ev.GetUpstreamModel() == "" {
-		if u, ok := m.usageByReq[ev.GetRequestUuid()]; ok && u.GetUpstreamModel() != "" {
+	reqModel := ""
+	if u, ok := m.usageByReq[ev.GetRequestUuid()]; ok {
+		reqModel = u.GetRequestedModel()
+		if ev.GetUpstreamModel() == "" && u.GetUpstreamModel() != "" {
 			cp := proto.Clone(ev).(*aigwv1.BillingEvent)
 			cp.UpstreamModel = u.GetUpstreamModel()
-			return ComputeEventActualMicros(m.rules, cp)
+			return ComputeEventActualMicrosWithEngine(m.rules, m.pricingEngine, cp, reqModel)
 		}
 	}
-	return ComputeEventActualMicros(m.rules, ev)
+	return ComputeEventActualMicrosWithEngine(m.rules, m.pricingEngine, ev, reqModel)
 }
 
 func (m *MemoryStore) sumLocked(reservationID string) int64 {
@@ -418,6 +430,10 @@ func (m *MemoryStore) ListUsageReports(_ context.Context, teamID string, limit i
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var bp *pricing.BlockPricer
+	if m.pricingEngine != nil {
+		bp = m.pricingEngine.NewBlockPricer()
+	}
 	out := make([]UsageLogRecord, 0, len(m.usageByEvent))
 	for _, r := range m.usageByEvent {
 		if teamID != "" && r.GetIdentity().GetTeamId() != teamID {
@@ -440,6 +456,13 @@ func (m *MemoryStore) ListUsageReports(_ context.Context, teamID string, limit i
 		if r.GetTpot() != nil {
 			tpotMs = r.GetTpot().AsDuration().Milliseconds()
 		}
+		prov := lastAttemptProvider(r.GetAttempts())
+		costMicros, pricingSrc := computeDynamicUsageCost(
+			bp, prov, r.GetIdentity().GetVirtualKeyId(),
+			r.GetRequestedModel(), r.GetUpstreamModel(), occ,
+			int64(r.GetPromptTokens()), int64(r.GetCompletionTokens()),
+			int64(r.GetCachedInputTokens()), int64(r.GetCacheCreationTokens()),
+		)
 		out = append(out, UsageLogRecord{
 			EventID:             r.GetEventId(),
 			RequestUUID:         r.GetRequestUuid(),
@@ -455,6 +478,7 @@ func (m *MemoryStore) ListUsageReports(_ context.Context, teamID string, limit i
 			VirtualKeyID:        r.GetIdentity().GetVirtualKeyId(),
 			RequestedModel:      r.GetRequestedModel(),
 			UpstreamModel:       r.GetUpstreamModel(),
+			Provider:            prov,
 			APIPath:             r.GetApiPath(),
 			ResponseCode:        int(r.GetResponseCode()),
 			FailureReason:       r.GetFailureReason(),
@@ -467,6 +491,8 @@ func (m *MemoryStore) ListUsageReports(_ context.Context, teamID string, limit i
 			ReasoningTokens:     int64(r.GetReasoningTokens()),
 			PricingVersion:      r.GetPricingVersion(),
 			Streamed:            r.GetStreamed(),
+			EstimatedCostMicros: costMicros,
+			PricingSource:       pricingSrc,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].OccurredAt.After(out[j].OccurredAt) })
@@ -481,12 +507,20 @@ func (m *MemoryStore) GetUsageSummary(_ context.Context, teamID string, since ti
 	defer m.mu.Unlock()
 	var sum UsageSummary
 	var durSum, ttftSum, ttftCount int64
+	var bp *pricing.BlockPricer
+	if m.pricingEngine != nil {
+		bp = m.pricingEngine.NewBlockPricer()
+	}
 	byModel := make(map[string]*ModelUsageStats)
 	for _, r := range m.usageByEvent {
 		if teamID != "" && r.GetIdentity().GetTeamId() != teamID {
 			continue
 		}
-		if !since.IsZero() && r.GetOccurredAt() != nil && r.GetOccurredAt().AsTime().Before(since) {
+		var occ time.Time
+		if r.GetOccurredAt() != nil {
+			occ = r.GetOccurredAt().AsTime().UTC()
+		}
+		if !since.IsZero() && !occ.IsZero() && occ.Before(since) {
 			continue
 		}
 		sum.TotalRequests++
@@ -526,6 +560,17 @@ func (m *MemoryStore) GetUsageSummary(_ context.Context, teamID string, since ti
 		ms.PromptTokens += int64(r.GetPromptTokens())
 		ms.CompletionTokens += int64(r.GetCompletionTokens())
 		ms.TotalTokens += int64(r.GetTotalTokens())
+
+		if bp != nil {
+			costMicros, _ := computeDynamicUsageCost(
+				bp, lastAttemptProvider(r.GetAttempts()), r.GetIdentity().GetVirtualKeyId(),
+				r.GetRequestedModel(), r.GetUpstreamModel(), occ,
+				int64(r.GetPromptTokens()), int64(r.GetCompletionTokens()),
+				int64(r.GetCachedInputTokens()), int64(r.GetCacheCreationTokens()),
+			)
+			ms.SpendMicros += costMicros
+			sum.ComputedSpendMicros += costMicros
+		}
 	}
 	if sum.TotalRequests > 0 {
 		sum.AvgDurationMs = durSum / sum.TotalRequests
@@ -541,8 +586,13 @@ func (m *MemoryStore) GetUsageSummary(_ context.Context, teamID string, since ti
 			if !since.IsZero() && e.CreatedAt.Before(since) {
 				continue
 			}
-			sum.TotalSpendMicros += e.DeltaMicros
+			sum.SettledSpendMicros += e.DeltaMicros
 		}
+	}
+	if sum.SettledSpendMicros != 0 {
+		sum.TotalSpendMicros = sum.SettledSpendMicros
+	} else {
+		sum.TotalSpendMicros = sum.ComputedSpendMicros
 	}
 	sum.ByModel = make([]ModelUsageStats, 0, len(byModel))
 	for _, ms := range byModel {
