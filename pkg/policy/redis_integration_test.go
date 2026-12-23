@@ -88,13 +88,15 @@ func TestRedisMultiReplicaQuotaAndLease(t *testing.T) {
 
 	// Quota hard-limit atomicity across replicas.
 	quotaPol := &aigw.QuotaPolicy{
-		Name:        "quota/it-" + suffix,
-		Unit:        aigw.UnitTokens,
-		Period:      aigw.PeriodDaily,
-		Timezone:    "UTC",
-		HardLimit:   100,
-		FailureMode: aigw.FailClosed,
+		Name:           "quota/it-" + suffix,
+		Unit:           aigw.UnitTokens,
+		Period:         aigw.PeriodDaily,
+		Timezone:       "UTC",
+		HardLimit:      100,
+		MaxReservation: 50,
+		FailureMode:    aigw.FailClosed,
 	}
+	now := time.Now()
 	var qAllowed atomic.Int32
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
@@ -102,7 +104,7 @@ func TestRedisMultiReplicaQuotaAndLease(t *testing.T) {
 		idx := i
 		go func() {
 			defer wg.Done()
-			_, ok, err := eng.ReserveQuota(ctx, quotaPol, "team-q", fmt.Sprintf("res-%s-%d", suffix, idx), 40, time.Now())
+			_, ok, err := eng.ReserveQuota(ctx, quotaPol, "team-q", fmt.Sprintf("res-%s-%d", suffix, idx), 40, now)
 			if err != nil {
 				t.Errorf("ReserveQuota: %v", err)
 				return
