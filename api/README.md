@@ -7,8 +7,7 @@ AI Gateway 的协议定义。两份文件分工：
 | `config.proto` | 6 类 xDS 根资源 + 挂在标准 CDS/RDS 上的扩展载荷 |
 | `report.proto` | UsageReport / BillingEvent 批量上报与 ingest service |
 
-语义与冻结决策见 [`docs/AIGW_M0_DECISIONS.md`](../../docs/AIGW_M0_DECISIONS.md)；
-整体设计见 [`docs/ISTIO_AI_GATEWAY_DESIGN.md`](../../docs/ISTIO_AI_GATEWAY_DESIGN.md)。
+控制面与数据面交互契约见 [`docs/CONTROL_PLANE_INTERACTION.md`](../../docs/CONTROL_PLANE_INTERACTION.md)。
 
 ## 生成物入库
 

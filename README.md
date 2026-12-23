@@ -100,11 +100,7 @@ bash scripts/verify_e2e.sh
 ## 文档索引
 
 - **控制面对接契约（必读）**：[`docs/CONTROL_PLANE_INTERACTION.md`](docs/CONTROL_PLANE_INTERACTION.md) — 外部控制面如何实现 ADS 下行热推送与 `UsageIngest` / `BillingIngest` 上行同步
-- **架构设计与里程碑规范**：
-  - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)（基础代理架构 M0/M1）
-  - [`docs/ISTIO_AI_GATEWAY_DESIGN.md`](docs/ISTIO_AI_GATEWAY_DESIGN.md)（AI Gateway 总体设计）
-  - [`docs/AIGW_M0_DECISIONS.md`](docs/AIGW_M0_DECISIONS.md)（冻结的命名、Proto 与计费语义基线）
-  - [`docs/M6_PRODUCTION_INTEGRATION_GUIDE.md`](docs/M6_PRODUCTION_INTEGRATION_GUIDE.md)（PG 接线、外部控制面、多协议 `aiconv`、HTTPS/HTTP2 入口与全栈验收指南）
+- **协议定义与代码生成**：[`api/README.md`](api/README.md) — `api/aigw/v1` Proto 文件说明与 `buf` 生成命令
 
 ---
 
@@ -116,7 +112,7 @@ cmd/govoy/                   go-voy 无状态数据面主程序入口
 cmd/aigw-control-plane/      参考 Usage/Billing Ingest 与 PostgreSQL 对账控制面入口
 configs/                     M0–M6 数据面与控制面 YAML 配置示例
 deploy/                      Dockerfiles 与双模式 Docker Compose 部署清单
-docs/                        架构文档、M2–M6 实施指南与控制面交互契约
+docs/                        控制面交互契约文档
 pkg/admin/                   Admin 管理面（/ready, /clusters, /listeners, /stats, /config_dump, /xds, /reporting）
 pkg/aigw/                    AI Gateway 核心领域模型、HMAC 鉴权、SSE 解析、Fallback 规划与安全边界
 pkg/aigw/codec/              aiconv 多协议适配桥接（OpenAI Chat / Responses / Anthropic）
