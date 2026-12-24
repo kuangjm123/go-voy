@@ -458,18 +458,15 @@ func NewManager(registry *stats.Registry) *Manager {
 // AddOrUpdate binds and starts a listener, or atomically updates its
 // FilterChains and TLS configuration in place when the address is unchanged
 // (preserving active connections such as long-lived SSE streams).
+// When the address/port changes, it binds and starts the replacement listener
+// first (Make-Before-Break) and asynchronously drains the old listener so
+// port-binding errors never take down the active listener.
 func (m *Manager) AddOrUpdate(cfg ListenerConfig) error {
 	m.mu.RLock()
 	old := m.listeners[cfg.Name]
 	m.mu.RUnlock()
 	if old != nil && old.cfg.Address == cfg.Address {
 		return old.UpdateInPlace(cfg)
-	}
-	if old != nil {
-		old.Close()
-		m.mu.Lock()
-		delete(m.listeners, cfg.Name)
-		m.mu.Unlock()
 	}
 
 	l, err := New(cfg, m.registry)
@@ -479,8 +476,13 @@ func (m *Manager) AddOrUpdate(cfg ListenerConfig) error {
 	l.Start()
 
 	m.mu.Lock()
+	prev := m.listeners[cfg.Name]
 	m.listeners[cfg.Name] = l
 	m.mu.Unlock()
+
+	if prev != nil {
+		go prev.Drain(5 * time.Second)
+	}
 	return nil
 }
 

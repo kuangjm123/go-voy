@@ -27,7 +27,11 @@ func Listener(msg proto.Message) (config.Listener, error) {
 	if sa == nil || sa.GetAddress() == "" {
 		return config.Listener{}, fmt.Errorf("lds listener %q: socket_address is required", l.GetName())
 	}
-	addr := fmt.Sprintf("%s:%d", sa.GetAddress(), sa.GetPortValue())
+	port := sa.GetPortValue()
+	if port == 0 || port > 65535 {
+		return config.Listener{}, fmt.Errorf("lds listener %q: invalid port %d", l.GetName(), port)
+	}
+	addr := fmt.Sprintf("%s:%d", sa.GetAddress(), port)
 
 	out := config.Listener{
 		Name:    l.GetName(),
@@ -114,6 +118,15 @@ func decodeNetworkFilter(f *listenerv3.Filter) (config.FilterConfig, error) {
 		cfgMap := map[string]any{
 			"stat_prefix": hcm.GetStatPrefix(),
 			"server_name": hcm.GetServerName(),
+		}
+		if rt := hcm.GetRequestTimeout(); rt != nil && rt.AsDuration() > 0 {
+			cfgMap["request_timeout"] = rt.AsDuration().String()
+		}
+		if hdr := hcm.GetRequestHeadersTimeout(); hdr != nil && hdr.AsDuration() > 0 {
+			cfgMap["header_read_timeout"] = hdr.AsDuration().String()
+		}
+		if common := hcm.GetCommonHttpProtocolOptions(); common != nil && common.GetIdleTimeout() != nil && common.GetIdleTimeout().AsDuration() > 0 {
+			cfgMap["idle_timeout"] = common.GetIdleTimeout().AsDuration().String()
 		}
 		if rds := hcm.GetRds(); rds != nil {
 			cfgMap["rds"] = map[string]any{

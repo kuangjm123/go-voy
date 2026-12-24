@@ -40,6 +40,7 @@ type Options struct {
 	Security          *aigw.SecurityPolicy
 	ListenerSecrets   []coordinator.ListenerSecretRef
 	OnListeners       func([]config.Listener) error
+	EnableLDS         bool
 	EnableM3Resources bool
 	Registry          *stats.Registry
 	DialOptions       []grpc.DialOption
@@ -86,7 +87,16 @@ func New(opts Options) (*Module, error) {
 	}
 	sort.Strings(routeNames)
 
-	requiredSet, requiredList, err := resolveRequiredTypes(opts.ADS.RequiredTypes, len(routeNames) > 0)
+	enableLDS := opts.EnableLDS
+	if !enableLDS {
+		for _, r := range opts.ADS.RequiredTypes {
+			if strings.EqualFold(r, "LDS") || strings.EqualFold(r, string(xds.ListenerType)) {
+				enableLDS = true
+				break
+			}
+		}
+	}
+	requiredSet, requiredList, err := resolveRequiredTypes(opts.ADS.RequiredTypes, len(routeNames) > 0, enableLDS)
 	if err != nil {
 		return nil, err
 	}
@@ -99,10 +109,22 @@ func New(opts Options) (*Module, error) {
 			Required: requiredSet[xds.EndpointType],
 		},
 	}
+	if enableLDS {
+		subs = append(subs, ads.Subscription{
+			TypeURL:  xds.ListenerType,
+			Required: requiredSet[xds.ListenerType],
+		})
+	}
 	if len(routeNames) > 0 {
 		subs = append(subs, ads.Subscription{
 			TypeURL:  xds.RouteType,
 			Names:    routeNames,
+			Required: requiredSet[xds.RouteType],
+		})
+	} else if enableLDS {
+		subs = append(subs, ads.Subscription{
+			TypeURL:  xds.RouteType,
+			Names:    []string{"__none__"}, // replaced dynamically via SetRouteNamesObserver as LDS listeners arrive
 			Required: requiredSet[xds.RouteType],
 		})
 	}
@@ -202,7 +224,15 @@ func New(opts Options) (*Module, error) {
 		}
 		return client.SetResourceNames(xds.EndpointType, names)
 	})
-	if opts.Secrets != nil || requiredSet[xds.SecretType] || len(opts.ListenerSecrets) > 0 {
+	if enableLDS {
+		coord.SetRouteNamesObserver(func(names []string) error {
+			if len(names) == 0 {
+				return client.SetResourceNames(xds.RouteType, []string{"__none__"})
+			}
+			return client.SetResourceNames(xds.RouteType, names)
+		})
+	}
+	if opts.Secrets != nil || requiredSet[xds.SecretType] || len(opts.ListenerSecrets) > 0 || enableLDS {
 		coord.SetSecretNamesObserver(func(names []string) error {
 			if len(names) == 0 {
 				return client.SetResourceNames(xds.SecretType, []string{"__none__"})
@@ -271,7 +301,7 @@ func (m *Module) Coordinator() *coordinator.Coordinator {
 	return m.coord
 }
 
-func resolveRequiredTypes(raw []string, hasRDS bool) (map[xds.TypeURL]bool, []xds.TypeURL, error) {
+func resolveRequiredTypes(raw []string, hasRDS, enableLDS bool) (map[xds.TypeURL]bool, []xds.TypeURL, error) {
 	set := make(map[xds.TypeURL]bool)
 	var list []xds.TypeURL
 	add := func(t xds.TypeURL) {
@@ -286,15 +316,20 @@ func resolveRequiredTypes(raw []string, hasRDS bool) (map[xds.TypeURL]bool, []xd
 		if hasRDS {
 			add(xds.RouteType)
 		}
+		if enableLDS && !hasRDS {
+			add(xds.ListenerType)
+		}
 		return set, list, nil
 	}
 
 	for _, entry := range raw {
 		switch strings.ToUpper(entry) {
+		case "LDS", strings.ToUpper(string(xds.ListenerType)):
+			add(xds.ListenerType)
 		case "CDS", strings.ToUpper(string(xds.ClusterType)):
 			add(xds.ClusterType)
 		case "RDS", strings.ToUpper(string(xds.RouteType)):
-			if !hasRDS {
+			if !hasRDS && !enableLDS {
 				return nil, nil, fmt.Errorf("istio.ads: RDS listed in required_types, but no listener configures rds")
 			}
 			add(xds.RouteType)

@@ -40,6 +40,10 @@ type SecretNamesObserver func(names []string) error
 // service names changes so the ADS client can update its dynamic EDS subscription.
 type EndpointNamesObserver func(names []string) error
 
+// RouteNamesObserver is notified whenever the set of referenced RDS route
+// config names changes (e.g. via LDS) so the ADS client can update RDS subscription.
+type RouteNamesObserver func(names []string) error
+
 // ListenerSecretRef identifies SDS secrets referenced by a static listener's
 // downstream TLS configuration so ADS subscribes to and warms them.
 type ListenerSecretRef struct {
@@ -59,6 +63,7 @@ type Options struct {
 	OnWarming       WarmingObserver
 	OnSecretNames   SecretNamesObserver
 	OnEndpointNames EndpointNamesObserver
+	OnRouteNames    RouteNamesObserver
 	OnListeners     func([]config.Listener) error
 }
 
@@ -68,6 +73,7 @@ type Status struct {
 	WarmingReasons   map[string]string      `json:"warming_reasons,omitempty"`
 	LastErrors       map[string]string      `json:"last_errors,omitempty"`
 	StagedClusters   []string               `json:"staged_clusters,omitempty"`
+	StagedListeners  []string               `json:"staged_listeners,omitempty"`
 	StagedEndpoints  []string               `json:"staged_endpoints,omitempty"`
 	StagedRoutes     []string               `json:"staged_routes,omitempty"`
 	StagedSecrets    []secret.RedactedEntry `json:"staged_secrets,omitempty"`
@@ -85,6 +91,7 @@ type Coordinator struct {
 	onWarming       WarmingObserver
 	onSecretNames   SecretNamesObserver
 	onEndpointNames EndpointNamesObserver
+	onRouteNames    RouteNamesObserver
 	onListeners     func([]config.Listener) error
 
 	mu               sync.RWMutex
@@ -115,6 +122,8 @@ type Coordinator struct {
 	listenerSecrets      []ListenerSecretRef
 	lastSecretNames      []string
 	lastEndpointNames    []string
+	lastRouteNames       []string
+	ldsPendingApply      bool
 
 	warmingReasons map[xds.TypeURL]string
 	lastErrors     map[xds.TypeURL]string
@@ -145,6 +154,7 @@ func NewWithOptions(opts Options) *Coordinator {
 		onWarming:            opts.OnWarming,
 		onSecretNames:        opts.OnSecretNames,
 		onEndpointNames:      opts.OnEndpointNames,
+		onRouteNames:         opts.OnRouteNames,
 		onListeners:          opts.OnListeners,
 		stagedListeners:      make(map[string]config.Listener),
 		stagedClusterConfigs: make(map[string]config.Cluster),
@@ -270,19 +280,10 @@ func (c *Coordinator) applyLDS(version string, resources []ads.Resource) error {
 	c.stagedListeners = next
 	delete(c.lastErrors, xds.ListenerType)
 	onListeners := c.onListeners
-	// Warming check: if any listener references a TLS secret not yet in secret.Store, mark warming.
-	warmingReason := ""
-	if c.secrets != nil {
-		for _, l := range ordered {
-			if l.TLS != nil && l.TLS.ServerCertificateSecret != "" {
-				if !c.secrets.Has(l.TLS.ServerCertificateSecret, secret.KindTLSCertificate) {
-					warmingReason = fmt.Sprintf("waiting for secret %q", l.TLS.ServerCertificateSecret)
-					break
-				}
-			}
-		}
-	}
+	// Warming check: if any listener references a TLS/CA secret not yet in secret.Store, mark warming.
+	warmingReason := c.ldsWarmingReasonLocked(ordered)
 	if warmingReason != "" {
+		c.ldsPendingApply = true
 		c.warmingReasons[xds.ListenerType] = warmingReason
 		onWarm := c.onWarming
 		c.mu.Unlock()
@@ -292,6 +293,7 @@ func (c *Coordinator) applyLDS(version string, resources []ads.Resource) error {
 		c.syncSecretNames()
 		return nil
 	}
+	c.ldsPendingApply = false
 	delete(c.warmingReasons, xds.ListenerType)
 	c.activeGeneration++
 	onWarm := c.onWarming
@@ -300,14 +302,83 @@ func (c *Coordinator) applyLDS(version string, resources []ads.Resource) error {
 	if onWarm != nil {
 		onWarm(xds.ListenerType, false)
 	}
-	if onListeners != nil && len(ordered) > 0 {
+	if onListeners != nil {
 		if err := onListeners(ordered); err != nil {
 			c.recordError(xds.ListenerType, err.Error())
 			return err
 		}
 	}
 	c.syncSecretNames()
+	c.syncRouteNames()
+	c.reconcile(nil)
 	return nil
+}
+
+func (c *Coordinator) ldsWarmingReasonLocked(listeners []config.Listener) string {
+	if c.secrets == nil {
+		return ""
+	}
+	for _, l := range listeners {
+		if l.TLS != nil {
+			if l.TLS.ServerCertificateSecret != "" && !c.secrets.Has(l.TLS.ServerCertificateSecret, secret.KindTLSCertificate) {
+				return fmt.Sprintf("waiting for secret %q", l.TLS.ServerCertificateSecret)
+			}
+			if l.TLS.ValidationContextSecret != "" && !c.secrets.Has(l.TLS.ValidationContextSecret, secret.KindValidationContext) {
+				return fmt.Sprintf("waiting for secret %q", l.TLS.ValidationContextSecret)
+			}
+		}
+		for _, fc := range l.FilterChains {
+			if fc.TLS != nil {
+				if fc.TLS.ServerCertificateSecret != "" && !c.secrets.Has(fc.TLS.ServerCertificateSecret, secret.KindTLSCertificate) {
+					return fmt.Sprintf("waiting for secret %q", fc.TLS.ServerCertificateSecret)
+				}
+				if fc.TLS.ValidationContextSecret != "" && !c.secrets.Has(fc.TLS.ValidationContextSecret, secret.KindValidationContext) {
+					return fmt.Sprintf("waiting for secret %q", fc.TLS.ValidationContextSecret)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (c *Coordinator) applyPendingLDS() {
+	c.mu.Lock()
+	if !c.ldsPendingApply {
+		c.mu.Unlock()
+		return
+	}
+	names := make([]string, 0, len(c.stagedListeners))
+	for name := range c.stagedListeners {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	ordered := make([]config.Listener, 0, len(names))
+	for _, name := range names {
+		ordered = append(ordered, c.stagedListeners[name])
+	}
+	if reason := c.ldsWarmingReasonLocked(ordered); reason != "" {
+		c.warmingReasons[xds.ListenerType] = reason
+		c.mu.Unlock()
+		return
+	}
+	c.ldsPendingApply = false
+	delete(c.warmingReasons, xds.ListenerType)
+	c.activeGeneration++
+	onListeners := c.onListeners
+	onWarm := c.onWarming
+	c.mu.Unlock()
+
+	if onWarm != nil {
+		onWarm(xds.ListenerType, false)
+	}
+	if onListeners != nil {
+		if err := onListeners(ordered); err != nil {
+			c.recordError(xds.ListenerType, err.Error())
+			return
+		}
+	}
+	c.syncRouteNames()
+	c.reconcile(nil)
 }
 
 func (c *Coordinator) applyCDS(version string, resources []ads.Resource) error {
@@ -363,6 +434,7 @@ func (c *Coordinator) applyCDS(version string, resources []ads.Resource) error {
 	c.syncSecretNames()
 	c.syncEndpointNames()
 	c.reconcile(nil)
+	c.applyPendingLDS()
 	return nil
 }
 
@@ -421,6 +493,7 @@ func (c *Coordinator) applyEDS(version string, resources []ads.Resource) error {
 	c.mu.Unlock()
 
 	c.reconcile(nil)
+	c.applyPendingLDS()
 	return nil
 }
 
@@ -451,6 +524,7 @@ func (c *Coordinator) applySDS(version string, resources []ads.Resource) error {
 	c.mu.Unlock()
 
 	c.reconcile(nil)
+	c.applyPendingLDS()
 	return nil
 }
 
@@ -473,6 +547,7 @@ func (c *Coordinator) applyProviderPools(version string, resources []ads.Resourc
 
 	c.syncSecretNames()
 	c.reconcile(nil)
+	c.applyPendingLDS()
 	return nil
 }
 
@@ -506,6 +581,7 @@ func (c *Coordinator) applyFallbackPolicies(version string, resources []ads.Reso
 	c.mu.Unlock()
 
 	c.reconcile(nil)
+	c.applyPendingLDS()
 	return nil
 }
 
@@ -527,6 +603,7 @@ func (c *Coordinator) applyTeamMembers(version string, resources []ads.Resource)
 	c.mu.Unlock()
 
 	c.reconcile(nil)
+	c.applyPendingLDS()
 	return nil
 }
 
@@ -549,6 +626,7 @@ func (c *Coordinator) applyVirtualKeys(version string, resources []ads.Resource)
 
 	c.syncSecretNames()
 	c.reconcile(nil)
+	c.applyPendingLDS()
 	return nil
 }
 
@@ -569,6 +647,7 @@ func (c *Coordinator) applyRateLimits(version string, resources []ads.Resource) 
 	c.mu.Unlock()
 
 	c.reconcile(nil)
+	c.applyPendingLDS()
 	return nil
 }
 
@@ -589,6 +668,7 @@ func (c *Coordinator) applyQuotas(version string, resources []ads.Resource) erro
 	c.mu.Unlock()
 
 	c.reconcile(nil)
+	c.applyPendingLDS()
 	return nil
 }
 
@@ -664,6 +744,26 @@ func (c *Coordinator) syncSecretNames() {
 			set[ref.ValidationContextSecret] = struct{}{}
 		}
 	}
+	for _, l := range c.stagedListeners {
+		if l.TLS != nil {
+			if l.TLS.ServerCertificateSecret != "" {
+				set[l.TLS.ServerCertificateSecret] = struct{}{}
+			}
+			if l.TLS.ValidationContextSecret != "" {
+				set[l.TLS.ValidationContextSecret] = struct{}{}
+			}
+		}
+		for _, fc := range l.FilterChains {
+			if fc.TLS != nil {
+				if fc.TLS.ServerCertificateSecret != "" {
+					set[fc.TLS.ServerCertificateSecret] = struct{}{}
+				}
+				if fc.TLS.ValidationContextSecret != "" {
+					set[fc.TLS.ValidationContextSecret] = struct{}{}
+				}
+			}
+		}
+	}
 	names := make([]string, 0, len(set))
 	for name := range set {
 		names = append(names, name)
@@ -702,6 +802,52 @@ func (c *Coordinator) syncEndpointNames() {
 		return
 	}
 	c.lastEndpointNames = names
+	c.mu.Unlock()
+
+	_ = obs(names)
+}
+
+// SetRouteNamesObserver registers a callback notified when dynamic LDS
+// listeners introduce or change RDS route_config_name subscriptions.
+func (c *Coordinator) SetRouteNamesObserver(obs RouteNamesObserver) {
+	c.mu.Lock()
+	c.onRouteNames = obs
+	c.mu.Unlock()
+}
+
+// EnsureRouteHandle returns an existing ProviderHandle for routeName or creates
+// and registers one thread-safely so LDS-created listeners can bind to RDS.
+func (c *Coordinator) EnsureRouteHandle(routeName string) *router.ProviderHandle {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.routeHandles == nil {
+		c.routeHandles = make(map[string]*router.ProviderHandle)
+	}
+	if h, ok := c.routeHandles[routeName]; ok {
+		return h
+	}
+	h := router.NewProviderHandle(nil)
+	c.routeHandles[routeName] = h
+	return h
+}
+
+func (c *Coordinator) syncRouteNames() {
+	c.mu.Lock()
+	obs := c.onRouteNames
+	if obs == nil {
+		c.mu.Unlock()
+		return
+	}
+	names := make([]string, 0, len(c.routeHandles))
+	for name := range c.routeHandles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if slices.Equal(names, c.lastRouteNames) {
+		c.mu.Unlock()
+		return
+	}
+	c.lastRouteNames = names
 	c.mu.Unlock()
 
 	_ = obs(names)
@@ -1107,6 +1253,13 @@ func (c *Coordinator) Status() Status {
 	out := Status{
 		ActiveGeneration: c.activeGeneration,
 		StagedClusters:   append([]string(nil), c.stagedClusters...),
+	}
+	if len(c.stagedListeners) > 0 {
+		out.StagedListeners = make([]string, 0, len(c.stagedListeners))
+		for k := range c.stagedListeners {
+			out.StagedListeners = append(out.StagedListeners, k)
+		}
+		sort.Strings(out.StagedListeners)
 	}
 	if len(c.stagedEndpoints) > 0 {
 		out.StagedEndpoints = make([]string, 0, len(c.stagedEndpoints))

@@ -7,9 +7,12 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
+	"go-voy/pkg/agent"
 	"go-voy/pkg/config"
 	"go-voy/pkg/server"
 )
@@ -17,12 +20,20 @@ import (
 func main() {
 	// 读取启动时的-c参数，给configPath赋值，默认用bootstrap.yaml
 	configPath := flag.String("c", "configs/bootstrap.yaml", "path to bootstrap YAML") //登记参数
-	flag.Parse()                                                                       // 真正给configPath赋值
+	httpPort := flag.Int("http-port", envPort("AIGW_HTTP_PORT", "GATEWAY_HTTP_PORT"), "override HTTP ingress listener port (optional)")
+	httpsPort := flag.Int("https-port", envPort("AIGW_HTTPS_PORT", "GATEWAY_HTTPS_PORT"), "override HTTPS ingress listener port (optional)")
+	flag.Parse() // 真正给configPath赋值
 	//为什么要分两行：可以登记多个参数后，统一parse
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
+	}
+	if *httpPort > 0 || *httpsPort > 0 {
+		agent.OverrideListenerPorts(cfg, *httpPort, *httpsPort)
+		if err := cfg.Validate(); err != nil {
+			log.Fatalf("invalid config after port override: %v", err)
+		}
 	}
 	srv, err := server.New(cfg) // 注册server
 	if err != nil {
@@ -41,4 +52,15 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shutdown: %v", err)
 	}
+}
+
+func envPort(keys ...string) int {
+	for _, k := range keys {
+		if raw := strings.TrimSpace(os.Getenv(k)); raw != "" {
+			if p, err := strconv.Atoi(raw); err == nil && p > 0 && p <= 65535 {
+				return p
+			}
+		}
+	}
+	return 0
 }

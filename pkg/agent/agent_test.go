@@ -417,3 +417,66 @@ func TestGRPCProxyUsageAndBillingEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected billing ack=%+v usageReqs=%d billingReqs=%d", bAck, usageProxy.requestsTotal.Load(), billingProxy.requestsTotal.Load())
 	}
 }
+
+func TestRenderBootstrapOverridesBasePorts(t *testing.T) {
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "base.yaml")
+	baseYAML := `node:
+  id: base-node
+  cluster: test
+admin:
+  address: 127.0.0.1:9901
+static_resources:
+  listeners:
+    - name: ai_ingress_http
+      address: 0.0.0.0:10080
+      filter_chains:
+        - name: default
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: ai_ingress_http
+                rds:
+                  route_config_name: ai_routes
+                  ads: true
+                http_filters:
+                  - name: go_voy.filters.http.aigw
+                  - name: envoy.filters.http.router
+    - name: ai_ingress_https
+      address: 0.0.0.0:10443
+      tls:
+        enabled: true
+        server_certificate_secret: sds/ingress-tls
+      filter_chains:
+        - name: default
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: ai_ingress_https
+                rds:
+                  route_config_name: ai_routes
+                  ads: true
+                http_filters:
+                  - name: go_voy.filters.http.aigw
+                  - name: envoy.filters.http.router
+`
+	if err := os.WriteFile(basePath, []byte(baseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := RenderBootstrap(BootstrapOptions{
+		BaseBootstrapPath: basePath,
+		XDSProxyAddress:   "127.0.0.1:15010",
+		HTTPPort:          8080,
+		HTTPSPort:         8443,
+	})
+	if err != nil {
+		t.Fatalf("RenderBootstrap: %v", err)
+	}
+	rendered := string(out)
+	if !strings.Contains(rendered, "0.0.0.0:8080") {
+		t.Fatalf("expected HTTP port 8080 in rendered bootstrap:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "0.0.0.0:8443") {
+		t.Fatalf("expected HTTPS port 8443 in rendered bootstrap:\n%s", rendered)
+	}
+}

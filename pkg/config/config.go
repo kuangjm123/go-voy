@@ -300,6 +300,7 @@ type ADSConfig struct {
 	BackoffBase         Duration      `yaml:"backoff_base"`
 	BackoffMax          Duration      `yaml:"backoff_max"`
 	RequiredTypes       []string      `yaml:"required_types"`
+	EnableLDS           bool          `yaml:"enable_lds,omitempty"`
 }
 
 // ADSTLSConfig holds local file paths for ADS TLS / mTLS authentication.

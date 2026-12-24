@@ -2,7 +2,9 @@ package agent
 
 import (
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -27,6 +29,8 @@ type BootstrapOptions struct {
 	KafkaUsageTopic   string
 	KafkaBillingTopic string
 	HTTPPort          int
+	HTTPSPort         int
+	EnableLDS         bool
 }
 
 // RenderBootstrap loads BaseBootstrapPath (or builds a sensible default) and
@@ -79,6 +83,15 @@ func RenderBootstrap(opts BootstrapOptions) ([]byte, error) {
 
 	if opts.NodeID != "" {
 		cfg.Node.ID = opts.NodeID
+	}
+	if opts.EnableLDS {
+		cfg.StaticResources.Listeners = nil
+		if cfg.Istio.ADS == nil {
+			cfg.Istio.ADS = &config.ADSConfig{}
+		}
+		cfg.Istio.ADS.EnableLDS = true
+	} else if opts.HTTPPort > 0 || opts.HTTPSPort > 0 {
+		OverrideListenerPorts(cfg, opts.HTTPPort, opts.HTTPSPort)
 	}
 	if opts.NodeCluster != "" {
 		cfg.Node.Cluster = opts.NodeCluster
@@ -160,4 +173,47 @@ func applyAgentReportingChannel(
 			ch.TLS = nil
 		}
 	}
+}
+
+// OverrideListenerPorts rewrites the port of the HTTP and/or HTTPS ingress
+// listeners in cfg while preserving each listener's bind host (e.g. 0.0.0.0).
+func OverrideListenerPorts(cfg *config.Bootstrap, httpPort, httpsPort int) {
+	if cfg == nil {
+		return
+	}
+	if httpPort > 0 {
+		idx := findListenerIndex(cfg.StaticResources.Listeners, "ai_ingress_http", false)
+		if idx >= 0 {
+			cfg.StaticResources.Listeners[idx].Address = replacePort(cfg.StaticResources.Listeners[idx].Address, httpPort)
+		}
+	}
+	if httpsPort > 0 {
+		idx := findListenerIndex(cfg.StaticResources.Listeners, "ai_ingress_https", true)
+		if idx >= 0 {
+			cfg.StaticResources.Listeners[idx].Address = replacePort(cfg.StaticResources.Listeners[idx].Address, httpsPort)
+		}
+	}
+}
+
+func findListenerIndex(listeners []config.Listener, preferredName string, wantTLS bool) int {
+	for i := range listeners {
+		if listeners[i].Name == preferredName {
+			return i
+		}
+	}
+	for i := range listeners {
+		hasTLS := listeners[i].TLS != nil && listeners[i].TLS.Enabled
+		if hasTLS == wantTLS {
+			return i
+		}
+	}
+	return -1
+}
+
+func replacePort(addr string, port int) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || host == "" {
+		host = "0.0.0.0"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }

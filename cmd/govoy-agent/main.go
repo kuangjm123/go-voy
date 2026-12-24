@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -96,6 +97,9 @@ func main() {
 			KafkaBrokers:      splitCSV(kafkaBrokersRaw),
 			KafkaUsageTopic:   os.Getenv("AIGW_KAFKA_USAGE_TOPIC"),
 			KafkaBillingTopic: os.Getenv("AIGW_KAFKA_BILLING_TOPIC"),
+			HTTPPort:          envPort("AIGW_HTTP_PORT", "GATEWAY_HTTP_PORT"),
+			HTTPSPort:         envPort("AIGW_HTTPS_PORT", "GATEWAY_HTTPS_PORT"),
+			EnableLDS:         strings.EqualFold(strings.TrimSpace(os.Getenv("AIGW_ENABLE_LDS")), "true"),
 		},
 	})
 	if err != nil {
@@ -115,6 +119,17 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func envPort(keys ...string) int {
+	for _, k := range keys {
+		if raw := strings.TrimSpace(os.Getenv(k)); raw != "" {
+			if p, err := strconv.Atoi(raw); err == nil && p > 0 && p <= 65535 {
+				return p
+			}
+		}
+	}
+	return 0
 }
 
 func splitCSV(raw string) []string {
