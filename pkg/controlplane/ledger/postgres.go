@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	aigwv1 "go-voy/api/aigw/v1"
+	"go-voy/pkg/controlplane/pricing"
 )
 
 // PostgresStore implements LedgerStore against PostgreSQL via standard
@@ -15,11 +17,29 @@ import (
 type PostgresStore struct {
 	db  *sql.DB
 	ttl time.Duration
+
+	peMu          sync.RWMutex
+	pricingEngine *pricing.Engine
 }
 
 // NewPostgresStore wraps an open *sql.DB connection pool.
 func NewPostgresStore(db *sql.DB) *PostgresStore {
 	return &PostgresStore{db: db, ttl: defaultReservationTTL}
+}
+
+// SetPricingEngine attaches a dynamic pricing engine for automatic settlement
+// and query-time cost computation.
+func (p *PostgresStore) SetPricingEngine(engine *pricing.Engine) {
+	p.peMu.Lock()
+	p.pricingEngine = engine
+	p.peMu.Unlock()
+}
+
+func (p *PostgresStore) getPricingEngine() *pricing.Engine {
+	p.peMu.RLock()
+	eng := p.pricingEngine
+	p.peMu.RUnlock()
+	return eng
 }
 
 // InitSchema applies the embedded PostgreSQL DDL.
@@ -350,6 +370,40 @@ func (p *PostgresStore) resolveActualPG(ctx context.Context, tx *sql.Tx, ev *aig
 			return ComputeMicrosDetailed(rule, ev.GetPromptTokens(), ev.GetCompletionTokens(),
 				ev.GetCachedInputTokens(), ev.GetCacheCreationTokens(), ev.GetReasoningTokens())
 		}
+		if eng := p.getPricingEngine(); eng != nil {
+			var reqModel string
+			if ev.GetRequestUuid() != "" {
+				_ = tx.QueryRowContext(ctx, `SELECT requested_model FROM usage_reports WHERE request_uuid=$1 LIMIT 1`, ev.GetRequestUuid()).Scan(&reqModel)
+			}
+			if reqModel == "" {
+				reqModel = model
+			}
+			var occ time.Time
+			if ev.GetOccurredAt() != nil {
+				occ = ev.GetOccurredAt().AsTime().UTC()
+			}
+			var keyID string
+			if ev.GetIdentity() != nil {
+				keyID = ev.GetIdentity().GetVirtualKeyId()
+			}
+			norm := pricing.NormalizedFromTotalPrompt(
+				int64(ev.GetPromptTokens()),
+				int64(ev.GetCompletionTokens()),
+				int64(ev.GetCachedInputTokens()),
+				int64(ev.GetCacheCreationTokens()),
+				0,
+			)
+			tariff, cost := eng.ComputeCost(pricing.ResolveRequest{
+				Provider:   last.GetProvider(),
+				KeyID:      keyID,
+				Model:      reqModel,
+				Served:     model,
+				OccurredAt: occ,
+			}, norm)
+			if tariff.Found {
+				return cost.CostMicros
+			}
+		}
 	}
 	if ev.ActualAmountMicros != nil {
 		return *ev.ActualAmountMicros
@@ -477,7 +531,7 @@ func (p *PostgresStore) ListUsageReports(ctx context.Context, teamID string, lim
 		       api_path, response_code, failure_reason, token_usage_source,
 		       prompt_tokens, completion_tokens, total_tokens,
 		       cached_input_tokens, cache_creation_tokens, reasoning_tokens,
-		       pricing_version, streamed
+		       pricing_version, streamed, COALESCE(attempts_json::text, '[]')
 		FROM usage_reports
 		WHERE ($1 = '' OR team_id = $1)
 		ORDER BY occurred_at DESC
@@ -487,16 +541,33 @@ func (p *PostgresStore) ListUsageReports(ctx context.Context, teamID string, lim
 		return nil, err
 	}
 	defer rows.Close()
+	var bp *pricing.BlockPricer
+	if eng := p.getPricingEngine(); eng != nil {
+		bp = eng.NewBlockPricer()
+	}
 	var out []UsageLogRecord
 	for rows.Next() {
 		var r UsageLogRecord
+		var attemptsRaw string
 		if err := rows.Scan(&r.EventID, &r.RequestUUID, &r.RequestID, &r.NodeID, &r.OccurredAt,
 			&r.DurationMs, &r.TTFBMs, &r.TTFTMs, &r.TPOTMs, &r.TeamID, &r.MemberID, &r.VirtualKeyID,
 			&r.RequestedModel, &r.UpstreamModel, &r.APIPath, &r.ResponseCode, &r.FailureReason,
 			&r.TokenUsageSource, &r.PromptTokens, &r.CompletionTokens, &r.TotalTokens,
 			&r.CachedInputTokens, &r.CacheCreationTokens, &r.ReasoningTokens,
-			&r.PricingVersion, &r.Streamed); err != nil {
+			&r.PricingVersion, &r.Streamed, &attemptsRaw); err != nil {
 			return nil, err
+		}
+		if attemptsRaw != "" && attemptsRaw != "[]" {
+			var attempts []*aigwv1.AttemptReport
+			if json.Unmarshal([]byte(attemptsRaw), &attempts) == nil {
+				r.Provider = lastAttemptProvider(attempts)
+			}
+		}
+		if bp != nil {
+			r.EstimatedCostMicros, r.PricingSource = computeDynamicUsageCost(
+				bp, r.Provider, r.VirtualKeyID, r.RequestedModel, r.UpstreamModel, r.OccurredAt,
+				r.PromptTokens, r.CompletionTokens, r.CachedInputTokens, r.CacheCreationTokens,
+			)
 		}
 		out = append(out, r)
 	}
@@ -531,7 +602,7 @@ func (p *PostgresStore) GetUsageSummary(ctx context.Context, teamID string, sinc
 		SELECT COALESCE(SUM(delta_micros), 0)
 		FROM ledger_entries
 		WHERE ($1 = '' OR team_id = $1) AND ($2::timestamptz = '0001-01-01 00:00:00+00'::timestamptz OR created_at >= $2)
-	`, teamID, since.UTC()).Scan(&sum.TotalSpendMicros)
+	`, teamID, since.UTC()).Scan(&sum.SettledSpendMicros)
 
 	rows, err := p.db.QueryContext(ctx, `
 		SELECT COALESCE(NULLIF(upstream_model, ''), NULLIF(requested_model, ''), 'unknown') AS model,
@@ -539,7 +610,9 @@ func (p *PostgresStore) GetUsageSummary(ctx context.Context, teamID string, sinc
 		       COALESCE(SUM(CASE WHEN response_code >= 400 OR response_code = 0 THEN 1 ELSE 0 END), 0),
 		       COALESCE(SUM(prompt_tokens), 0),
 		       COALESCE(SUM(completion_tokens), 0),
-		       COALESCE(SUM(total_tokens), 0)
+		       COALESCE(SUM(total_tokens), 0),
+		       COALESCE(SUM(cached_input_tokens), 0),
+		       COALESCE(SUM(cache_creation_tokens), 0)
 		FROM usage_reports
 		WHERE ($1 = '' OR team_id = $1) AND ($2::timestamptz = '0001-01-01 00:00:00+00'::timestamptz OR occurred_at >= $2)
 		GROUP BY 1
@@ -548,12 +621,26 @@ func (p *PostgresStore) GetUsageSummary(ctx context.Context, teamID string, sinc
 	`, teamID, since.UTC())
 	if err == nil {
 		defer rows.Close()
+		var bp *pricing.BlockPricer
+		if eng := p.getPricingEngine(); eng != nil {
+			bp = eng.NewBlockPricer()
+		}
 		for rows.Next() {
 			var ms ModelUsageStats
-			if sErr := rows.Scan(&ms.Model, &ms.Requests, &ms.Errors, &ms.PromptTokens, &ms.CompletionTokens, &ms.TotalTokens); sErr == nil {
+			var cachedIn, cacheCr int64
+			if sErr := rows.Scan(&ms.Model, &ms.Requests, &ms.Errors, &ms.PromptTokens, &ms.CompletionTokens, &ms.TotalTokens, &cachedIn, &cacheCr); sErr == nil {
+				if bp != nil {
+					ms.SpendMicros, _ = computeDynamicUsageCost(bp, "", "", ms.Model, ms.Model, time.Time{}, ms.PromptTokens, ms.CompletionTokens, cachedIn, cacheCr)
+					sum.ComputedSpendMicros += ms.SpendMicros
+				}
 				sum.ByModel = append(sum.ByModel, ms)
 			}
 		}
+	}
+	if sum.SettledSpendMicros != 0 {
+		sum.TotalSpendMicros = sum.SettledSpendMicros
+	} else {
+		sum.TotalSpendMicros = sum.ComputedSpendMicros
 	}
 	return sum, nil
 }

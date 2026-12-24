@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"go-voy/pkg/aigw/codec"
+	"go-voy/pkg/controlplane/pricing"
 )
 
 const (
@@ -33,7 +34,9 @@ type Usage struct {
 	TotalTokens         int64
 	CachedInputTokens   int64
 	CacheCreationTokens int64
+	CacheWrite1hTokens  int64
 	ReasoningTokens     int64
+	ServedModel         string
 	Source              TokenUsageSource
 	PricingVersion      string
 }
@@ -195,7 +198,27 @@ func ExtractOpenAIUsage(statusCode int, respBody []byte, hasBillableAttempt bool
 // byte-length estimation on 2xx responses without usage or UNKNOWN otherwise.
 func ExtractUsageForProtocol(protocol codec.Protocol, statusCode int, respBody []byte, hasBillableAttempt bool) Usage {
 	if statusCode >= 200 && statusCode < 300 {
-		if tc := codec.ExtractReplyUsage(protocol, statusCode, respBody); tc.Found {
+		// 1. Canonical 4-protocol usage normalization (OpenAI Chat/Responses, Anthropic 5m/1h, Gemini thoughts+cache).
+		norm, served, normOK := pricing.NormalizeUsageJSON(string(protocol), respBody)
+		tc := codec.ExtractReplyUsage(protocol, statusCode, respBody)
+		if normOK {
+			prompt := norm.Input + norm.CacheRead + norm.CacheWrite
+			comp := norm.Output
+			reasoning := tc.ReasoningTokens
+			return Usage{
+				PromptTokens:        prompt,
+				CompletionTokens:    comp,
+				TotalTokens:         prompt + comp,
+				CachedInputTokens:   norm.CacheRead,
+				CacheCreationTokens: norm.CacheWrite,
+				CacheWrite1hTokens:  norm.CacheWrite1h,
+				ReasoningTokens:     reasoning,
+				ServedModel:         served,
+				Source:              TokenUsageUpstream,
+				PricingVersion:      "m3-local-estimate",
+			}
+		}
+		if tc.Found {
 			return Usage{
 				PromptTokens:        tc.PromptTokens,
 				CompletionTokens:    tc.CompletionTokens,
@@ -203,6 +226,7 @@ func ExtractUsageForProtocol(protocol codec.Protocol, statusCode int, respBody [
 				CachedInputTokens:   tc.CachedInputTokens,
 				CacheCreationTokens: tc.CacheCreationTokens,
 				ReasoningTokens:     tc.ReasoningTokens,
+				ServedModel:         served,
 				Source:              TokenUsageUpstream,
 				PricingVersion:      "m3-local-estimate",
 			}

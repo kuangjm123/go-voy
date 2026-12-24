@@ -35,7 +35,9 @@ type SSEParser struct {
 	totalTokens         int64
 	cachedInputTokens   int64
 	cacheCreationTokens int64
+	cacheWrite1hTokens  int64
 	reasoningTokens     int64
+	servedModel         string
 
 	contentBytes int64
 	eventsSeen   int
@@ -141,8 +143,10 @@ func (p *SSEParser) dispatchEvent() {
 	p.eventsSeen++
 
 	var ev struct {
-		Type    string `json:"type"`
-		Choices []struct {
+		Type         string `json:"type"`
+		Model        string `json:"model"`
+		ModelVersion string `json:"modelVersion"`
+		Choices      []struct {
 			Delta struct {
 				Content          string `json:"content"`
 				ReasoningContent string `json:"reasoning_content"`
@@ -153,14 +157,33 @@ func (p *SSEParser) dispatchEvent() {
 				} `json:"tool_calls"`
 			} `json:"delta"`
 		} `json:"choices"`
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+		UsageMetadata *struct {
+			PromptTokenCount        int64 `json:"promptTokenCount"`
+			CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+			CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+			ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
+		} `json:"usageMetadata"`
 		Usage *struct {
-			PromptTokens        int64 `json:"prompt_tokens"`
-			CompletionTokens    int64 `json:"completion_tokens"`
-			TotalTokens         int64 `json:"total_tokens"`
-			InputTokens         int64 `json:"input_tokens"`
-			OutputTokens        int64 `json:"output_tokens"`
-			PromptTokensDetails *struct {
-				CachedTokens int64 `json:"cached_tokens"`
+			PromptTokens             int64 `json:"prompt_tokens"`
+			CompletionTokens         int64 `json:"completion_tokens"`
+			TotalTokens              int64 `json:"total_tokens"`
+			InputTokens              int64 `json:"input_tokens"`
+			OutputTokens             int64 `json:"output_tokens"`
+			PromptCacheHitTokens     int64 `json:"prompt_cache_hit_tokens"`
+			CachedTokens             int64 `json:"cached_tokens"`
+			NumCachedTokens          int64 `json:"num_cached_tokens"`
+			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+			PromptTokensDetails      *struct {
+				CachedTokens     int64 `json:"cached_tokens"`
+				CacheWriteTokens int64 `json:"cache_write_tokens"`
 			} `json:"prompt_tokens_details"`
 			CompletionTokensDetails *struct {
 				ReasoningTokens int64 `json:"reasoning_tokens"`
@@ -168,19 +191,26 @@ func (p *SSEParser) dispatchEvent() {
 		} `json:"usage"`
 		Delta   json.RawMessage `json:"delta"`
 		Message *struct {
+			Model string `json:"model"`
 			Usage *struct {
 				InputTokens              int64 `json:"input_tokens"`
 				CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 				CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+				CacheCreation            *struct {
+					Ephemeral5mInputTokens int64 `json:"ephemeral_5m_input_tokens"`
+					Ephemeral1hInputTokens int64 `json:"ephemeral_1h_input_tokens"`
+				} `json:"cache_creation"`
 			} `json:"usage"`
 		} `json:"message"`
 		Response *struct {
+			Model string `json:"model"`
 			Usage *struct {
 				InputTokens        int64 `json:"input_tokens"`
 				OutputTokens       int64 `json:"output_tokens"`
 				TotalTokens        int64 `json:"total_tokens"`
 				InputTokensDetails *struct {
-					CachedTokens int64 `json:"cached_tokens"`
+					CachedTokens     int64 `json:"cached_tokens"`
+					CacheWriteTokens int64 `json:"cache_write_tokens"`
 				} `json:"input_tokens_details"`
 				OutputTokensDetails *struct {
 					ReasoningTokens int64 `json:"reasoning_tokens"`
@@ -192,6 +222,13 @@ func (p *SSEParser) dispatchEvent() {
 		return
 	}
 
+	if ev.Model != "" && p.servedModel == "" {
+		p.servedModel = ev.Model
+	}
+	if ev.ModelVersion != "" && p.servedModel == "" {
+		p.servedModel = ev.ModelVersion
+	}
+
 	deltaLen := 0
 	for _, ch := range ev.Choices {
 		deltaLen += len(ch.Delta.Content) + len(ch.Delta.ReasoningContent)
@@ -199,15 +236,32 @@ func (p *SSEParser) dispatchEvent() {
 			deltaLen += len(tc.Function.Arguments)
 		}
 	}
+	for _, cand := range ev.Candidates {
+		for _, part := range cand.Content.Parts {
+			deltaLen += len(part.Text)
+		}
+	}
 
 	switch ev.Type {
 	case "message_start":
-		if ev.Message != nil && ev.Message.Usage != nil {
-			u := ev.Message.Usage
-			p.cachedInputTokens = u.CacheReadInputTokens
-			p.cacheCreationTokens = u.CacheCreationInputTokens
-			p.promptTokens = u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
-			p.totalTokens = p.promptTokens + p.completionTokens
+		if ev.Message != nil {
+			if ev.Message.Model != "" {
+				p.servedModel = ev.Message.Model
+			}
+			if ev.Message.Usage != nil {
+				u := ev.Message.Usage
+				p.cachedInputTokens = u.CacheReadInputTokens
+				cw := u.CacheCreationInputTokens
+				if u.CacheCreation != nil {
+					if sum := u.CacheCreation.Ephemeral5mInputTokens + u.CacheCreation.Ephemeral1hInputTokens; sum > cw {
+						cw = sum
+					}
+					p.cacheWrite1hTokens = u.CacheCreation.Ephemeral1hInputTokens
+				}
+				p.cacheCreationTokens = cw
+				p.promptTokens = u.InputTokens + u.CacheReadInputTokens + cw
+				p.totalTokens = p.promptTokens + p.completionTokens
+			}
 		}
 	case "content_block_delta":
 		var anthDelta struct {
@@ -239,22 +293,28 @@ func (p *SSEParser) dispatchEvent() {
 		}
 	case "response.completed", "response.incomplete":
 		p.sawDone = true
-		if ev.Response != nil && ev.Response.Usage != nil {
-			u := ev.Response.Usage
-			total := u.TotalTokens
-			if total == 0 {
-				total = u.InputTokens + u.OutputTokens
+		if ev.Response != nil {
+			if ev.Response.Model != "" {
+				p.servedModel = ev.Response.Model
 			}
-			if total > 0 || u.InputTokens > 0 || u.OutputTokens > 0 {
-				p.hasUsage = true
-				p.promptTokens = u.InputTokens
-				p.completionTokens = u.OutputTokens
-				p.totalTokens = total
-				if u.InputTokensDetails != nil {
-					p.cachedInputTokens = u.InputTokensDetails.CachedTokens
+			if ev.Response.Usage != nil {
+				u := ev.Response.Usage
+				total := u.TotalTokens
+				if total == 0 {
+					total = u.InputTokens + u.OutputTokens
 				}
-				if u.OutputTokensDetails != nil {
-					p.reasoningTokens = u.OutputTokensDetails.ReasoningTokens
+				if total > 0 || u.InputTokens > 0 || u.OutputTokens > 0 {
+					p.hasUsage = true
+					p.promptTokens = u.InputTokens
+					p.completionTokens = u.OutputTokens
+					p.totalTokens = total
+					if u.InputTokensDetails != nil {
+						p.cachedInputTokens = u.InputTokensDetails.CachedTokens
+						p.cacheCreationTokens = u.InputTokensDetails.CacheWriteTokens
+					}
+					if u.OutputTokensDetails != nil {
+						p.reasoningTokens = u.OutputTokensDetails.ReasoningTokens
+					}
 				}
 			}
 		}
@@ -269,20 +329,60 @@ func (p *SSEParser) dispatchEvent() {
 		p.lastTokenAt = now
 	}
 
+	// Gemini streaming usageMetadata (candidatesTokenCount excludes thoughtsTokenCount!)
+	if ev.UsageMetadata != nil {
+		um := ev.UsageMetadata
+		out := um.CandidatesTokenCount + um.ThoughtsTokenCount
+		if um.PromptTokenCount > 0 || out > 0 {
+			p.hasUsage = true
+			p.promptTokens = um.PromptTokenCount
+			p.cachedInputTokens = um.CachedContentTokenCount
+			p.completionTokens = out
+			p.reasoningTokens = um.ThoughtsTokenCount
+			p.totalTokens = um.PromptTokenCount + out
+		}
+	}
+
 	if ev.Type == "" && ev.Usage != nil {
 		u := ev.Usage
-		total := u.TotalTokens
-		if total == 0 {
-			total = u.PromptTokens + u.CompletionTokens
+		var cr, cw int64
+		fromAnthropic := false
+		switch {
+		case u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0:
+			cr = u.PromptTokensDetails.CachedTokens
+		case u.PromptCacheHitTokens > 0:
+			cr = u.PromptCacheHitTokens
+		case u.CachedTokens > 0:
+			cr = u.CachedTokens
+		case u.NumCachedTokens > 0:
+			cr = u.NumCachedTokens
+		case u.CacheReadInputTokens > 0:
+			cr = u.CacheReadInputTokens
+			fromAnthropic = true
 		}
-		if total > 0 || u.PromptTokens > 0 || u.CompletionTokens > 0 {
+		switch {
+		case u.PromptTokensDetails != nil && u.PromptTokensDetails.CacheWriteTokens > 0:
+			cw = u.PromptTokensDetails.CacheWriteTokens
+		case u.CacheCreationInputTokens > 0:
+			cw = u.CacheCreationInputTokens
+			fromAnthropic = true
+		}
+		prompt := u.PromptTokens
+		if fromAnthropic && prompt < cr+cw {
+			// Relay sent non-cached prompt_tokens alongside Anthropic cache fields; store total prompt consistently.
+			prompt = prompt + cr + cw
+		}
+		total := u.TotalTokens
+		if total == 0 || (fromAnthropic && total < prompt+u.CompletionTokens) {
+			total = prompt + u.CompletionTokens
+		}
+		if total > 0 || prompt > 0 || u.CompletionTokens > 0 {
 			p.hasUsage = true
-			p.promptTokens = u.PromptTokens
+			p.promptTokens = prompt
 			p.completionTokens = u.CompletionTokens
 			p.totalTokens = total
-			if u.PromptTokensDetails != nil {
-				p.cachedInputTokens = u.PromptTokensDetails.CachedTokens
-			}
+			p.cachedInputTokens = cr
+			p.cacheCreationTokens = cw
 			if u.CompletionTokensDetails != nil {
 				p.reasoningTokens = u.CompletionTokensDetails.ReasoningTokens
 			}
@@ -318,7 +418,9 @@ func (p *SSEParser) Finish(aborted bool) SSEParseResult {
 			TotalTokens:         p.totalTokens,
 			CachedInputTokens:   p.cachedInputTokens,
 			CacheCreationTokens: p.cacheCreationTokens,
+			CacheWrite1hTokens:  p.cacheWrite1hTokens,
 			ReasoningTokens:     p.reasoningTokens,
+			ServedModel:         p.servedModel,
 			Source:              TokenUsageUpstream,
 			PricingVersion:      "m5-stream",
 		}

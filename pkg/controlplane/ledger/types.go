@@ -9,6 +9,7 @@ import (
 	"time"
 
 	aigwv1 "go-voy/api/aigw/v1"
+	"go-voy/pkg/controlplane/pricing"
 )
 
 // SchemaSQL is the PostgreSQL DDL for control-plane ledger tables.
@@ -67,6 +68,7 @@ type UsageLogRecord struct {
 	VirtualKeyID        string    `json:"virtual_key_id"`
 	RequestedModel      string    `json:"requested_model"`
 	UpstreamModel       string    `json:"upstream_model"`
+	Provider            string    `json:"provider,omitempty"`
 	APIPath             string    `json:"api_path"`
 	ResponseCode        int       `json:"response_code"`
 	FailureReason       string    `json:"failure_reason"`
@@ -79,6 +81,8 @@ type UsageLogRecord struct {
 	ReasoningTokens     int64     `json:"reasoning_tokens"`
 	PricingVersion      string    `json:"pricing_version"`
 	Streamed            bool      `json:"streamed"`
+	EstimatedCostMicros int64     `json:"estimated_cost_micros,omitempty"`
+	PricingSource       string    `json:"pricing_source,omitempty"`
 }
 
 // UsageSummary aggregates request counts, tokens, latency, and ledger spend.
@@ -94,6 +98,8 @@ type UsageSummary struct {
 	AvgDurationMs       int64             `json:"avg_duration_ms"`
 	AvgTTFTMs           int64             `json:"avg_ttft_ms"`
 	TotalSpendMicros    int64             `json:"total_spend_micros"`
+	SettledSpendMicros  int64             `json:"settled_spend_micros,omitempty"`
+	ComputedSpendMicros int64             `json:"computed_spend_micros,omitempty"`
 	ByModel             []ModelUsageStats `json:"by_model"`
 }
 
@@ -105,6 +111,7 @@ type ModelUsageStats struct {
 	PromptTokens     int64  `json:"prompt_tokens"`
 	CompletionTokens int64  `json:"completion_tokens"`
 	TotalTokens      int64  `json:"total_tokens"`
+	SpendMicros      int64  `json:"spend_micros,omitempty"`
 }
 
 // ReservationRecord is the persisted state of one reservation_id.
@@ -159,4 +166,10 @@ type LedgerStore interface {
 	ListRecentLedgerEntries(ctx context.Context, teamID string, limit int) ([]LedgerEntry, error)
 	ListExpiredReservations(ctx context.Context, now time.Time) ([]*ReservationRecord, error)
 	ListUnknownWithUsage(ctx context.Context) ([]UnknownReconcileCandidate, error)
+}
+
+// PricingEngineAware is optionally implemented by LedgerStore backends that
+// support automatic catalog & override-based pricing resolution.
+type PricingEngineAware interface {
+	SetPricingEngine(engine *pricing.Engine)
 }
