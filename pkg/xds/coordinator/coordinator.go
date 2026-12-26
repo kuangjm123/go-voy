@@ -21,6 +21,7 @@ import (
 	aigwv1 "go-voy/api/aigw/v1"
 	"go-voy/pkg/aigw"
 	"go-voy/pkg/config"
+	"go-voy/pkg/routegroup"
 	"go-voy/pkg/router"
 	"go-voy/pkg/secret"
 	"go-voy/pkg/upstream"
@@ -79,6 +80,7 @@ type Status struct {
 	StagedSecrets    []secret.RedactedEntry `json:"staged_secrets,omitempty"`
 	StagedPools      []string               `json:"staged_pools,omitempty"`
 	StagedFallbacks  []string               `json:"staged_fallbacks,omitempty"`
+	StagedGroups     []string               `json:"staged_route_groups,omitempty"`
 }
 
 // Coordinator implements ads.Applier for CDS, EDS, RDS, SDS, and AI resources.
@@ -107,6 +109,7 @@ type Coordinator struct {
 	vkVersion        string
 	rlVersion        string
 	quotaVersion     string
+	routeGroupVer    string
 
 	stagedClusters       []string
 	stagedListeners      map[string]config.Listener
@@ -119,6 +122,7 @@ type Coordinator struct {
 	stagedVirtualKeys    map[string]*aigw.VirtualKey // keyed by key_id
 	stagedRateLimits     map[string]*aigw.RateLimitPolicy
 	stagedQuotas         map[string]*aigw.QuotaPolicy
+	stagedRouteGroups    map[string]*routegroup.Group
 	listenerSecrets      []ListenerSecretRef
 	lastSecretNames      []string
 	lastEndpointNames    []string
@@ -166,6 +170,7 @@ func NewWithOptions(opts Options) *Coordinator {
 		stagedVirtualKeys:    make(map[string]*aigw.VirtualKey),
 		stagedRateLimits:     make(map[string]*aigw.RateLimitPolicy),
 		stagedQuotas:         make(map[string]*aigw.QuotaPolicy),
+		stagedRouteGroups:    make(map[string]*routegroup.Group),
 		listenerSecrets:      append([]ListenerSecretRef(nil), opts.ListenerSecrets...),
 		warmingReasons:       make(map[xds.TypeURL]string),
 		lastErrors:           make(map[xds.TypeURL]string),
@@ -197,6 +202,8 @@ func Factory(typeURL xds.TypeURL) proto.Message {
 		return &aigwv1.RateLimitPolicy{}
 	case xds.QuotaPolicyType:
 		return &aigwv1.QuotaPolicy{}
+	case xds.RouteGroupType:
+		return &aigwv1.RouteGroupConfig{}
 	default:
 		return nil
 	}
@@ -256,6 +263,8 @@ func (c *Coordinator) Apply(typeURL xds.TypeURL, version string, resources []ads
 		return c.applyRateLimits(version, resources)
 	case xds.QuotaPolicyType:
 		return c.applyQuotas(version, resources)
+	case xds.RouteGroupType:
+		return c.applyRouteGroups(version, resources)
 	default:
 		return fmt.Errorf("coordinator: unsupported type %q", typeURL)
 	}
@@ -665,6 +674,33 @@ func (c *Coordinator) applyQuotas(version string, resources []ads.Resource) erro
 	c.quotaVersion = version
 	c.stagedQuotas = quotas
 	delete(c.lastErrors, xds.QuotaPolicyType)
+	c.mu.Unlock()
+
+	c.reconcile(nil)
+	c.applyPendingLDS()
+	return nil
+}
+
+func (c *Coordinator) applyRouteGroups(version string, resources []ads.Resource) error {
+	groups := make(map[string]*routegroup.Group, len(resources))
+	byID := make(map[string]*routegroup.Group, len(resources))
+	for _, res := range resources {
+		name, g, err := decode.RouteGroupConfig(res.Message)
+		if err != nil {
+			c.recordError(xds.RouteGroupType, err.Error())
+			return err
+		}
+		groups[name] = g
+		byID[g.ID] = g
+	}
+	if err := routegroup.ValidateDAG(byID); err != nil {
+		c.recordError(xds.RouteGroupType, err.Error())
+		return err
+	}
+	c.mu.Lock()
+	c.routeGroupVer = version
+	c.stagedRouteGroups = groups
+	delete(c.lastErrors, xds.RouteGroupType)
 	c.mu.Unlock()
 
 	c.reconcile(nil)
@@ -1122,6 +1158,11 @@ func (c *Coordinator) buildAIGWSnapshotLocked() *aigw.RuntimeSnapshot {
 		cp := *v
 		quotas[k] = &cp
 	}
+	routeGroups := make(map[string]*routegroup.Group, len(c.stagedRouteGroups))
+	for k, v := range c.stagedRouteGroups {
+		cp := v.Clone()
+		routeGroups[k] = &cp
+	}
 	return &aigw.RuntimeSnapshot{
 		Generation:       c.activeGeneration,
 		TeamMembers:      teamMembers,
@@ -1130,6 +1171,7 @@ func (c *Coordinator) buildAIGWSnapshotLocked() *aigw.RuntimeSnapshot {
 		Fallbacks:        fallbacks,
 		RateLimits:       rateLimits,
 		Quotas:           quotas,
+		RouteGroups:      routeGroups,
 		ProviderClusters: providerClusters,
 	}
 }
@@ -1303,6 +1345,13 @@ func (c *Coordinator) Status() Status {
 			out.StagedFallbacks = append(out.StagedFallbacks, k)
 		}
 		sort.Strings(out.StagedFallbacks)
+	}
+	if len(c.stagedRouteGroups) > 0 {
+		out.StagedGroups = make([]string, 0, len(c.stagedRouteGroups))
+		for k := range c.stagedRouteGroups {
+			out.StagedGroups = append(out.StagedGroups, k)
+		}
+		sort.Strings(out.StagedGroups)
 	}
 	return out
 }

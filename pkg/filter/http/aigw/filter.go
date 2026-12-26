@@ -22,6 +22,7 @@ import (
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/policy"
 	"go-voy/pkg/report"
+	rgruntime "go-voy/pkg/routegroup/runtime"
 	"go-voy/pkg/router"
 	"go-voy/pkg/secret"
 )
@@ -50,6 +51,7 @@ type Dependencies struct {
 	Guardrails      *guardrails.Chain
 	Cache           *aigw.ResponseCache
 	Adaptive        *aigw.AdaptiveTracker
+	RouteEngine     *rgruntime.Engine
 	RequireAuth     bool
 }
 
@@ -311,30 +313,52 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		}
 	}
 
-	primaryPool := aigw.ResolveRoutePool(aiRoute, meta.Model)
-	var fb *aigw.FallbackPolicy
-	if aiRoute.FallbackPolicy != "" {
-		fb = snap.Fallbacks[aiRoute.FallbackPolicy]
-	}
+	prefixHash := aigw.ExtractPromptPrefixHash(ctx.Request.Body, 512)
 
-	plan, err := aigw.BuildAttemptPlan(snap, f.deps.Selector, f.deps.Cooldown, aiRoute, meta.Model, primaryPool, fb)
-	if err != nil {
-		f.sendAIError(ctx, 503, err.Error(), "server_error", "no_upstream", nil)
-		return voyhttp.StopIterationData
-	}
+	var (
+		primaryPool string
+		fb          *aigw.FallbackPolicy
+		plan        []aigw.AttemptCandidate
+		rgCtx       *aigw.RouteGroupContext
+	)
 
-	if meta.Stream {
-		streamPlan := make([]aigw.AttemptCandidate, 0, len(plan))
-		for _, cand := range plan {
-			if cand.SupportsStreaming {
-				streamPlan = append(streamPlan, cand)
-			}
-		}
-		if len(streamPlan) == 0 {
-			f.sendAIError(ctx, 400, "streaming is not supported by the selected provider", "invalid_request_error", "streaming_not_supported", nil)
+	rgPlan, rgContext, rgMatched, rgStatus, rgErrMsg, rgErrCode := f.tryPlanRouteGroup(ctx, snap, meta.Model, meta.Stream, prefixHash)
+	if rgMatched {
+		if rgStatus != 0 {
+			f.sendAIError(ctx, rgStatus, rgErrMsg, "invalid_request_error", rgErrCode, nil)
 			return voyhttp.StopIterationData
 		}
-		plan = streamPlan
+		plan = rgPlan
+		rgCtx = rgContext
+		if len(plan) > 0 {
+			primaryPool = plan[0].Pool
+		}
+	} else {
+		primaryPool = aigw.ResolveRoutePool(aiRoute, meta.Model)
+		if aiRoute.FallbackPolicy != "" {
+			fb = snap.Fallbacks[aiRoute.FallbackPolicy]
+		}
+
+		var err error
+		plan, err = aigw.BuildAttemptPlan(snap, f.deps.Selector, f.deps.Cooldown, aiRoute, meta.Model, primaryPool, fb)
+		if err != nil {
+			f.sendAIError(ctx, 503, err.Error(), "server_error", "no_upstream", nil)
+			return voyhttp.StopIterationData
+		}
+
+		if meta.Stream {
+			streamPlan := make([]aigw.AttemptCandidate, 0, len(plan))
+			for _, cand := range plan {
+				if cand.SupportsStreaming {
+					streamPlan = append(streamPlan, cand)
+				}
+			}
+			if len(streamPlan) == 0 {
+				f.sendAIError(ctx, 400, "streaming is not supported by the selected provider", "invalid_request_error", "streaming_not_supported", nil)
+				return voyhttp.StopIterationData
+			}
+			plan = streamPlan
+		}
 	}
 
 	resID := fmt.Sprintf("res-%d-%d", time.Now().UnixNano(), reservationSeq.Add(1))
@@ -507,12 +531,13 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		StartedAt:            f.startedAt,
 		RouteName:            f.route.Name,
 		RequestedModel:       meta.Model,
-		PrefixHash:           aigw.ExtractPromptPrefixHash(ctx.Request.Body, 512),
+		PrefixHash:           prefixHash,
 		DownstreamProtocol:   f.downstreamProto,
 		StreamRequested:      meta.Stream,
 		PrimaryPool:          primaryPool,
 		FallbackPolicy:       fb,
 		Plan:                 plan,
+		RouteGroup:           rgCtx,
 		AllowRetryPost:       allowRetryPost,
 		IdempotencyKey:       idemKey,
 		ReservationID:        resID,
@@ -910,6 +935,9 @@ func (f *filter) finalize() {
 			}))
 		}
 
+		// 3b. Finalize RouteGroup telemetry, speed, affinity & trace ring unconditionally
+		routeTraceJSON := f.finalizeRouteGroup()
+
 		// 4. Emit UsageReport for every AI route request (including local 400/401/403/429/503 rejects)
 		if f.isAIRoute && f.deps.UsageReporter != nil {
 			var upstreamModel string
@@ -959,6 +987,7 @@ func (f *filter) finalize() {
 				ConfigGeneration: f.configGen,
 				Attempts:         attempts,
 				Streamed:         f.streamed,
+				RouteTraceJSON:   routeTraceJSON,
 			}))
 		}
 	})

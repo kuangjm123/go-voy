@@ -540,3 +540,26 @@ message AiRouteConfig {
   // 拒绝该请求。
   bool allow_streaming = 7;
 }
+
+// RouteGroupConfig 是高阶智能路由组 xDS 根资源，由控制面经 ADS SotW
+// 下发给 go-voy 数据面。spec_json 承载 routegroup.Group 的规范 JSON 定义
+// （策略、嵌套成员、动态匹配、Pause/Turn 规则、亲和、并发上限、首字超时、
+// 意图分类器与 Advisor 复核等）。
+//
+// 资源名："rg/<id>" 或 "rg/<team_id>/<id>"。
+message RouteGroupConfig {
+  // xDS 资源名，必须非空。
+  string name = 1;
+
+  // 路由组 ID（如 "coding-smart"）。
+  string id = 2;
+
+  // 归属团队 ID；为空表示平台共享路由组。
+  string team_id = 3;
+
+  // routegroup.Group 完整规范 JSON。
+  string spec_json = 4;
+
+  // 配置版本号。
+  int64 version = 5;
+}

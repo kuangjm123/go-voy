@@ -187,6 +187,9 @@ message UsageReport {
   // 首个内容 Token 延迟（TTFT）与平均每输出 Token 延迟（TPOT）。
   google.protobuf.Duration ttft = 25;
   google.protobuf.Duration tpot = 26;
+
+  // 命中 RouteGroup 智能路由组时的白盒决策 RouteTrace JSON（不含正文或密钥）。
+  string route_trace_json = 27;
 }
 
 // BillingEvent 驱动控制面侧的预留状态机。一个下游请求恰好产生一个

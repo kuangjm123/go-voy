@@ -1,6 +1,7 @@
 package decode
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -11,6 +12,7 @@ import (
 	aigwv1 "go-voy/api/aigw/v1"
 	"go-voy/pkg/aigw"
 	"go-voy/pkg/config"
+	"go-voy/pkg/routegroup"
 )
 
 // ProviderPool decodes and validates a govoy.aigw.v1.ProviderPool.
@@ -300,6 +302,36 @@ func QuotaPolicy(msg proto.Message) (*aigw.QuotaPolicy, error) {
 		out.SoftLimit = &v
 	}
 	return out, nil
+}
+
+// RouteGroupConfig decodes and validates a govoy.aigw.v1.RouteGroupConfig.
+func RouteGroupConfig(msg proto.Message) (string, *routegroup.Group, error) {
+	pb, ok := msg.(*aigwv1.RouteGroupConfig)
+	if !ok || pb == nil {
+		return "", nil, fmt.Errorf("route_group: expected *aigwv1.RouteGroupConfig, got %T", msg)
+	}
+	if pb.GetName() == "" {
+		return "", nil, fmt.Errorf("route_group: name is required")
+	}
+	var g routegroup.Group
+	if raw := pb.GetSpecJson(); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &g); err != nil {
+			return "", nil, fmt.Errorf("route_group %q: invalid spec_json: %w", pb.GetName(), err)
+		}
+	}
+	if g.ID == "" {
+		g.ID = pb.GetId()
+	}
+	if g.TeamID == "" {
+		g.TeamID = pb.GetTeamId()
+	}
+	if pb.GetVersion() > 0 {
+		g.Version = pb.GetVersion()
+	}
+	if err := routegroup.ValidateGroup(&g); err != nil {
+		return "", nil, fmt.Errorf("route_group %q: %w", pb.GetName(), err)
+	}
+	return pb.GetName(), &g, nil
 }
 
 func decodeStatus(s aigwv1.Status) aigw.Status {

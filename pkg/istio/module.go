@@ -164,6 +164,12 @@ func New(opts Options) (*Module, error) {
 			Required: requiredSet[xds.FallbackPolicyType],
 		})
 	}
+	if opts.AIGW != nil || requiredSet[xds.RouteGroupType] {
+		subs = append(subs, ads.Subscription{
+			TypeURL:  xds.RouteGroupType,
+			Required: requiredSet[xds.RouteGroupType],
+		})
+	}
 	if opts.EnableM3Resources || requiredSet[xds.TeamMemberType] {
 		subs = append(subs, ads.Subscription{
 			TypeURL:  xds.TeamMemberType,
@@ -349,6 +355,8 @@ func resolveRequiredTypes(raw []string, hasRDS, enableLDS bool) (map[xds.TypeURL
 			add(xds.RateLimitPolicyType)
 		case "QUOTA", strings.ToUpper(string(xds.QuotaPolicyType)):
 			add(xds.QuotaPolicyType)
+		case "ROUTEGROUP", "ROUTE_GROUP", strings.ToUpper(string(xds.RouteGroupType)):
+			add(xds.RouteGroupType)
 		default:
 			return nil, nil, fmt.Errorf("istio.ads: unsupported required_type %q", entry)
 		}

@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"go-voy/pkg/aigw/codec"
+	"go-voy/pkg/routegroup"
+	rgruntime "go-voy/pkg/routegroup/runtime"
 )
 
 // RequestContextKey is the fixed StreamContext.Metadata key holding *RequestContext.
@@ -36,6 +38,25 @@ type AttemptCandidate struct {
 	CredentialSecret  string
 	UpstreamModel     string
 	SupportsStreaming bool
+}
+
+// RouteGroupContext attaches L3 RouteGroup orchestration state to a RequestContext.
+type RouteGroupContext struct {
+	Engine            *rgruntime.Engine
+	Group             *routegroup.Group
+	AllGroups         map[string]*routegroup.Group
+	Sources           []rgruntime.CandidateSource
+	PlanReq           rgruntime.PlanRequest
+	Outcome           rgruntime.PlanOutcome
+	Trace             routegroup.RouteTrace
+	SessionKey        string
+	TurnID            string
+	PoolName          string
+	ToolResultCount   int
+	StepCount         int
+	TranscriptText    string
+	SelectedCandidate *rgruntime.PlannedCandidate
+	StreamScanner     *rgruntime.FirstTokenScanner
 }
 
 // RequestContext carries strongly-typed AI Gateway state for a single request.
@@ -75,6 +96,8 @@ type RequestContext struct {
 	ConfigGeneration     uint64
 	FallbackReason       string
 	Attempts             []AttemptRecord
+	RouteGroup           *RouteGroupContext
+	RouteTraceJSON       string
 
 	// Executor is invoked by the router when present in Metadata.
 	Executor AttemptExecutor

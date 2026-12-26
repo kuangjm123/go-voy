@@ -21,4 +21,5 @@ const (
 	FallbackPolicyType  TypeURL = "type.googleapis.com/govoy.aigw.v1.FallbackPolicy"
 	RateLimitPolicyType TypeURL = "type.googleapis.com/govoy.aigw.v1.RateLimitPolicy"
 	QuotaPolicyType     TypeURL = "type.googleapis.com/govoy.aigw.v1.QuotaPolicy"
+	RouteGroupType      TypeURL = "type.googleapis.com/govoy.aigw.v1.RouteGroupConfig"
 )

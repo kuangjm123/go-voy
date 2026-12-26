@@ -7,10 +7,12 @@ import (
 
 	"go-voy/pkg/aigw"
 	"go-voy/pkg/config"
+	"go-voy/pkg/controlplane/pricing"
 	"go-voy/pkg/guardrails"
 	"go-voy/pkg/mcp"
 	"go-voy/pkg/policy"
 	"go-voy/pkg/report"
+	rgruntime "go-voy/pkg/routegroup/runtime"
 	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 )
@@ -29,9 +31,11 @@ type GatewayRuntime struct {
 	Billing    report.BillingReporter
 	Metrics    *aigw.Metrics
 	Security   *aigw.SecurityPolicy
-	Guardrails *guardrails.Chain
-	Cache      *aigw.ResponseCache
-	MCP        *mcp.Gateway
+	Guardrails  *guardrails.Chain
+	Cache       *aigw.ResponseCache
+	MCP         *mcp.Gateway
+	Pricing     *pricing.Engine
+	RouteEngine *rgruntime.Engine
 }
 
 func buildSecurityPolicy(cfg *config.SecurityConfig) *aigw.SecurityPolicy {
@@ -106,18 +110,26 @@ func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDi
 		cooldown.SetDistributedStore(dist)
 	}
 
+	pricingEngine := pricing.NewEngine(nil)
+	routeEngine := rgruntime.NewEngine(rgruntime.Options{
+		Pricing: pricingEngine,
+		KV:      polEngine.SharedRoutingKV(),
+	})
+
 	return &GatewayRuntime{
-		NodeID:    nodeID,
-		Secrets:   secret.NewStore(),
-		Snapshots: aigw.NewSnapshotStore(),
-		Selector:  selector,
-		Adaptive:  adaptive,
-		Cooldown:  cooldown,
-		Policy:    polEngine,
-		Usage:     usageRep,
-		Billing:   billingRep,
-		Metrics:   aigw.NewMetrics(registry),
-		Security:  security,
+		NodeID:      nodeID,
+		Secrets:     secret.NewStore(),
+		Snapshots:   aigw.NewSnapshotStore(),
+		Selector:    selector,
+		Adaptive:    adaptive,
+		Cooldown:    cooldown,
+		Policy:      polEngine,
+		Usage:       usageRep,
+		Billing:     billingRep,
+		Metrics:     aigw.NewMetrics(registry),
+		Security:    security,
+		Pricing:     pricingEngine,
+		RouteEngine: routeEngine,
 	}, nil
 }
 

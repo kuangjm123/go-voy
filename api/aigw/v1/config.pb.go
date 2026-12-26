@@ -1961,6 +1961,93 @@ func (x *AiRouteConfig) GetAllowStreaming() bool {
 	return false
 }
 
+// RouteGroupConfig 是高阶智能路由组 xDS 根资源，由控制面经 ADS SotW
+// 下发给 go-voy 数据面。spec_json 承载 routegroup.Group 的规范 JSON 定义
+// （策略、嵌套成员、动态匹配、Pause/Turn 规则、亲和、并发上限、首字超时、
+// 意图分类器与 Advisor 复核等）。
+//
+// 资源名："rg/<id>" 或 "rg/<team_id>/<id>"。
+type RouteGroupConfig struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// xDS 资源名，必须非空。
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// 路由组 ID（如 "coding-smart"）。
+	Id string `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
+	// 归属团队 ID；为空表示平台共享路由组。
+	TeamId string `protobuf:"bytes,3,opt,name=team_id,json=teamId,proto3" json:"team_id,omitempty"`
+	// routegroup.Group 完整规范 JSON。
+	SpecJson string `protobuf:"bytes,4,opt,name=spec_json,json=specJson,proto3" json:"spec_json,omitempty"`
+	// 配置版本号。
+	Version       int64 `protobuf:"varint,5,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RouteGroupConfig) Reset() {
+	*x = RouteGroupConfig{}
+	mi := &file_aigw_v1_config_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RouteGroupConfig) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RouteGroupConfig) ProtoMessage() {}
+
+func (x *RouteGroupConfig) ProtoReflect() protoreflect.Message {
+	mi := &file_aigw_v1_config_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RouteGroupConfig.ProtoReflect.Descriptor instead.
+func (*RouteGroupConfig) Descriptor() ([]byte, []int) {
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *RouteGroupConfig) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *RouteGroupConfig) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *RouteGroupConfig) GetTeamId() string {
+	if x != nil {
+		return x.TeamId
+	}
+	return ""
+}
+
+func (x *RouteGroupConfig) GetSpecJson() string {
+	if x != nil {
+		return x.SpecJson
+	}
+	return ""
+}
+
+func (x *RouteGroupConfig) GetVersion() int64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
 var File_aigw_v1_config_proto protoreflect.FileDescriptor
 
 const file_aigw_v1_config_proto_rawDesc = "" +
@@ -2089,7 +2176,13 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\fquota_policy\x18\x04 \x01(\tR\vquotaPolicy\x12<\n" +
 	"\fmodel_routes\x18\x05 \x03(\v2\x19.govoy.aigw.v1.ModelRouteR\vmodelRoutes\x12%\n" +
 	"\x0eupstream_model\x18\x06 \x01(\tR\rupstreamModel\x12'\n" +
-	"\x0fallow_streaming\x18\a \x01(\bR\x0eallowStreaming*H\n" +
+	"\x0fallow_streaming\x18\a \x01(\bR\x0eallowStreaming\"\x86\x01\n" +
+	"\x10RouteGroupConfig\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x0e\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\x12\x17\n" +
+	"\ateam_id\x18\x03 \x01(\tR\x06teamId\x12\x1b\n" +
+	"\tspec_json\x18\x04 \x01(\tR\bspecJson\x12\x18\n" +
+	"\aversion\x18\x05 \x01(\x03R\aversion*H\n" +
 	"\x06Status\x12\x16\n" +
 	"\x12STATUS_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rSTATUS_ACTIVE\x10\x01\x12\x13\n" +
@@ -2149,7 +2242,7 @@ func file_aigw_v1_config_proto_rawDescGZIP() []byte {
 }
 
 var file_aigw_v1_config_proto_enumTypes = make([]protoimpl.EnumInfo, 13)
-var file_aigw_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_aigw_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_aigw_v1_config_proto_goTypes = []any{
 	(Status)(0),                       // 0: govoy.aigw.v1.Status
 	(Role)(0),                         // 1: govoy.aigw.v1.Role
@@ -2177,7 +2270,8 @@ var file_aigw_v1_config_proto_goTypes = []any{
 	(*ProviderClusterConfig)(nil),     // 23: govoy.aigw.v1.ProviderClusterConfig
 	(*ModelRoute)(nil),                // 24: govoy.aigw.v1.ModelRoute
 	(*AiRouteConfig)(nil),             // 25: govoy.aigw.v1.AiRouteConfig
-	(*durationpb.Duration)(nil),       // 26: google.protobuf.Duration
+	(*RouteGroupConfig)(nil),          // 26: govoy.aigw.v1.RouteGroupConfig
+	(*durationpb.Duration)(nil),       // 27: google.protobuf.Duration
 }
 var file_aigw_v1_config_proto_depIdxs = []int32{
 	1,  // 0: govoy.aigw.v1.TeamMemberConfig.role:type_name -> govoy.aigw.v1.Role
@@ -2186,18 +2280,18 @@ var file_aigw_v1_config_proto_depIdxs = []int32{
 	14, // 3: govoy.aigw.v1.VirtualKeyConfig.verifier:type_name -> govoy.aigw.v1.VirtualKeyVerifier
 	0,  // 4: govoy.aigw.v1.VirtualKeyConfig.status:type_name -> govoy.aigw.v1.Status
 	16, // 5: govoy.aigw.v1.ProviderTarget.models:type_name -> govoy.aigw.v1.ModelMapping
-	26, // 6: govoy.aigw.v1.Cooldown.duration:type_name -> google.protobuf.Duration
+	27, // 6: govoy.aigw.v1.Cooldown.duration:type_name -> google.protobuf.Duration
 	6,  // 7: govoy.aigw.v1.Cooldown.scope:type_name -> govoy.aigw.v1.CooldownScope
 	17, // 8: govoy.aigw.v1.ProviderPool.targets:type_name -> govoy.aigw.v1.ProviderTarget
 	5,  // 9: govoy.aigw.v1.ProviderPool.selection:type_name -> govoy.aigw.v1.TargetSelectionPolicy
 	18, // 10: govoy.aigw.v1.ProviderPool.cooldown:type_name -> govoy.aigw.v1.Cooldown
 	3,  // 11: govoy.aigw.v1.FallbackPolicy.triggers:type_name -> govoy.aigw.v1.FallbackTrigger
-	26, // 12: govoy.aigw.v1.FallbackPolicy.total_timeout:type_name -> google.protobuf.Duration
-	26, // 13: govoy.aigw.v1.FallbackPolicy.per_try_timeout:type_name -> google.protobuf.Duration
-	26, // 14: govoy.aigw.v1.FallbackPolicy.max_retry_after:type_name -> google.protobuf.Duration
+	27, // 12: govoy.aigw.v1.FallbackPolicy.total_timeout:type_name -> google.protobuf.Duration
+	27, // 13: govoy.aigw.v1.FallbackPolicy.per_try_timeout:type_name -> google.protobuf.Duration
+	27, // 14: govoy.aigw.v1.FallbackPolicy.max_retry_after:type_name -> google.protobuf.Duration
 	9,  // 15: govoy.aigw.v1.RateLimitPolicy.scope:type_name -> govoy.aigw.v1.RateLimitPolicy.Scope
 	2,  // 16: govoy.aigw.v1.RateLimitPolicy.failure_mode:type_name -> govoy.aigw.v1.FailureMode
-	26, // 17: govoy.aigw.v1.RateLimitPolicy.operation_timeout:type_name -> google.protobuf.Duration
+	27, // 17: govoy.aigw.v1.RateLimitPolicy.operation_timeout:type_name -> google.protobuf.Duration
 	4,  // 18: govoy.aigw.v1.RateLimitPolicy.estimation:type_name -> govoy.aigw.v1.TokenEstimationStrategy
 	10, // 19: govoy.aigw.v1.RateLimitPolicy.backend:type_name -> govoy.aigw.v1.RateLimitPolicy.Backend
 	11, // 20: govoy.aigw.v1.QuotaPolicy.period:type_name -> govoy.aigw.v1.QuotaPolicy.Period
@@ -2225,7 +2319,7 @@ func file_aigw_v1_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_aigw_v1_config_proto_rawDesc), len(file_aigw_v1_config_proto_rawDesc)),
 			NumEnums:      13,
-			NumMessages:   13,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

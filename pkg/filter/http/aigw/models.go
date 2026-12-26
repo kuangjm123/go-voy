@@ -15,6 +15,7 @@ import (
 
 	"go-voy/pkg/aigw"
 	voyhttp "go-voy/pkg/http"
+	"go-voy/pkg/routegroup"
 	"go-voy/pkg/router"
 )
 
@@ -225,6 +226,59 @@ func (f *filter) buildCatalogFor(route *router.Route, snap *aigw.RuntimeSnapshot
 				for _, mm := range t.Models {
 					addModel(mm.RequestedModel, pn)
 				}
+			}
+		}
+
+		// Expose visible RouteGroups and honor Group.Unlists (hiding underlying members).
+		var teamID, vkID string
+		if f.identity != nil {
+			teamID = f.identity.TeamID
+			vkID = f.identity.VirtualKeyID
+		}
+		unlisted := make(map[string]struct{})
+		for _, g := range snap.RouteGroups {
+			if g == nil || g.Disabled {
+				continue
+			}
+			if g.TeamID != "" && g.TeamID != teamID {
+				continue
+			}
+			if !g.AllowsKey(vkID) {
+				continue
+			}
+			exposed := g.ExposedModelID()
+			if exposed != "" && (f.vk == nil || aigw.CheckModelPermission(f.vk, exposed) == nil) {
+				ctxWin := g.Context
+				if ctxWin <= 0 {
+					ctxWin = 200000
+				}
+				maxOut := g.Output
+				if maxOut <= 0 {
+					maxOut = 16384
+				}
+				byID[exposed] = &catalogModel{
+					ID:              exposed,
+					OwnedBy:         "route-group",
+					Kind:            "chat",
+					Reasoning:       g.Effort != "" || len(g.Levels) > 0,
+					Vision:          true,
+					ContextWindow:   ctxWin,
+					MaxOutputTokens: maxOut,
+					NativeEndpoints: []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"},
+				}
+			}
+			if g.Unlists {
+				for _, m := range g.Members {
+					ref := routegroup.ParseMemberRef(m)
+					if !ref.IsGroup && ref.Model != "" {
+						unlisted[strings.ToLower(ref.Model)] = struct{}{}
+					}
+				}
+			}
+		}
+		for id := range byID {
+			if _, hide := unlisted[strings.ToLower(id)]; hide && byID[id].OwnedBy != "route-group" {
+				delete(byID, id)
 			}
 		}
 	}

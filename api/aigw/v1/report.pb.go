@@ -397,10 +397,12 @@ type UsageReport struct {
 	CacheCreationTokens uint64 `protobuf:"varint,23,opt,name=cache_creation_tokens,json=cacheCreationTokens,proto3" json:"cache_creation_tokens,omitempty"`
 	ReasoningTokens     uint64 `protobuf:"varint,24,opt,name=reasoning_tokens,json=reasoningTokens,proto3" json:"reasoning_tokens,omitempty"`
 	// 首个内容 Token 延迟（TTFT）与平均每输出 Token 延迟（TPOT）。
-	Ttft          *durationpb.Duration `protobuf:"bytes,25,opt,name=ttft,proto3" json:"ttft,omitempty"`
-	Tpot          *durationpb.Duration `protobuf:"bytes,26,opt,name=tpot,proto3" json:"tpot,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Ttft *durationpb.Duration `protobuf:"bytes,25,opt,name=ttft,proto3" json:"ttft,omitempty"`
+	Tpot *durationpb.Duration `protobuf:"bytes,26,opt,name=tpot,proto3" json:"tpot,omitempty"`
+	// 命中 RouteGroup 智能路由组时的白盒决策 RouteTrace JSON（不含正文或密钥）。
+	RouteTraceJson string `protobuf:"bytes,27,opt,name=route_trace_json,json=routeTraceJson,proto3" json:"route_trace_json,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *UsageReport) Reset() {
@@ -613,6 +615,13 @@ func (x *UsageReport) GetTpot() *durationpb.Duration {
 		return x.Tpot
 	}
 	return nil
+}
+
+func (x *UsageReport) GetRouteTraceJson() string {
+	if x != nil {
+		return x.RouteTraceJson
+	}
+	return ""
 }
 
 // BillingEvent 驱动控制面侧的预留状态机。一个下游请求恰好产生一个
@@ -1091,7 +1100,7 @@ const file_aigw_v1_report_proto_rawDesc = "" +
 	"\rprompt_tokens\x18\b \x01(\x04R\fpromptTokens\x12+\n" +
 	"\x11completion_tokens\x18\t \x01(\x04R\x10completionTokens\x12\x1a\n" +
 	"\bbillable\x18\n" +
-	" \x01(\bR\bbillable\"\xf6\b\n" +
+	" \x01(\bR\bbillable\"\xa0\t\n" +
 	"\vUsageReport\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12!\n" +
 	"\frequest_uuid\x18\x02 \x01(\tR\vrequestUuid\x12\x1d\n" +
@@ -1121,7 +1130,8 @@ const file_aigw_v1_report_proto_rawDesc = "" +
 	"\x15cache_creation_tokens\x18\x17 \x01(\x04R\x13cacheCreationTokens\x12)\n" +
 	"\x10reasoning_tokens\x18\x18 \x01(\x04R\x0freasoningTokens\x12-\n" +
 	"\x04ttft\x18\x19 \x01(\v2\x19.google.protobuf.DurationR\x04ttft\x12-\n" +
-	"\x04tpot\x18\x1a \x01(\v2\x19.google.protobuf.DurationR\x04tpot\"\xf4\b\n" +
+	"\x04tpot\x18\x1a \x01(\v2\x19.google.protobuf.DurationR\x04tpot\x12(\n" +
+	"\x10route_trace_json\x18\x1b \x01(\tR\x0erouteTraceJson\"\xf4\b\n" +
 	"\fBillingEvent\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12!\n" +
 	"\frequest_uuid\x18\x02 \x01(\tR\vrequestUuid\x12\x1d\n" +

@@ -3,6 +3,8 @@ package aigw
 import (
 	"sync"
 	"sync/atomic"
+
+	"go-voy/pkg/routegroup"
 )
 
 // RuntimeSnapshot is an immutable, consistent view of AI Gateway configuration
@@ -15,6 +17,7 @@ type RuntimeSnapshot struct {
 	Fallbacks        map[string]*FallbackPolicy
 	RateLimits       map[string]*RateLimitPolicy
 	Quotas           map[string]*QuotaPolicy
+	RouteGroups      map[string]*routegroup.Group // indexed by xDS name ("rg/<id>" or "rg/<team>/<id>")
 	ProviderClusters map[string]ProviderClusterInfo
 }
 

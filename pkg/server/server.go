@@ -521,6 +521,7 @@ func buildHCMDeps(cfg config.FilterConfig, cm *upstream.Manager, registry *stats
 				Guardrails:      rt.Guardrails,
 				Cache:           rt.Cache,
 				Adaptive:        rt.Adaptive,
+				RouteEngine:     rt.RouteEngine,
 				RequireAuth:     requireAuth,
 			}))
 		case "envoy.filters.http.router":

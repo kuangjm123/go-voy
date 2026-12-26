@@ -265,6 +265,10 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 		f.localReply(ctx, 503, "no eligible ai provider target")
 		return
 	}
+	if aiCtx.RouteGroup != nil && aiCtx.RouteGroup.Engine != nil && aiCtx.RouteGroup.Group != nil {
+		f.forwardRouteGroup(ctx, aiCtx)
+		return
+	}
 
 	timeout := f.route.Timeout.Std()
 	if aiCtx.FallbackPolicy != nil && aiCtx.FallbackPolicy.TotalTimeout > 0 {
