@@ -15,99 +15,80 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/known/anypb"
 
+	aigwv1 "go-voy/api/aigw/v1"
 	"go-voy/pkg/stats"
 	"go-voy/pkg/xds"
 )
 
-// adsStream is the generated client stream type alias.
-type adsStream = discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesClient
+type deltaStream = discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesClient
 
-// setNamesRequest is one SetResourceNames call queued for the Run loop, so
-// the single-sender discipline survives calls from other goroutines.
-type setNamesRequest struct {
-	typeURL xds.TypeURL
-	names   []string
-}
-
-// Client is a SotW ADS client. One instance owns one management server
-// connection and one stream at a time.
+// Client is a pure Delta ADS client for xds.ResourceType. One instance owns
+// one management server connection and one stream at a time.
 type Client struct {
 	cfg     Config
-	metrics *clientMetrics // nil when constructed without a registry
+	metrics *clientMetrics
 
-	// states is the ordered per-type state machine. The Run loop goroutine
-	// writes it under stateMu; Ready and StateSnapshot read under the same
-	// lock. Within the Run loop itself no other synchronization exists.
-	states []*subState
-	byType map[xds.TypeURL]*subState // immutable after New
-
-	stateMu       sync.RWMutex
-	fetchTimedOut bool
-
-	// ctrl carries SetResourceNames calls into the Run loop.
-	ctrl chan setNamesRequest
+	stateMu        sync.RWMutex
+	knownResources map[string]string // resource key -> xxHash64 version
+	knownPeak      int
+	systemVersion  string
+	latestNonce    string
+	firstACK       bool
+	lastNACK       string
+	appliedAt      time.Time
+	fetchTimedOut  bool
 }
 
-// New validates the configuration and builds the client. Call Run to start
-// it; a config error must fail construction, never silently degrade.
+// New validates cfg and constructs the Delta ADS Client.
 func New(cfg Config, registry *stats.Registry) (*Client, error) {
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	c := &Client{
-		cfg:     cfg,
-		metrics: newClientMetrics(registry, cfg.Subs),
-		byType:  make(map[xds.TypeURL]*subState, len(cfg.Subs)),
-		ctrl:    make(chan setNamesRequest, 16),
-	}
-	requiredSet := make(map[xds.TypeURL]bool, len(cfg.Required))
-	for _, t := range cfg.Required {
-		requiredSet[t] = true
-	}
-	for _, sub := range cfg.Subs {
-		if requiredSet[sub.TypeURL] {
-			sub.Required = true
-		}
-		st := &subState{spec: sub}
-		c.states = append(c.states, st)
-		c.byType[sub.TypeURL] = st
-	}
-	return c, nil
+	return &Client{
+		cfg:            cfg,
+		metrics:        newClientMetrics(registry),
+		knownResources: make(map[string]string),
+	}, nil
 }
 
-// Run connects to the management server and keeps a stream alive until ctx
-// is canceled. It returns only on ctx cancellation; every stream-level
-// failure is retried with backoff. last-known-good is untouched by
-// reconnects: no Applier call is ever made to "clear" configuration.
+// Run connects to the management server and keeps the Delta ADS stream alive
+// until ctx is canceled. Existing local state is never cleared on reconnect.
 func (c *Client) Run(ctx context.Context) error {
 	creds := c.cfg.Creds
 	if creds == nil {
 		creds = insecure.NewCredentials()
 	}
-	opts := append([]grpc.DialOption{grpc.WithTransportCredentials(creds)}, c.cfg.DialOptions...)
+	opts := []grpc.DialOption{
+		grpc.WithTransportCredentials(creds),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(c.cfg.MaxRecvMsgSize)),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                30 * time.Second,
+			Timeout:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	}
+	opts = append(opts, c.cfg.DialOptions...)
+
 	conn, err := grpc.NewClient(c.cfg.Address, opts...)
 	if err != nil {
 		return fmt.Errorf("ads: dial %s: %w", c.cfg.Address, err)
 	}
 	defer conn.Close()
 
-	// The initial fetch deadline is a one-shot observation, not a stop:
-	// exceeding it only marks the sync as stalled while retries continue.
 	if c.cfg.InitialFetchTimeout > 0 {
 		fetchTimer := time.AfterFunc(c.cfg.InitialFetchTimeout, func() {
 			c.stateMu.Lock()
 			defer c.stateMu.Unlock()
-			if c.readyLocked() {
+			if c.firstACK {
 				return
 			}
 			c.fetchTimedOut = true
-			log.Printf("ads: initial fetch incomplete after %s; required types still missing, retrying",
-				c.cfg.InitialFetchTimeout)
+			log.Printf("ads: initial delta sync incomplete after %s; retrying", c.cfg.InitialFetchTimeout)
 		})
 		defer fetchTimer.Stop()
 	}
@@ -118,26 +99,27 @@ func (c *Client) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if hadTraffic {
+
+		// Reconnect rule: keep knownResources for initial_resource_versions,
+		// drop latestNonce (stream-local).
+		c.stateMu.Lock()
+		c.latestNonce = ""
+		c.stateMu.Unlock()
+
+		if hadTraffic || isFastReconnectError(streamErr) {
 			backoff = c.cfg.BackoffBase
 		}
-
-		// Reconnect rule: keep versions, drop nonces. A nonce from the
-		// dead stream must never reach the new one.
-		c.stateMu.Lock()
-		for _, st := range c.states {
-			st.latestNonce = ""
-		}
-		c.stateMu.Unlock()
 		wait := jitter(backoff)
 		c.metrics.incReconnect()
-		log.Printf("ads: stream error: %v; reconnecting in %s", streamErr, wait)
+		log.Printf("ads: delta stream ended: %v; reconnecting in %s", streamErr, wait)
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(wait):
 		}
-		if backoff < c.cfg.BackoffMax {
+
+		if !isFastReconnectError(streamErr) && backoff < c.cfg.BackoffMax {
 			backoff *= 2
 			if backoff > c.cfg.BackoffMax {
 				backoff = c.cfg.BackoffMax
@@ -146,29 +128,35 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
-// runStream drives one gRPC stream to its end. Layout per plan §5: one
-// receiver goroutine, one coordinator loop that is also the only sender.
-// It reports whether at least one response was processed on the stream so the
-// caller can reset reconnect backoff after a healthy session.
+func isFastReconnectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.Canceled, codes.DeadlineExceeded:
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "transport is closing") ||
+		strings.Contains(msg, "received prior goaway") ||
+		strings.Contains(msg, "goaway")
+}
+
 func (c *Client) runStream(ctx context.Context, conn *grpc.ClientConn) (bool, error) {
-	// The stream gets its own cancelable context: abandoning an attempt
-	// must tear the RPC down, or the server keeps a live handler (and its
-	// writer) competing for pushes with the next stream. Without this,
-	// every reconnect leaks one handler on the management server.
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	stream, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(streamCtx)
+	stream, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).
+		DeltaAggregatedResources(streamCtx, grpc.MaxCallRecvMsgSize(c.cfg.MaxRecvMsgSize))
 	if err != nil {
 		return false, err
 	}
 	c.metrics.setConnected(1)
 	defer c.metrics.setConnected(0)
 
-	inbox := make(chan *discoveryv3.DiscoveryResponse, c.cfg.InboxSize)
+	inbox := make(chan *discoveryv3.DeltaDiscoveryResponse, c.cfg.InboxSize)
 	errCh := make(chan error, 1)
 
-	// Receiver: the only goroutine calling Recv, and it never decodes.
 	go func() {
 		for {
 			resp, err := stream.Recv()
@@ -181,10 +169,6 @@ func (c *Client) runStream(ctx context.Context, conn *grpc.ClientConn) (bool, er
 			case <-streamCtx.Done():
 				return
 			default:
-				// The coordinator is stalled. Drop the stream and
-				// reconnect instead of silently skipping a config
-				// response; skipping is how an active snapshot starts
-				// lying about what the server knows.
 				c.metrics.incInboxOverflow()
 				errCh <- errors.New("ads: response inbox overflow")
 				return
@@ -192,19 +176,26 @@ func (c *Client) runStream(ctx context.Context, conn *grpc.ClientConn) (bool, er
 		}
 	}()
 
-	// Initial subscriptions: version_info carries the last ACKed version
-	// (empty on the very first connect), response_nonce stays empty.
-	for _, st := range c.states {
-		if err := c.sendRequest(stream, st, st.ackVersion, ""); err != nil {
-			return false, err
-		}
+	// Initial connect / reconnect request: send Node + wildcard subscribe "*"
+	// + initial_resource_versions (only names & xxHash64 versions, no bodies).
+	c.stateMu.RLock()
+	initVers := make(map[string]string, len(c.knownResources))
+	for k, v := range c.knownResources {
+		initVers[k] = v
+	}
+	c.stateMu.RUnlock()
+
+	if err := stream.Send(&discoveryv3.DeltaDiscoveryRequest{
+		Node:                    c.cfg.Node,
+		TypeUrl:                 string(xds.ResourceType),
+		ResourceNamesSubscribe:  []string{"*"},
+		InitialResourceVersions: initVers,
+	}); err != nil {
+		return false, err
 	}
 
 	hadTraffic := false
 	for {
-		// Prioritize teardown once the context is canceled or the receiver
-		// has exited (stream error or inbox overflow), rather than letting
-		// Go's pseudo-random select drain queued inbox items on a doomed stream.
 		select {
 		case <-streamCtx.Done():
 			return hadTraffic, streamCtx.Err()
@@ -217,10 +208,6 @@ func (c *Client) runStream(ctx context.Context, conn *grpc.ClientConn) (bool, er
 			return hadTraffic, streamCtx.Err()
 		case err := <-errCh:
 			return hadTraffic, err
-		case req := <-c.ctrl:
-			if err := c.handleSetNames(stream, req); err != nil {
-				return hadTraffic, err
-			}
 		case resp := <-inbox:
 			hadTraffic = true
 			if err := c.handleResponse(stream, resp); err != nil {
@@ -230,251 +217,196 @@ func (c *Client) runStream(ctx context.Context, conn *grpc.ClientConn) (bool, er
 	}
 }
 
-// handleResponse runs the three iron rules for one response.
-func (c *Client) handleResponse(stream adsStream, resp *discoveryv3.DiscoveryResponse) error {
-	typeURL := xds.TypeURL(resp.GetTypeUrl())
-	st, ok := c.byType[typeURL]
-	if !ok {
-		// Unsolicited type: not a stream error, and never ACKed.
+func (c *Client) handleResponse(stream deltaStream, resp *discoveryv3.DeltaDiscoveryResponse) error {
+	if resp.GetTypeUrl() != string(xds.ResourceType) {
 		c.metrics.incUnsolicited()
 		return nil
 	}
+
+	nonce := resp.GetNonce()
+	decoded, diags := decodeDeltaResources(resp.GetResources())
+	applyDiags := c.cfg.Applier.ApplyDelta(resp.GetSystemVersionInfo(), decoded, resp.GetRemovedResources())
+	diags = append(diags, applyDiags...)
+
+	rejectedKeys := make(map[string]struct{})
+	hasErrors := false
+	hasWarns := false
+	for _, d := range diags {
+		if d.Error != "" {
+			hasErrors = true
+			if d.Key != "" {
+				rejectedKeys[d.Key] = struct{}{}
+			}
+		}
+		if d.Warn != "" {
+			hasWarns = true
+		}
+	}
+
+	// Update knownResources: delete removed keys, insert only accepted keys.
 	c.stateMu.Lock()
-	st.latestNonce = resp.GetNonce()
+	c.latestNonce = nonce
+	for _, rm := range resp.GetRemovedResources() {
+		delete(c.knownResources, rm)
+	}
+	for _, dr := range decoded {
+		if _, rejected := rejectedKeys[dr.Name]; rejected {
+			continue
+		}
+		c.knownResources[dr.Name] = dr.Version
+	}
+	if len(c.knownResources) > c.knownPeak {
+		c.knownPeak = len(c.knownResources)
+	}
+	// Reclaim peak map memory when occupancy drops below 25% of peak (>1024).
+	if c.knownPeak > 1024 && len(c.knownResources)*4 < c.knownPeak {
+		shrunk := make(map[string]string, len(c.knownResources)*2)
+		for k, v := range c.knownResources {
+			shrunk[k] = v
+		}
+		c.knownResources = shrunk
+		c.knownPeak = len(shrunk)
+	}
+	knownLen := len(c.knownResources)
+
+	if hasErrors {
+		c.lastNACK = xds.MarshalDiagnostics(diags)
+	} else {
+		c.systemVersion = resp.GetSystemVersionInfo()
+		c.firstACK = true
+		c.lastNACK = ""
+		c.appliedAt = time.Now()
+	}
 	c.stateMu.Unlock()
 
-	resources, err := c.decodeResources(typeURL, resp.GetResources())
-	if err != nil {
-		return c.sendNACK(stream, st, err)
-	}
-	if err := c.cfg.Applier.Apply(typeURL, resp.GetVersionInfo(), resources); err != nil {
-		c.metrics.incApplyFailure(typeURL)
-		return c.sendNACK(stream, st, err)
+	c.metrics.setKnownCount(knownLen)
+	if hasWarns {
+		c.metrics.incWarn()
 	}
 
-	// Rule 1: ACK only after the set has been applied.
-	c.stateMu.Lock()
-	st.ackVersion = resp.GetVersionInfo()
-	st.firstACK = true
-	st.appliedAt = time.Now()
-	c.stateMu.Unlock()
-	c.metrics.incACK(typeURL)
-	return c.sendRequest(stream, st, st.ackVersion, st.latestNonce)
+	req := &discoveryv3.DeltaDiscoveryRequest{
+		TypeUrl:       string(xds.ResourceType),
+		ResponseNonce: nonce,
+	}
+	if len(diags) > 0 {
+		req.ErrorDetail = &statuspb.Status{
+			Code:    int32(codes.InvalidArgument),
+			Message: xds.MarshalDiagnostics(diags),
+		}
+	}
+	if hasErrors {
+		c.metrics.incNACK()
+	} else {
+		c.metrics.incACK()
+	}
+	return stream.Send(req)
 }
 
-// handleSetNames applies a subscription change on the current stream. The
-// request carries the current ACK version and no nonce: a subscription
-// change is not an ACK, and a nonce only ever refers to one response.
-func (c *Client) handleSetNames(stream adsStream, req setNamesRequest) error {
-	st, ok := c.byType[req.typeURL]
-	if !ok {
-		return nil // byType is immutable; SetResourceNames already validated
+func decodeDeltaResources(rawList []*discoveryv3.Resource) ([]DeltaResource, []xds.Diagnostic) {
+	decoded := make([]DeltaResource, 0, len(rawList))
+	var diags []xds.Diagnostic
+	seen := make(map[string]struct{}, len(rawList))
+
+	for i, item := range rawList {
+		name := item.GetName()
+		anyMsg := item.GetResource()
+		if name == "" {
+			diags = append(diags, xds.Diagnostic{
+				Key:   fmt.Sprintf("resource[%d]", i),
+				Error: "empty resource name",
+			})
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			diags = append(diags, xds.Diagnostic{
+				Key:   name,
+				Error: "duplicate resource name in delta frame",
+			})
+			continue
+		}
+		seen[name] = struct{}{}
+
+		if anyMsg == nil {
+			diags = append(diags, xds.Diagnostic{
+				Key:   name,
+				Error: "missing resource payload",
+			})
+			continue
+		}
+		if anyMsg.GetTypeUrl() != string(xds.ResourceType) {
+			diags = append(diags, xds.Diagnostic{
+				Key:   name,
+				Error: fmt.Sprintf("unexpected Any type_url %q", anyMsg.GetTypeUrl()),
+			})
+			continue
+		}
+		pbRes := &aigwv1.Resource{}
+		if err := proto.Unmarshal(anyMsg.GetValue(), pbRes); err != nil {
+			diags = append(diags, xds.Diagnostic{
+				Key:   name,
+				Error: fmt.Sprintf("protobuf decode failed: %v", err),
+			})
+			continue
+		}
+		if pbRes.GetKey() != "" && pbRes.GetKey() != name {
+			diags = append(diags, xds.Diagnostic{
+				Key:   name,
+				Error: fmt.Sprintf("resource key %q does not match wire name %q", pbRes.GetKey(), name),
+			})
+			continue
+		}
+		if pbRes.GetKey() == "" {
+			pbRes.Key = name
+		}
+		decoded = append(decoded, DeltaResource{
+			Name:     name,
+			Version:  item.GetVersion(),
+			Resource: pbRes,
+		})
 	}
-	c.stateMu.Lock()
-	st.spec.Names = req.names
-	c.stateMu.Unlock()
-	return c.sendRequest(stream, st, st.ackVersion, "")
+	return decoded, diags
 }
 
-// SetResourceNames changes the resource_names of one subscription. It is
-// safe to call from any goroutine; the request is emitted by the Run loop,
-// which owns the stream. Until a stream is up the request waits in the
-// control queue and lands on the next one.
-func (c *Client) SetResourceNames(typeURL xds.TypeURL, names []string) error {
-	if _, ok := c.byType[typeURL]; !ok {
-		return fmt.Errorf("ads: no subscription for %q", typeURL)
-	}
-	select {
-	case c.ctrl <- setNamesRequest{typeURL: typeURL, names: names}:
-		return nil
-	default:
-		return errors.New("ads: SetResourceNames queue is full")
-	}
-}
-
-// Ready reports whether every Required subscription has applied its first
-// response and none is warming. It is the input the admin /ready wiring
-// consumes in a later M1 stage.
+// Ready reports whether the initial non-error Delta frame has been applied.
 func (c *Client) Ready() bool {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
-	return c.readyLocked()
+	return c.firstACK
 }
 
-// SetWarming updates the warming state for a subscribed type URL. The
-// coordinator calls this when a syntactically valid resource set is staged
-// waiting on cross-resource dependencies.
-func (c *Client) SetWarming(typeURL xds.TypeURL, warming bool) {
-	c.stateMu.Lock()
-	if st, ok := c.byType[typeURL]; ok {
-		st.warming = warming
-	}
-	c.stateMu.Unlock()
-	c.metrics.setWarming(typeURL, warming)
-}
-
-func (c *Client) readyLocked() bool {
-	for _, st := range c.states {
-		if !st.spec.Required {
-			continue
-		}
-		if !st.firstACK || st.warming {
-			return false
-		}
-	}
-	return true
-}
-
-// FetchTimedOut reports whether the initial fetch deadline passed without
-// every required type having applied its first response. It stays set once
-// raised: a historical marker for admin output, while Ready() reflects the
-// current state. The client keeps retrying either way.
+// FetchTimedOut reports whether the initial fetch deadline expired before Ready.
 func (c *Client) FetchTimedOut() bool {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
 	return c.fetchTimedOut
 }
 
-// SubStateSnapshot is the admin-facing view of one subscription.
-type SubStateSnapshot struct {
-	TypeURL     xds.TypeURL
-	Names       []string
-	ACKVersion  string
-	LatestNonce string
-	Warming     bool
-	LastNACK    string
-	FirstACK    bool
-	AppliedAt   time.Time
-}
-
-// StateSnapshot returns per-subscription state in Config.Subs order.
-// Versions and nonces are opaque strings: they belong on the admin page,
-// never on a gauge.
+// StateSnapshot returns the admin-facing subscription status slice.
 func (c *Client) StateSnapshot() []SubStateSnapshot {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
-	out := make([]SubStateSnapshot, 0, len(c.states))
-	for _, st := range c.states {
-		out = append(out, SubStateSnapshot{
-			TypeURL:     st.spec.TypeURL,
-			Names:       append([]string(nil), st.spec.Names...),
-			ACKVersion:  st.ackVersion,
-			LatestNonce: st.latestNonce,
-			Warming:     st.warming,
-			LastNACK:    st.lastNACK,
-			FirstACK:    st.firstACK,
-			AppliedAt:   st.appliedAt,
-		})
+	return []SubStateSnapshot{{
+		TypeURL:            xds.ResourceType,
+		SystemVersion:      c.systemVersion,
+		LatestNonce:        c.latestNonce,
+		KnownResourceCount: len(c.knownResources),
+		LastNACK:           c.lastNACK,
+		FirstACK:           c.firstACK,
+		AppliedAt:          c.appliedAt,
+	}}
+}
+
+// KnownResourceVersions returns a snapshot copy of known_resources (for tests/admin).
+func (c *Client) KnownResourceVersions() map[string]string {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	out := make(map[string]string, len(c.knownResources))
+	for k, v := range c.knownResources {
+		out[k] = v
 	}
 	return out
 }
 
-// decodeResources turns the wire Anys into Resources: type check, decode
-// via the factory, name extraction, duplicate detection. These are
-// protocol-level checks; references and semantics stay in the Applier.
-func (c *Client) decodeResources(typeURL xds.TypeURL, anys []*anypb.Any) ([]Resource, error) {
-	out := make([]Resource, 0, len(anys))
-	seen := make(map[string]struct{}, len(anys))
-	for i, raw := range anys {
-		if raw.GetTypeUrl() != string(typeURL) {
-			return nil, fmt.Errorf("resource %d: Any type URL %q does not match response type URL %q",
-				i, raw.GetTypeUrl(), typeURL)
-		}
-		msg := c.cfg.Factory(typeURL)
-		if msg == nil {
-			return nil, fmt.Errorf("no message factory registered for %q", typeURL)
-		}
-		if err := anypb.UnmarshalTo(raw, msg, proto.UnmarshalOptions{}); err != nil {
-			return nil, fmt.Errorf("resource %d: decode: %v", i, err)
-		}
-		name, err := resourceName(msg)
-		if err != nil {
-			return nil, fmt.Errorf("resource %d: %v", i, err)
-		}
-		if name == "" {
-			return nil, fmt.Errorf("resource %d: empty resource name", i)
-		}
-		if _, dup := seen[name]; dup {
-			return nil, fmt.Errorf("duplicate resource name %q", name)
-		}
-		seen[name] = struct{}{}
-		out = append(out, Resource{Name: name, Raw: raw, Message: msg})
-	}
-	return out, nil
-}
-
-// resourceName reads the xDS resource identifier field ("name", or
-// "cluster_name" for ClusterLoadAssignment).
-func resourceName(msg proto.Message) (string, error) {
-	fields := msg.ProtoReflect().Descriptor().Fields()
-	field := fields.ByName("name")
-	if field == nil {
-		field = fields.ByName("cluster_name")
-	}
-	if field == nil {
-		return "", fmt.Errorf("message %s has no name field",
-			msg.ProtoReflect().Descriptor().FullName())
-	}
-	if field.Kind() != protoreflect.StringKind {
-		return "", fmt.Errorf("message %s: %s field is %s, want string",
-			msg.ProtoReflect().Descriptor().FullName(), field.Name(), field.Kind())
-	}
-	return msg.ProtoReflect().Get(field).String(), nil
-}
-
-// sendRequest is the single-sender path: only the Run loop goroutine may
-// call it, on the stream it owns.
-func (c *Client) sendRequest(stream adsStream, st *subState, version, nonce string) error {
-	return stream.Send(&discoveryv3.DiscoveryRequest{
-		Node:          c.cfg.Node,
-		TypeUrl:       string(st.spec.TypeURL),
-		ResourceNames: st.spec.Names,
-		VersionInfo:   version,
-		ResponseNonce: nonce,
-	})
-}
-
-// nackMessageLimit bounds error_detail: NACK reasons end up on control
-// plane status pages and in logs, so they stay short and single-line.
-const nackMessageLimit = 200
-
-// sanitizeNACK makes a NACK reason safe to leave the process: single line,
-// bounded length. It never inspects content because no client-side error
-// carries raw payloads; Applier implementations get the same contract via
-// the Applier doc.
-func sanitizeNACK(err error) string {
-	msg := strings.ReplaceAll(err.Error(), "\n", " ")
-	msg = strings.TrimSpace(msg)
-	if len(msg) > nackMessageLimit {
-		msg = msg[:nackMessageLimit]
-	}
-	return msg
-}
-
-// sendNACK reports the LAST ACKED version (rule 2: never the rejected
-// version) and points at the rejected response via its nonce. The cause is
-// sanitized: it must not carry secrets or raw config payloads.
-func (c *Client) sendNACK(stream adsStream, st *subState, cause error) error {
-	reason := sanitizeNACK(cause)
-	c.metrics.incNACK(st.spec.TypeURL)
-	c.stateMu.Lock()
-	st.lastNACK = reason
-	c.stateMu.Unlock()
-	return stream.Send(&discoveryv3.DiscoveryRequest{
-		Node:          c.cfg.Node,
-		TypeUrl:       string(st.spec.TypeURL),
-		ResourceNames: st.spec.Names,
-		VersionInfo:   st.ackVersion,
-		ResponseNonce: st.latestNonce,
-		ErrorDetail: &statuspb.Status{
-			Code:    int32(codes.InvalidArgument),
-			Message: reason,
-		},
-	})
-}
-
-// jitter spreads reconnect attempts by ±20% so a fleet of data planes does
-// not stampede the management server.
 func jitter(d time.Duration) time.Duration {
 	spread := d / 5
 	if spread <= 0 {

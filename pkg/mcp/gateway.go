@@ -169,21 +169,29 @@ func (g *Gateway) ServeHTTP(w nethttp.ResponseWriter, r *nethttp.Request) {
 	}
 
 	var id *aigw.RequestIdentity
-	var snap *aigw.RuntimeSnapshot
+	var authErr *aigw.AuthError
+	var needAuth bool
+	ready := false
 	if g.cfg.Snapshots != nil {
-		snap = g.cfg.Snapshots.Get()
+		ready = g.cfg.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
+			if g.cfg.RequireAuth || len(snap.VirtualKeys) > 0 {
+				needAuth = true
+				_, reqID, err := aigw.AuthenticateVirtualKeyHeaders(snap, g.cfg.Secrets, r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"))
+				if err != nil {
+					authErr = err
+				} else {
+					id = &reqID
+				}
+			}
+		})
 	}
-	if g.cfg.RequireAuth || (snap != nil && len(snap.VirtualKeys) > 0) {
-		if snap == nil {
-			writeRPCError(w, nethttp.StatusServiceUnavailable, nil, -32000, "gateway snapshot warming")
-			return
-		}
-		_, reqID, authErr := aigw.AuthenticateVirtualKeyHeaders(snap, g.cfg.Secrets, r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"))
-		if authErr != nil {
-			writeRPCError(w, authErr.StatusCode, nil, -32001, authErr.Message)
-			return
-		}
-		id = &reqID
+	if g.cfg.RequireAuth && !ready {
+		writeRPCError(w, nethttp.StatusServiceUnavailable, nil, -32000, "gateway snapshot warming")
+		return
+	}
+	if needAuth && authErr != nil {
+		writeRPCError(w, authErr.StatusCode, nil, -32001, authErr.Message)
+		return
 	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))

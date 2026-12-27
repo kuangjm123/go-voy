@@ -141,14 +141,15 @@ type mockADSServer struct {
 	discoveryv3.UnimplementedAggregatedDiscoveryServiceServer
 }
 
-func (m *mockADSServer) StreamAggregatedResources(stream discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesServer) error {
+func (m *mockADSServer) DeltaAggregatedResources(stream discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer) error {
 	req, err := stream.Recv()
 	if err != nil {
 		return err
 	}
-	return stream.Send(&discoveryv3.DiscoveryResponse{
-		VersionInfo: "v1-" + req.GetNode().GetId(),
-		TypeUrl:     req.GetTypeUrl(),
+	return stream.Send(&discoveryv3.DeltaDiscoveryResponse{
+		SystemVersionInfo: "v1-" + req.GetNode().GetId(),
+		TypeUrl:           req.GetTypeUrl(),
+		Nonce:             "n-1",
 	})
 }
 
@@ -213,12 +214,12 @@ func TestCertProviderAndXDSProxyEndToEnd(t *testing.T) {
 	}
 	defer conn.Close()
 
-	stream, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(ctx)
+	stream, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).DeltaAggregatedResources(ctx)
 	if err != nil {
-		t.Fatalf("StreamAggregatedResources: %v", err)
+		t.Fatalf("DeltaAggregatedResources: %v", err)
 	}
-	if err := stream.Send(&discoveryv3.DiscoveryRequest{
-		TypeUrl: "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+	if err := stream.Send(&discoveryv3.DeltaDiscoveryRequest{
+		TypeUrl: "type.googleapis.com/govoy.aigw.v1.Resource",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -226,8 +227,8 @@ func TestCertProviderAndXDSProxyEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Recv: %v", err)
 	}
-	if !strings.HasPrefix(resp.GetVersionInfo(), "v1-") {
-		t.Fatalf("unexpected version_info: %q", resp.GetVersionInfo())
+	if !strings.HasPrefix(resp.GetSystemVersionInfo(), "v1-") {
+		t.Fatalf("unexpected system_version_info: %q", resp.GetSystemVersionInfo())
 	}
 }
 

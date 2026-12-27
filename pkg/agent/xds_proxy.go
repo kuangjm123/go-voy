@@ -7,17 +7,20 @@ import (
 	"log"
 	"net"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 )
 
-// XDSProxy terminates govoy's local plaintext ADS stream and forwards it to
-// the control plane over a dynamically rotated mTLS gRPC connection.
+const xdsProxyMaxMsgSize = 128 * 1024 * 1024
+
+// XDSProxy terminates govoy's local plaintext Delta ADS stream and forwards it
+// to the control plane over a dynamically rotated mTLS gRPC connection.
 type XDSProxy struct {
 	discoveryv3.UnimplementedAggregatedDiscoveryServiceServer
 
@@ -35,7 +38,7 @@ type XDSProxy struct {
 	upstreamReconnects atomic.Uint64
 }
 
-// NewXDSProxy creates a local ADS proxy. listenTarget may be "unix:///path" or "host:port".
+// NewXDSProxy creates a local Delta ADS proxy. listenTarget may be "unix:///path" or "host:port".
 func NewXDSProxy(listenTarget, upstreamAddr, serverName string, certs *CertProvider, dialOpts ...grpc.DialOption) *XDSProxy {
 	network, addr := parseListenTarget(listenTarget)
 	return &XDSProxy{
@@ -55,14 +58,17 @@ func parseListenTarget(target string) (string, string) {
 	return "tcp", target
 }
 
-// Start binds the local listener and starts serving ADS.
+// Start binds the local listener and starts serving Delta ADS.
 func (p *XDSProxy) Start() (string, error) {
 	ln, err := net.Listen(p.listenNetwork, p.listenAddr)
 	if err != nil {
 		return "", err
 	}
 	p.ln = ln
-	p.srv = grpc.NewServer()
+	p.srv = grpc.NewServer(
+		grpc.MaxRecvMsgSize(xdsProxyMaxMsgSize),
+		grpc.MaxSendMsgSize(xdsProxyMaxMsgSize),
+	)
 	discoveryv3.RegisterAggregatedDiscoveryServiceServer(p.srv, p)
 	go func() {
 		if err := p.srv.Serve(ln); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
@@ -82,64 +88,29 @@ func (p *XDSProxy) Stop() {
 	}
 }
 
-// StreamAggregatedResources proxies ADS bidirectionally with transparent
-// upstream mTLS reconnection and request replay.
-func (p *XDSProxy) StreamAggregatedResources(down discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesServer) error {
+// StreamAggregatedResources is deprecated; govoy uses DeltaAggregatedResources.
+func (p *XDSProxy) StreamAggregatedResources(_ discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesServer) error {
+	return status.Error(codes.Unimplemented, "SotW ADS is deprecated; use DeltaAggregatedResources")
+}
+
+// DeltaAggregatedResources proxies Delta ADS bidirectionally to the upstream
+// control plane over dynamically rotated mTLS. When the upstream stream closes,
+// the downstream stream ends cleanly so govoy's Delta client reconnects with
+// its authoritative initial_resource_versions.
+func (p *XDSProxy) DeltaAggregatedResources(down discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesServer) error {
 	p.activeStreams.Add(1)
 	defer p.activeStreams.Add(-1)
 
 	ctx := down.Context()
-	downReqCh := make(chan *discoveryv3.DiscoveryRequest, 32)
-	downErrCh := make(chan error, 1)
-
-	go func() {
-		for {
-			req, err := down.Recv()
-			if err != nil {
-				downErrCh <- err
-				return
-			}
-			select {
-			case downReqCh <- req:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	var (
-		mu         sync.Mutex
-		latestReqs = make(map[string]*discoveryv3.DiscoveryRequest)
-	)
-
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		err := p.runUpstreamSession(ctx, down, downReqCh, downErrCh, &mu, latestReqs)
-		if err == nil || errors.Is(err, io.EOF) || ctx.Err() != nil {
-			return nil
-		}
-		p.upstreamReconnects.Add(1)
-		log.Printf("govoy-agent: upstream xDS stream ended (%v); reconnecting in 1s", err)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
-		}
-	}
-}
-
-func (p *XDSProxy) runUpstreamSession(
-	ctx context.Context,
-	down discoveryv3.AggregatedDiscoveryService_StreamAggregatedResourcesServer,
-	downReqCh <-chan *discoveryv3.DiscoveryRequest,
-	downErrCh <-chan error,
-	mu *sync.Mutex,
-	latestReqs map[string]*discoveryv3.DiscoveryRequest,
-) error {
 	creds := credentials.NewTLS(p.certs.ClientTLSConfig(p.serverName))
-	dialOpts := append([]grpc.DialOption{grpc.WithTransportCredentials(creds)}, p.dialOpts...)
+	dialOpts := append([]grpc.DialOption{
+		grpc.WithTransportCredentials(creds),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(xdsProxyMaxMsgSize),
+			grpc.MaxCallSendMsgSize(xdsProxyMaxMsgSize),
+		),
+	}, p.dialOpts...)
+
 	conn, err := grpc.NewClient(p.upstreamAddr, dialOpts...)
 	if err != nil {
 		return err
@@ -149,28 +120,30 @@ func (p *XDSProxy) runUpstreamSession(
 	upCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	up, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(upCtx)
+	up, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).DeltaAggregatedResources(upCtx)
 	if err != nil {
+		p.upstreamReconnects.Add(1)
 		return err
 	}
 
-	// Replay cached subscriptions from govoy on reconnect with cleared ResponseNonce.
-	mu.Lock()
-	for _, cached := range latestReqs {
-		replay := &discoveryv3.DiscoveryRequest{
-			VersionInfo:   cached.GetVersionInfo(),
-			Node:          cached.GetNode(),
-			ResourceNames: append([]string(nil), cached.GetResourceNames()...),
-			TypeUrl:       cached.GetTypeUrl(),
+	downReqCh := make(chan *discoveryv3.DeltaDiscoveryRequest, 32)
+	downErrCh := make(chan error, 1)
+	go func() {
+		for {
+			req, err := down.Recv()
+			if err != nil {
+				downErrCh <- err
+				return
+			}
+			select {
+			case downReqCh <- req:
+			case <-upCtx.Done():
+				return
+			}
 		}
-		if err := up.Send(replay); err != nil {
-			mu.Unlock()
-			return err
-		}
-	}
-	mu.Unlock()
+	}()
 
-	upRespCh := make(chan *discoveryv3.DiscoveryResponse, 32)
+	upRespCh := make(chan *discoveryv3.DeltaDiscoveryResponse, 32)
 	upErrCh := make(chan error, 1)
 	go func() {
 		for {
@@ -192,19 +165,19 @@ func (p *XDSProxy) runUpstreamSession(
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-downErrCh:
-			if err == io.EOF {
-				return io.EOF
+			if errors.Is(err, io.EOF) {
+				return nil
 			}
 			return err
 		case err := <-upErrCh:
+			p.upstreamReconnects.Add(1)
+			if errors.Is(err, io.EOF) {
+				return status.Error(codes.Canceled, "upstream delta xds stream closed")
+			}
 			return err
 		case req := <-downReqCh:
-			if req.GetTypeUrl() != "" {
-				mu.Lock()
-				latestReqs[req.GetTypeUrl()] = req
-				mu.Unlock()
-			}
 			if err := up.Send(req); err != nil {
+				p.upstreamReconnects.Add(1)
 				return err
 			}
 		case resp := <-upRespCh:
@@ -214,3 +187,5 @@ func (p *XDSProxy) runUpstreamSession(
 		}
 	}
 }
+
+var _ = time.Second

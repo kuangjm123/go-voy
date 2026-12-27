@@ -1,80 +1,35 @@
 package ads
 
-import (
-	"strings"
+import "go-voy/pkg/stats"
 
-	"go-voy/pkg/stats"
-	"go-voy/pkg/xds"
-)
-
-// clientMetrics groups the xDS counters. pkg/stats has no labels, so the
-// resource type is folded into the metric name:
-//
-//	xds.envoy_config_cluster_v3_Cluster.ack_total
-//
-// Names stay low cardinality by construction: only subscribed types get
-// metrics, and a type URL is a fixed string.
+// clientMetrics groups the Delta ADS client counters.
 type clientMetrics struct {
 	connected     *stats.Gauge
 	reconnects    *stats.Counter
 	inboxOverflow *stats.Counter
 	unsolicited   *stats.Counter
-	perType       map[xds.TypeURL]*typeMetrics
+	ack           *stats.Counter
+	nack          *stats.Counter
+	warn          *stats.Counter
+	knownCount    *stats.Gauge
 }
 
-// typeMetrics is the per-subscription metric set.
-type typeMetrics struct {
-	ack          *stats.Counter
-	nack         *stats.Counter
-	applyFailure *stats.Counter
-	warming      *stats.Gauge
-}
-
-// newClientMetrics returns nil when no registry is given: tests that do
-// not assert metrics skip the allocation entirely.
-func newClientMetrics(registry *stats.Registry, subs []Subscription) *clientMetrics {
+func newClientMetrics(registry *stats.Registry) *clientMetrics {
 	if registry == nil {
 		return nil
 	}
 	scope := registry.Scope("xds.")
-	m := &clientMetrics{
+	return &clientMetrics{
 		connected:     scope.Gauge("connected"),
 		reconnects:    scope.Counter("reconnect_total"),
 		inboxOverflow: scope.Counter("inbox_overflow_total"),
 		unsolicited:   scope.Counter("unsolicited_response_total"),
-		perType:       make(map[xds.TypeURL]*typeMetrics, len(subs)),
+		ack:           scope.Counter("delta.ack_total"),
+		nack:          scope.Counter("delta.nack_total"),
+		warn:          scope.Counter("delta.warn_total"),
+		knownCount:    scope.Gauge("delta.known_resources"),
 	}
-	for _, sub := range subs {
-		name := sanitizeMetricType(sub.TypeURL)
-		m.perType[sub.TypeURL] = &typeMetrics{
-			ack:          scope.Counter(name + ".ack_total"),
-			nack:         scope.Counter(name + ".nack_total"),
-			applyFailure: scope.Counter(name + ".apply_failure_total"),
-			warming:      scope.Gauge(name + ".warming"),
-		}
-	}
-	return m
 }
-
-// sanitizeMetricType turns a type URL into a metric path segment. Only the
-// scheme prefix is dropped: collapsing more would invite collisions
-// between, say, two versions of the same resource type.
-func sanitizeMetricType(typeURL xds.TypeURL) string {
-	s := strings.TrimPrefix(string(typeURL), "type.googleapis.com/")
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		default:
-			b.WriteRune('_')
-		}
-	}
-	return b.String()
-}
-
-// The helpers below are nil-safe so call sites never branch on whether a
-// registry was given.
 
 func (m *clientMetrics) setConnected(v int64) {
 	if m != nil {
@@ -100,35 +55,26 @@ func (m *clientMetrics) incUnsolicited() {
 	}
 }
 
-func (m *clientMetrics) incACK(typeURL xds.TypeURL) {
+func (m *clientMetrics) incACK() {
 	if m != nil {
-		m.perType[typeURL].ack.Inc()
+		m.ack.Inc()
 	}
 }
 
-func (m *clientMetrics) incNACK(typeURL xds.TypeURL) {
+func (m *clientMetrics) incNACK() {
 	if m != nil {
-		m.perType[typeURL].nack.Inc()
+		m.nack.Inc()
 	}
 }
 
-func (m *clientMetrics) incApplyFailure(typeURL xds.TypeURL) {
+func (m *clientMetrics) incWarn() {
 	if m != nil {
-		m.perType[typeURL].applyFailure.Inc()
+		m.warn.Inc()
 	}
 }
 
-func (m *clientMetrics) setWarming(typeURL xds.TypeURL, warming bool) {
-	if m == nil {
-		return
-	}
-	tm, ok := m.perType[typeURL]
-	if !ok {
-		return
-	}
-	if warming {
-		tm.warming.Set(1)
-	} else {
-		tm.warming.Set(0)
+func (m *clientMetrics) setKnownCount(n int) {
+	if m != nil {
+		m.knownCount.Set(int64(n))
 	}
 }

@@ -160,6 +160,56 @@ func (s *Store) Sync(version string, entries []Entry) error {
 	return nil
 }
 
+// Upsert inserts or updates a single secret entry in O(1). Unchanged content
+// keeps its existing generation; new or modified entries bump generation.
+func (s *Store) Upsert(version string, e Entry) error {
+	if e.Name == "" {
+		return fmt.Errorf("secret: name is required")
+	}
+	switch e.Kind {
+	case KindGeneric:
+		if len(e.Generic) == 0 {
+			return fmt.Errorf("secret %q: generic secret is empty", e.Name)
+		}
+		if e.digest == ([32]byte{}) {
+			e.digest = ComputeDigest(e.Kind, e.Generic)
+		}
+		e.Generic = append([]byte(nil), e.Generic...)
+	case KindTLSCertificate:
+		if len(e.Cert.Certificate) == 0 || e.Cert.PrivateKey == nil {
+			return fmt.Errorf("secret %q: tls_certificate is incomplete", e.Name)
+		}
+	case KindValidationContext:
+		if e.RootCAs == nil {
+			return fmt.Errorf("secret %q: validation_context root CAs missing", e.Name)
+		}
+	default:
+		return fmt.Errorf("secret %q: unsupported kind %v", e.Name, e.Kind)
+	}
+
+	e.Version = version
+	s.mu.Lock()
+	if old, ok := s.entries[e.Name]; ok && old.Kind == e.Kind && old.digest == e.digest && e.digest != ([32]byte{}) {
+		e.Generation = old.Generation
+	} else {
+		e.Generation = s.nextGen.Add(1)
+	}
+	cp := e
+	s.entries[e.Name] = &cp
+	s.mu.Unlock()
+	return nil
+}
+
+// Delete removes a single secret entry by name in O(1).
+func (s *Store) Delete(name string) {
+	if s == nil || name == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.entries, name)
+	s.mu.Unlock()
+}
+
 // SetDigest sets the content digest on an Entry (used by decoders).
 func (e *Entry) SetDigest(d [32]byte) {
 	e.digest = d

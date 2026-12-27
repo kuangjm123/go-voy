@@ -73,7 +73,6 @@ type filter struct {
 
 	deps       Dependencies
 	route      *router.Route
-	snap       *aigw.RuntimeSnapshot
 	vk         *aigw.VirtualKey
 	identity   *aigw.RequestIdentity
 	aiCtx      *aigw.RequestContext
@@ -151,13 +150,25 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 	f.isAIRoute = true
 	f.modelRoute = parsedModel
 
-	snap := f.deps.Snapshots.Get()
-	if snap == nil {
+	var (
+		authErr *aigw.AuthError
+		vk      *aigw.VirtualKey
+		id      aigw.RequestIdentity
+		authed  bool
+	)
+	if !f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
+		f.configGen = snap.Generation
+		if parsedModel.kind == modelEndpointOllamaVersion {
+			return
+		}
+		if f.deps.RequireAuth || len(snap.VirtualKeys) > 0 {
+			vk, id, authErr = aigw.AuthenticateVirtualKeyHeaders(snap, f.deps.Secrets, ctx.Request.Headers.Get("Authorization"), ctx.Request.Headers.Get("X-Api-Key"))
+			authed = true
+		}
+	}) {
 		f.sendAIError(ctx, 503, "ai gateway snapshot warming", "server_error", "warming", nil)
 		return voyhttp.StopIterationHeaders
 	}
-	f.snap = snap
-	f.configGen = snap.Generation
 
 	// /api/version is an unauthenticated Ollama capability probe (like /healthz);
 	// all other model listing endpoints enforce VirtualKey auth + permissions.
@@ -166,8 +177,7 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		return voyhttp.StopIterationHeaders
 	}
 
-	if f.deps.RequireAuth || len(snap.VirtualKeys) > 0 {
-		vk, id, authErr := aigw.AuthenticateVirtualKeyHeaders(snap, f.deps.Secrets, ctx.Request.Headers.Get("Authorization"), ctx.Request.Headers.Get("X-Api-Key"))
+	if authed {
 		if authErr != nil {
 			f.deps.Metrics.RecordAuthFailure(authErr.Reason)
 			var extra voyhttp.HeaderMap
@@ -216,11 +226,7 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		f.activeHeld = true
 	}
 
-	snap := f.snap
-	if snap == nil {
-		snap = f.deps.Snapshots.Get()
-	}
-	if snap == nil {
+	if f.deps.Snapshots == nil || f.deps.Snapshots.Generation() == 0 {
 		f.sendAIError(ctx, 503, "ai gateway snapshot warming", "server_error", "warming", nil)
 		return voyhttp.StopIterationData
 	}
@@ -320,10 +326,54 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		fb          *aigw.FallbackPolicy
 		plan        []aigw.AttemptCandidate
 		rgCtx       *aigw.RouteGroupContext
+		rlPolicies  []*aigw.RateLimitPolicy
+		qPolicies   []*aigw.QuotaPolicy
+		missingPol  string
+		planErr     error
+		rgPrepared  *preparedRouteGroup
+		snapGen     uint64
 	)
 
-	rgPlan, rgContext, rgMatched, rgStatus, rgErrMsg, rgErrCode := f.tryPlanRouteGroup(ctx, snap, meta.Model, meta.Stream, prefixHash)
-	if rgMatched {
+	// Single microsecond RLock: extract all immutable references for this
+	// request before running any external I/O (RouteGroup Advisor, Redis, LLM).
+	if !f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
+		snapGen = snap.Generation
+		if f.deps.Policy != nil {
+			rlPolicies, missingPol = f.collectRateLimits(snap, aiRoute)
+			if missingPol == "" {
+				qPolicies, missingPol = f.collectQuotas(snap, aiRoute)
+			}
+			if missingPol != "" {
+				return
+			}
+		}
+
+		rgPrepared = f.prepareRouteGroup(snap, meta.Model)
+		if rgPrepared != nil {
+			return
+		}
+
+		primaryPool = aigw.ResolveRoutePool(aiRoute, meta.Model)
+		if aiRoute.FallbackPolicy != "" {
+			fb = snap.Fallbacks[aiRoute.FallbackPolicy]
+		}
+		plan, planErr = aigw.BuildAttemptPlan(snap, f.deps.Selector, f.deps.Cooldown, aiRoute, meta.Model, primaryPool, fb)
+	}) {
+		f.sendAIError(ctx, 503, "ai gateway snapshot warming", "server_error", "warming", nil)
+		return voyhttp.StopIterationData
+	}
+	f.configGen = snapGen
+
+	// Fail-Closed: never bypass rate-limit or quota enforcement if a referenced
+	// policy is missing (e.g. rejected during Delta single-resource isolation).
+	if missingPol != "" {
+		f.sendAIError(ctx, 503, fmt.Sprintf("referenced policy %q is unavailable", missingPol), "server_error", "policy_unavailable", nil)
+		f.finalize()
+		return voyhttp.StopIterationData
+	}
+
+	if rgPrepared != nil {
+		rgPlan, rgContext, rgStatus, rgErrMsg, rgErrCode := f.executeRouteGroupPlan(ctx, rgPrepared, meta.Model, meta.Stream, prefixHash)
 		if rgStatus != 0 {
 			f.sendAIError(ctx, rgStatus, rgErrMsg, "invalid_request_error", rgErrCode, nil)
 			return voyhttp.StopIterationData
@@ -334,15 +384,8 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 			primaryPool = plan[0].Pool
 		}
 	} else {
-		primaryPool = aigw.ResolveRoutePool(aiRoute, meta.Model)
-		if aiRoute.FallbackPolicy != "" {
-			fb = snap.Fallbacks[aiRoute.FallbackPolicy]
-		}
-
-		var err error
-		plan, err = aigw.BuildAttemptPlan(snap, f.deps.Selector, f.deps.Cooldown, aiRoute, meta.Model, primaryPool, fb)
-		if err != nil {
-			f.sendAIError(ctx, 503, err.Error(), "server_error", "no_upstream", nil)
+		if planErr != nil {
+			f.sendAIError(ctx, 503, planErr.Error(), "server_error", "no_upstream", nil)
 			return voyhttp.StopIterationData
 		}
 
@@ -367,8 +410,6 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 	var softBreached bool
 
 	if f.deps.Policy != nil {
-		rlPolicies := f.collectRateLimits(snap, aiRoute)
-		qPolicies := f.collectQuotas(snap, aiRoute)
 		primaryProvider := plan[0].Provider
 
 		// 1. QPM & Concurrency checks
@@ -497,7 +538,7 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 								Source:         aigw.TokenUsageEstimated,
 								PricingVersion: "m4-local-estimate",
 							},
-							ConfigGeneration: snap.Generation,
+							ConfigGeneration: snapGen,
 							NodeID:           f.deps.NodeID,
 						}))
 					}
@@ -521,7 +562,6 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 	}
 
 	aiCtx := &aigw.RequestContext{
-		Snapshot:             snap,
 		Identity:             f.identity,
 		VirtualKey:           f.vk,
 		RequestUUID:          f.requestUUID,
@@ -545,12 +585,12 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		ReservedCurrency:     f.reservedCurr,
 		EstimatedTokens:      estTokens,
 		SoftLimitBreached:    softBreached,
-		ConfigGeneration:     snap.Generation,
+		ConfigGeneration:     snapGen,
 		Executor: &attemptExecutor{
 			req:            ctx.Request,
 			requestedModel: meta.Model,
 			rewrite:        rewrite,
-			snap:           snap,
+			snapshots:      f.deps.Snapshots,
 			secrets:        f.deps.Secrets,
 			cooldown:       f.deps.Cooldown,
 			metrics:        f.deps.Metrics,
@@ -993,7 +1033,7 @@ func (f *filter) finalize() {
 	})
 }
 
-func (f *filter) collectRateLimits(snap *aigw.RuntimeSnapshot, aiRoute *config.AIRouteConfig) []*aigw.RateLimitPolicy {
+func (f *filter) collectRateLimits(snap *aigw.RuntimeSnapshot, aiRoute *config.AIRouteConfig) ([]*aigw.RateLimitPolicy, string) {
 	var names []string
 	if f.vk != nil && f.vk.RateLimitPolicy != "" {
 		names = append(names, f.vk.RateLimitPolicy)
@@ -1008,14 +1048,16 @@ func (f *filter) collectRateLimits(snap *aigw.RuntimeSnapshot, aiRoute *config.A
 			continue
 		}
 		seen[name] = struct{}{}
-		if pol, ok := snap.RateLimits[name]; ok {
-			out = append(out, pol)
+		pol, ok := snap.RateLimits[name]
+		if !ok || pol == nil {
+			return nil, name
 		}
+		out = append(out, pol)
 	}
-	return out
+	return out, ""
 }
 
-func (f *filter) collectQuotas(snap *aigw.RuntimeSnapshot, aiRoute *config.AIRouteConfig) []*aigw.QuotaPolicy {
+func (f *filter) collectQuotas(snap *aigw.RuntimeSnapshot, aiRoute *config.AIRouteConfig) ([]*aigw.QuotaPolicy, string) {
 	var names []string
 	if f.vk != nil && f.vk.QuotaPolicy != "" {
 		names = append(names, f.vk.QuotaPolicy)
@@ -1030,11 +1072,13 @@ func (f *filter) collectQuotas(snap *aigw.RuntimeSnapshot, aiRoute *config.AIRou
 			continue
 		}
 		seen[name] = struct{}{}
-		if pol, ok := snap.Quotas[name]; ok {
-			out = append(out, pol)
+		pol, ok := snap.Quotas[name]
+		if !ok || pol == nil {
+			return nil, name
 		}
+		out = append(out, pol)
 	}
-	return out
+	return out, ""
 }
 
 func (f *filter) scopeKeyFor(scope aigw.RateLimitScope, model, provider string) string {
@@ -1100,7 +1144,7 @@ type attemptExecutor struct {
 	req            *voyhttp.Request
 	requestedModel string
 	rewrite        aigw.RouteRewriteConfig
-	snap           *aigw.RuntimeSnapshot
+	snapshots      *aigw.SnapshotStore
 	secrets        *secret.Store
 	cooldown       *aigw.CooldownTracker
 	metrics        *aigw.Metrics
@@ -1111,11 +1155,8 @@ func (e *attemptExecutor) BuildRequest(cand aigw.AttemptCandidate, attempt int, 
 }
 
 func (e *attemptExecutor) ShouldCooldown(cand aigw.AttemptCandidate, statusCode int) (bool, time.Duration, aigw.CooldownScope) {
-	if e.snap == nil {
-		return false, 0, 0
-	}
-	pool, ok := e.snap.Pools[cand.Pool]
-	if !ok || pool.Cooldown == nil {
+	pool, ok := e.snapshots.GetPool(cand.Pool)
+	if !ok || pool == nil || pool.Cooldown == nil {
 		return false, 0, 0
 	}
 	for _, c := range pool.Cooldown.StatusCodes {

@@ -57,7 +57,7 @@ func writeSelfSignedCert(t *testing.T, dir string) (certPath, keyPath string) {
 	return certPath, keyPath
 }
 
-func TestModuleTLSMaterialAndRequiredTypes(t *testing.T) {
+func TestModuleTLSMaterialAndValidation(t *testing.T) {
 	dir := t.TempDir()
 	certPath, keyPath := writeSelfSignedCert(t, dir)
 
@@ -75,7 +75,6 @@ func TestModuleTLSMaterialAndRequiredTypes(t *testing.T) {
 				CertFile: certPath,
 				KeyFile:  keyPath,
 			},
-			RequiredTypes: []string{"CDS", "RDS"},
 		},
 		Clusters:     cm,
 		RouteHandles: map[string]*router.ProviderHandle{"ai_routes": router.NewProviderHandle(nil)},
@@ -85,20 +84,18 @@ func TestModuleTLSMaterialAndRequiredTypes(t *testing.T) {
 		t.Fatalf("New with mTLS: %v", err)
 	}
 	if mod.Ready() {
-		t.Fatal("module should not be Ready before initial sync")
+		t.Fatal("module should not be Ready before initial Delta sync")
 	}
 
-	// Requiring RDS when no listener configures RDS must fail.
+	// Missing both TLS and Insecure must fail.
 	if _, err := New(Options{
 		Node: config.Node{ID: "node-1", Cluster: "prod"},
 		ADS: &config.ADSConfig{
-			Address:       "127.0.0.1:18010",
-			Insecure:      true,
-			RequiredTypes: []string{"CDS", "RDS"},
+			Address: "127.0.0.1:18010",
 		},
 		Clusters: cm,
 		Registry: reg,
 	}); err == nil {
-		t.Fatal("expected error when RDS is required without any RDS handle")
+		t.Fatal("expected error when neither TLS nor Insecure is configured")
 	}
 }

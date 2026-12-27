@@ -28,7 +28,6 @@ import (
 	"go-voy/pkg/router"
 	"go-voy/pkg/stats"
 	"go-voy/pkg/upstream"
-	"go-voy/pkg/xds/coordinator"
 )
 
 // Version is reported by the admin server.
@@ -131,36 +130,24 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 		s.staticListeners[listenerCfg.Name] = struct{}{}
 	}
 
-	var listenerSecrets []coordinator.ListenerSecretRef
-	for _, lc := range cfg.StaticResources.Listeners {
-		if lc.TLS != nil && lc.TLS.Enabled && (lc.TLS.ServerCertificateSecret != "" || lc.TLS.ValidationContextSecret != "") {
-			listenerSecrets = append(listenerSecrets, coordinator.ListenerSecretRef{
-				ListenerName:            lc.Name,
-				ServerCertSecret:        lc.TLS.ServerCertificateSecret,
-				ValidationContextSecret: lc.TLS.ValidationContextSecret,
-			})
-		}
-	}
-
 	if cfg.Istio.ADS != nil {
 		enableLDS := cfg.Istio.ADS.EnableLDS || len(cfg.StaticResources.Listeners) == 0
 		mod, err := istio.New(istio.Options{
-			Node:            cfg.Node,
-			ADS:             cfg.Istio.ADS,
-			Clusters:        s.clusters,
-			RouteHandles:    routeHandles,
-			Secrets:         s.runtime.Secrets,
-			AIGW:            s.runtime.Snapshots,
-			Security:        s.runtime.Security,
-			ListenerSecrets: listenerSecrets,
-			EnableLDS:       enableLDS,
+			Node:         cfg.Node,
+			ADS:          cfg.Istio.ADS,
+			Clusters:     s.clusters,
+			RouteHandles: routeHandles,
+			Secrets:      s.runtime.Secrets,
+			AIGW:         s.runtime.Snapshots,
+			Security:     s.runtime.Security,
+			EnableLDS:    enableLDS,
 			OnListeners: func(listeners []config.Listener) error {
 				s.dynMu.Lock()
 				defer s.dynMu.Unlock()
 
 				ensureHandle := func(name string) *router.ProviderHandle {
-					if s.istio != nil && s.istio.Coordinator() != nil {
-						return s.istio.Coordinator().EnsureRouteHandle(name)
+					if s.istio != nil && s.istio.Store() != nil {
+						return s.istio.Store().EnsureRouteHandle(name)
 					}
 					if h, ok := routeHandles[name]; ok {
 						return h

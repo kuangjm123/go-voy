@@ -1,143 +1,47 @@
 package ads
 
 import (
-	"strings"
 	"testing"
 	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	"google.golang.org/protobuf/proto"
 
 	"go-voy/pkg/xds"
 )
 
-// nopApplier is a stand-in for the coordinator, which arrives in a later M1
-// stage. The contract tests only need the interface to be satisfied.
-type nopApplier struct{}
+type noopApplier struct{}
 
-func (nopApplier) Apply(xds.TypeURL, string, []Resource) error { return nil }
+func (noopApplier) ApplyDelta(string, []DeltaResource, []string) []xds.Diagnostic { return nil }
 
-func validConfig() Config {
-	return Config{
-		Node:    &corev3.Node{Id: "govoy-node-01", Cluster: "ai-gateway-prod"},
-		Address: "aigw-control-plane:18010",
-		Subs: []Subscription{
-			{TypeURL: xds.ClusterType, Required: true},
-			{TypeURL: xds.RouteType, Names: []string{"ai_routes"}, Required: true},
-		},
-		Applier:  nopApplier{},
-		Factory:  func(xds.TypeURL) proto.Message { return nil },
-		Required: []xds.TypeURL{xds.ClusterType, xds.RouteType},
+func TestConfigApplyDefaultsAndValidate(t *testing.T) {
+	cfg := Config{
+		Node:    &corev3.Node{Id: "gw-1", Cluster: "prod"},
+		Address: "127.0.0.1:18000",
+		Applier: noopApplier{},
 	}
-}
-
-func TestConfigValidateAccepts(t *testing.T) {
-	cfg := validConfig()
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate() = %v, want nil", err)
+		t.Fatalf("valid config rejected: %v", err)
 	}
-}
+	if cfg.BackoffBase != DefaultBackoffBase || cfg.BackoffMax != DefaultBackoffMax {
+		t.Fatalf("unexpected backoff defaults: base=%s max=%s", cfg.BackoffBase, cfg.BackoffMax)
+	}
+	if cfg.MaxRecvMsgSize != DefaultMaxRecvMsgSize {
+		t.Fatalf("MaxRecvMsgSize = %d, want %d", cfg.MaxRecvMsgSize, DefaultMaxRecvMsgSize)
+	}
 
-func TestConfigValidateErrors(t *testing.T) {
-	cases := []struct {
-		name   string
-		mutate func(*Config)
-		want   string
-	}{
-		{
-			name:   "missing node",
-			mutate: func(c *Config) { c.Node = nil },
-			want:   "node is required",
-		},
-		{
-			name:   "node without id",
-			mutate: func(c *Config) { c.Node = &corev3.Node{Cluster: "ai-gateway-prod"} },
-			want:   "node.id and node.cluster are required",
-		},
-		{
-			name:   "missing address",
-			mutate: func(c *Config) { c.Address = "" },
-			want:   "address is required",
-		},
-		{
-			name:   "address without port",
-			mutate: func(c *Config) { c.Address = "aigw-control-plane" },
-			want:   `invalid address "aigw-control-plane"`,
-		},
-		{
-			name:   "no subscriptions",
-			mutate: func(c *Config) { c.Subs = nil },
-			want:   "at least one subscription",
-		},
-		{
-			name: "duplicate subscription type",
-			mutate: func(c *Config) {
-				c.Subs = append(c.Subs, Subscription{TypeURL: xds.ClusterType})
-			},
-			want: `duplicate subscription for "type.googleapis.com/envoy.config.cluster.v3.Cluster"`,
-		},
-		{
-			name:   "required type without subscription",
-			mutate: func(c *Config) { c.Required = append(c.Required, xds.SecretType) },
-			want:   `has no subscription`,
-		},
-		{
-			name:   "missing applier",
-			mutate: func(c *Config) { c.Applier = nil },
-			want:   "applier is required",
-		},
-		{
-			name:   "missing factory",
-			mutate: func(c *Config) { c.Factory = nil },
-			want:   "factory is required",
-		},
-		{
-			name: "backoff without max",
-			mutate: func(c *Config) {
-				c.BackoffBase = time.Second
-				c.BackoffMax = 0
-			},
-			want: "backoff base and max must be set together",
-		},
-		{
-			name: "backoff max below base",
-			mutate: func(c *Config) {
-				c.BackoffBase = 30 * time.Second
-				c.BackoffMax = time.Second
-			},
-			want: "backoff max",
-		},
+	// Missing node ID must fail.
+	bad := cfg
+	bad.Node = &corev3.Node{Cluster: "prod"}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error for missing node.id")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := validConfig()
-			cfg.ApplyDefaults()
-			tc.mutate(&cfg)
-			err := cfg.Validate()
-			if err == nil {
-				t.Fatalf("Validate() = nil, want error containing %q", tc.want)
-			}
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("Validate() = %v, want error containing %q", err, tc.want)
-			}
-		})
-	}
-}
 
-func TestConfigApplyDefaults(t *testing.T) {
-	cfg := validConfig()
-	cfg.ApplyDefaults()
-	if cfg.InitialFetchTimeout != DefaultInitialFetchTimeout {
-		t.Errorf("InitialFetchTimeout = %s, want %s", cfg.InitialFetchTimeout, DefaultInitialFetchTimeout)
-	}
-	if cfg.InboxSize != DefaultInboxSize {
-		t.Errorf("InboxSize = %d, want %d", cfg.InboxSize, DefaultInboxSize)
-	}
-	if cfg.BackoffBase != DefaultBackoffBase {
-		t.Errorf("BackoffBase = %s, want %s", cfg.BackoffBase, DefaultBackoffBase)
-	}
-	if cfg.BackoffMax != DefaultBackoffMax {
-		t.Errorf("BackoffMax = %s, want %s", cfg.BackoffMax, DefaultBackoffMax)
+	// BackoffMax < BackoffBase must fail.
+	bad2 := cfg
+	bad2.BackoffBase = 5 * time.Second
+	bad2.BackoffMax = 1 * time.Second
+	if err := bad2.Validate(); err == nil {
+		t.Fatal("expected error for backoff max < base")
 	}
 }

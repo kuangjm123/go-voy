@@ -224,6 +224,50 @@ func (m *Manager) SyncDynamic(cfgs []config.Cluster) error {
 	return nil
 }
 
+// UpsertDynamic adds or updates a single dynamic cluster in O(1). Unchanged
+// clusters (equal config) reuse their existing connection pool; replaced
+// clusters enter retiring so in-flight requests drain cleanly.
+func (m *Manager) UpsertDynamic(cfg config.Cluster) error {
+	if cfg.Name == "" {
+		return fmt.Errorf("cds: cluster name is required")
+	}
+
+	m.mu.RLock()
+	if _, isStatic := m.static[cfg.Name]; isStatic {
+		m.mu.RUnlock()
+		return fmt.Errorf("cds: cluster %q is static and cannot be modified dynamically", cfg.Name)
+	}
+	existing := m.clusters[cfg.Name]
+	m.mu.RUnlock()
+
+	if existing != nil && equalClusterConfig(existing.cfg, cfg) {
+		return nil
+	}
+
+	nc, err := NewClusterWithSecrets(cfg, m.scope, m.secretStore())
+	if err != nil {
+		return err
+	}
+	if m.isBlockPrivateIPs() {
+		nc.SetBlockPrivateIPs(true)
+	}
+
+	m.mu.Lock()
+	if _, isStatic := m.static[cfg.Name]; isStatic {
+		m.mu.Unlock()
+		nc.Close()
+		return fmt.Errorf("cds: cluster %q is static and cannot be modified dynamically", cfg.Name)
+	}
+	old := m.clusters[cfg.Name]
+	m.clusters[cfg.Name] = nc
+	m.mu.Unlock()
+
+	if old != nil && old != nc {
+		m.retire(old)
+	}
+	return nil
+}
+
 // Remove deletes a dynamic cluster and retires it.
 func (m *Manager) Remove(name string) {
 	m.mu.Lock()

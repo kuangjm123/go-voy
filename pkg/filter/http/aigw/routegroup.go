@@ -190,15 +190,20 @@ func resolveSessionKey(req *voyhttp.Request, prefixHash uint64) string {
 	return ""
 }
 
-func (f *filter) tryPlanRouteGroup(
-	ctx *voyhttp.StreamContext,
-	snap *aigw.RuntimeSnapshot,
-	requestedModel string,
-	streamRequested bool,
-	prefixHash uint64,
-) (plan []aigw.AttemptCandidate, rgCtx *aigw.RouteGroupContext, matched bool, statusCode int, errMsg, errCode string) {
+type preparedRouteGroup struct {
+	group       *routegroup.Group
+	matchSource string
+	allGroups   map[string]*routegroup.Group
+	sources     []rgruntime.CandidateSource
+	teamID      string
+	vkID        string
+}
+
+// prepareRouteGroup extracts immutable RouteGroup metadata inside SnapshotStore's
+// short RLock so PlanGroupFor (which may call an external Advisor) runs lock-free.
+func (f *filter) prepareRouteGroup(snap *aigw.RuntimeSnapshot, requestedModel string) *preparedRouteGroup {
 	if snap == nil || len(snap.RouteGroups) == 0 {
-		return nil, nil, false, 0, "", ""
+		return nil
 	}
 	var teamID, vkID string
 	if f.identity != nil {
@@ -207,10 +212,32 @@ func (f *filter) tryPlanRouteGroup(
 	}
 	g, matchSource := routegroup.LookupGroup(snap.RouteGroups, teamID, requestedModel)
 	if g == nil {
-		return nil, nil, false, 0, "", ""
+		return nil
 	}
-	if !g.AllowsKey(vkID) {
-		return nil, nil, true, 403, fmt.Sprintf("virtual key is not authorized for route group %q", g.ID), "route_group_forbidden"
+	allGroups := make(map[string]*routegroup.Group, len(snap.RouteGroups))
+	for k, v := range snap.RouteGroups {
+		allGroups[k] = v
+	}
+	return &preparedRouteGroup{
+		group:       g,
+		matchSource: matchSource,
+		allGroups:   allGroups,
+		sources:     buildCandidateSources(snap),
+		teamID:      teamID,
+		vkID:        vkID,
+	}
+}
+
+func (f *filter) executeRouteGroupPlan(
+	ctx *voyhttp.StreamContext,
+	prep *preparedRouteGroup,
+	requestedModel string,
+	streamRequested bool,
+	prefixHash uint64,
+) (plan []aigw.AttemptCandidate, rgCtx *aigw.RouteGroupContext, statusCode int, errMsg, errCode string) {
+	g := prep.group
+	if !g.AllowsKey(prep.vkID) {
+		return nil, nil, 403, fmt.Sprintf("virtual key is not authorized for route group %q", g.ID), "route_group_forbidden"
 	}
 
 	eng := f.deps.RouteEngine
@@ -234,12 +261,11 @@ func (f *filter) tryPlanRouteGroup(
 	estPrompt := aigw.EstimateRequestTokens(ctx.Request.Body, aigw.EstimationCharsDiv4, 0)
 	sessionKey := resolveSessionKey(ctx.Request, prefixHash)
 
-	sources := buildCandidateSources(snap)
 	planReq := rgruntime.PlanRequest{
-		Group:      g,
-		AllGroups:  snap.RouteGroups,
-		Sources:    sources,
-		SessionKey: sessionKey,
+		Group:        g,
+		AllGroups:    prep.allGroups,
+		Sources:      prep.sources,
+		SessionKey:   sessionKey,
 		RequestBytes: int64(len(ctx.Request.Body)),
 		Match: routegroup.MatchInput{
 			Now:          time.Now().UTC(),
@@ -258,7 +284,7 @@ func (f *filter) tryPlanRouteGroup(
 
 	outcome := eng.PlanGroupFor(ctx.RequestContext(), planReq)
 	if outcome.StrictError != "" {
-		return nil, nil, true, 409, outcome.StrictError, "strict_affinity_broken"
+		return nil, nil, 409, outcome.StrictError, "strict_affinity_broken"
 	}
 
 	var attempts []aigw.AttemptCandidate
@@ -279,17 +305,17 @@ func (f *filter) tryPlanRouteGroup(
 		})
 	}
 	if len(attempts) == 0 {
-		return nil, nil, true, 503, fmt.Sprintf("no eligible upstream candidate in route group %q", g.ID), "no_upstream"
+		return nil, nil, 503, fmt.Sprintf("no eligible upstream candidate in route group %q", g.ID), "no_upstream"
 	}
 
 	trace := routegroup.RouteTrace{
 		TraceID:        aigw.NewUUIDv4(),
 		RequestUUID:    f.requestUUID,
 		NodeID:         f.deps.NodeID,
-		TeamID:         teamID,
-		VirtualKeyID:   vkID,
+		TeamID:         prep.teamID,
+		VirtualKeyID:   prep.vkID,
 		GroupID:        g.ID,
-		MatchSource:    matchSource,
+		MatchSource:    prep.matchSource,
 		RequestedModel: requestedModel,
 		Strategy:       outcome.Strategy,
 		OccurredAt:     planReq.Match.Now,
@@ -308,8 +334,8 @@ func (f *filter) tryPlanRouteGroup(
 	rgCtx = &aigw.RouteGroupContext{
 		Engine:          eng,
 		Group:           g,
-		AllGroups:       snap.RouteGroups,
-		Sources:         sources,
+		AllGroups:       prep.allGroups,
+		Sources:         prep.sources,
 		PlanReq:         planReq,
 		Outcome:         outcome,
 		Trace:           trace,
@@ -320,7 +346,7 @@ func (f *filter) tryPlanRouteGroup(
 		StepCount:       hints.StepCount,
 		TranscriptText:  hints.TranscriptText,
 	}
-	return attempts, rgCtx, true, 0, "", ""
+	return attempts, rgCtx, 0, "", ""
 }
 
 func (f *filter) finalizeRouteGroup() string {

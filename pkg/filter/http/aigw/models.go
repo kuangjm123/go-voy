@@ -628,7 +628,11 @@ func (f *filter) handleListModels(ctx *voyhttp.StreamContext, query url.Values) 
 		return
 	}
 
-	ct, body := f.renderModelsListPayload(f.route, f.snap, kinds, formatText)
+	var ct string
+	var body []byte
+	f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
+		ct, body = f.renderModelsListPayload(f.route, snap, kinds, formatText)
+	})
 	etag := computeListETag(nethttp.StatusOK, body)
 	extra := make(voyhttp.HeaderMap)
 	extra.Set("ETag", etag)
@@ -660,7 +664,6 @@ func (f *filter) handleListModelsLongPoll(ctx *voyhttp.StreamContext, kinds map[
 		snapCh := f.deps.Snapshots.Changed()
 		routeCh := f.deps.RouteHandle.Changed()
 
-		curSnap := f.deps.Snapshots.Get()
 		curRoute := f.route
 		if prov := f.deps.RouteHandle.Get(); prov != nil && ctx.Request != nil {
 			if m := prov.Match(ctx.Request); m != nil && m.AI != nil {
@@ -670,7 +673,11 @@ func (f *filter) handleListModelsLongPoll(ctx *voyhttp.StreamContext, kinds map[
 			}
 		}
 
-		ct, body := f.renderModelsListPayload(curRoute, curSnap, kinds, formatText)
+		var ct string
+		var body []byte
+		f.deps.Snapshots.View(func(curSnap *aigw.RuntimeSnapshot) {
+			ct, body = f.renderModelsListPayload(curRoute, curSnap, kinds, formatText)
+		})
 		etag := computeListETag(nethttp.StatusOK, body)
 		if !ifNoneMatchMatches(ifNoneMatch, etag) {
 			extra := make(voyhttp.HeaderMap)
@@ -720,7 +727,10 @@ func (f *filter) handleListModelsLongPoll(ctx *voyhttp.StreamContext, kinds map[
 
 // handleGetModel implements GET /v1/models/{id...} and GET /models/{id...}.
 func (f *filter) handleGetModel(ctx *voyhttp.StreamContext, requestedID string) {
-	catalog := f.buildCatalogFor(f.route, f.snap)
+	var catalog []catalogModel
+	f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
+		catalog = f.buildCatalogFor(f.route, snap)
+	})
 	var matched *catalogModel
 	for i := range catalog {
 		if catalog[i].ID == requestedID {
@@ -762,7 +772,10 @@ func bareModelID(id string) string {
 
 // handleGeminiListModels implements GET /v1beta/models.
 func (f *filter) handleGeminiListModels(ctx *voyhttp.StreamContext) {
-	catalog := f.buildCatalogFor(f.route, f.snap)
+	var catalog []catalogModel
+	f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
+		catalog = f.buildCatalogFor(f.route, snap)
+	})
 	type geminiEntry struct {
 		Name                       string   `json:"name"`
 		DisplayName                string   `json:"displayName"`
@@ -792,7 +805,10 @@ func (f *filter) handleGeminiListModels(ctx *voyhttp.StreamContext) {
 
 // handleOllamaTags implements GET /api/tags.
 func (f *filter) handleOllamaTags(ctx *voyhttp.StreamContext) {
-	catalog := f.buildCatalogFor(f.route, f.snap)
+	var catalog []catalogModel
+	f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
+		catalog = f.buildCatalogFor(f.route, snap)
+	})
 	type ollamaModel struct {
 		Name         string         `json:"name"`
 		Model        string         `json:"model"`
@@ -865,7 +881,10 @@ func (f *filter) handleOllamaShow(ctx *voyhttp.StreamContext) {
 		return
 	}
 
-	catalog := f.buildCatalogFor(f.route, f.snap)
+	var catalog []catalogModel
+	f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
+		catalog = f.buildCatalogFor(f.route, snap)
+	})
 	var matched *catalogModel
 	for i := range catalog {
 		if catalog[i].ID == target || bareModelID(catalog[i].ID) == bareModelID(target) {

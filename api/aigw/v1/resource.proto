@@ -1,0 +1,161 @@
+syntax = "proto3";
+
+package govoy.aigw.v1;
+
+option go_package = "go-voy/api/aigw/v1;aigwv1";
+
+import "aigw/v1/config.proto";
+import "google/protobuf/duration.proto";
+
+// 唯一 Delta xDS 聚合资源载体。
+// TypeURL: type.googleapis.com/govoy.aigw.v1.Resource
+//
+// 所有配置对象收敛到同一 TypeURL，通过细粒度唯一 key 增量增删改，子资源通过
+// 外键反指父资源（如 RouteResource.route_config_name、EndpointResource.cluster_name），
+// 避免修改单条路由或单个 Key 引发全量扇出重推，同时在单帧 DeltaDiscoveryResponse
+// 内实现跨资源原子更新。
+message Resource {
+  // 全局唯一资源键，必须与 DeltaDiscoveryResponse.Resource.name 一致：
+  //   secret/<name>
+  //   cluster/<name>
+  //   endpoint/<cluster_name>
+  //   tm/<team_id>/<member_id>
+  //   ratelimit/<name>
+  //   quota/<name>
+  //   pool/<name>
+  //   fallback/<name>
+  //   rg/<id> | rg/<team_id>/<id>
+  //   vk/<key_id>
+  //   route/<route_config_name>/<vhost_name>/<route_name>
+  //   listener/<name>
+  string key = 1;
+
+  oneof kind {
+    SecretResource secret = 2;
+    ClusterResource cluster = 3;
+    EndpointResource endpoint = 4;
+    TeamMemberConfig team_member = 5;
+    RateLimitPolicy rate_limit_policy = 6;
+    QuotaPolicy quota_policy = 7;
+    ProviderPool provider_pool = 8;
+    FallbackPolicy fallback_policy = 9;
+    RouteGroupConfig route_group = 10;
+    VirtualKeyConfig virtual_key = 11;
+    RouteResource route = 12;
+    ListenerResource listener = 13;
+  }
+}
+
+// SecretResource 承载受控下发的敏感凭证（仅下发给 NodeGrant 授权且引用的节点）。
+message SecretResource {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_GENERIC = 1;
+    KIND_TLS_CERTIFICATE = 2;
+    KIND_VALIDATION_CONTEXT = 3;
+  }
+
+  string name = 1;
+  Kind kind = 2;
+  bytes generic_secret = 3;
+  bytes tls_cert_pem = 4;
+  bytes tls_key_pem = 5;
+  bytes trusted_ca_pem = 6;
+}
+
+// SocketEndpoint 定义上游单个网络端点。
+message SocketEndpoint {
+  string address = 1;
+  uint32 port = 2;
+  uint32 weight = 3;
+  bool enabled = 4;
+  string region = 5;
+  string zone = 6;
+  string sub_zone = 7;
+  map<string, string> metadata = 8;
+}
+
+// ClusterResource 定义上游集群与可选 AI Provider 元数据。
+message ClusterResource {
+  string name = 1;
+  string discovery_type = 2; // STATIC | STRICT_DNS | EDS
+  string eds_service_name = 3;
+  string lb_policy = 4; // ROUND_ROBIN | LEAST_REQUEST | RANDOM
+  google.protobuf.Duration connect_timeout = 5;
+  uint32 max_connections = 6;
+  uint32 max_requests_per_conn = 7;
+  bool tls_enabled = 8;
+  string tls_sni = 9;
+  string tls_client_cert_secret = 10;
+  string tls_validation_secret = 11;
+  ProviderClusterConfig provider = 12;
+  repeated SocketEndpoint static_endpoints = 13;
+}
+
+// EndpointResource 独立承载 EDS 集群端点，反指父级 cluster_name。
+message EndpointResource {
+  string cluster_name = 1;
+  repeated SocketEndpoint endpoints = 2;
+}
+
+// HeaderMatcher 匹配 HTTP 请求头。
+message HeaderMatcher {
+  string name = 1;
+  string exact_match = 2;
+  string prefix_match = 3;
+  string suffix_match = 4;
+  string regex_match = 5;
+  optional bool present_match = 6;
+}
+
+// RouteMatch 定义单条路由的路径与请求头匹配规则。
+message RouteMatch {
+  string prefix = 1;
+  string path = 2;
+  string regex = 3;
+  repeated HeaderMatcher headers = 4;
+}
+
+// RouteRetryPolicy 定义 HTTP 路由级重试策略。
+message RouteRetryPolicy {
+  string retry_on = 1;
+  uint32 num_retries = 2;
+  google.protobuf.Duration per_try_timeout = 3;
+}
+
+// RouteResource 是细粒度单条路由资源，通过 route_config_name 反指父级 Listener。
+message RouteResource {
+  string name = 1;
+  string route_config_name = 2;
+  string vhost_name = 3;
+  repeated string domains = 4;
+  uint32 order = 5;
+  RouteMatch match = 6;
+  string cluster = 7;
+  google.protobuf.Duration timeout = 8;
+  string prefix_rewrite = 9;
+  string host_rewrite = 10;
+  RouteRetryPolicy retry_policy = 11;
+  map<string, string> request_headers_to_add = 12;
+  repeated string request_headers_to_remove = 13;
+  map<string, string> response_headers_to_add = 14;
+  repeated string response_headers_to_remove = 15;
+  AiRouteConfig ai = 16;
+}
+
+// ListenerResource 定义动态下游入口监听器。
+message ListenerResource {
+  string name = 1;
+  string address = 2;
+  uint32 port = 3;
+  string protocol = 4; // HTTP | HTTPS
+  string route_config_name = 5;
+  repeated string server_names = 6;
+  string tls_cert_secret = 7;
+  string client_ca_secret = 8;
+  bool require_client_cert = 9;
+  optional bool enable_ai_gateway = 10;
+  google.protobuf.Duration request_timeout = 11;
+  google.protobuf.Duration idle_timeout = 12;
+  uint32 max_concurrent_connections = 13;
+}
