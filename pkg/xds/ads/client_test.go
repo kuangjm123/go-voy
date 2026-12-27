@@ -606,22 +606,38 @@ func TestUnsubscribedTypeIgnored(t *testing.T) {
 // control plane re-sends whatever was not ACKed.
 func TestInboxOverflowReconnects(t *testing.T) {
 	gate := make(chan struct{})
+	var closeOnce sync.Once
+	unblock := func() { closeOnce.Do(func() { close(gate) }) }
 	applier := &blockingApplier{gate: gate}
-	srv, client, _ := startClientCfg(t, applier, nil, func(cfg *ads.Config) {
+	registry := stats.NewRegistry()
+	srv, client, _ := startClientCfg(t, applier, registry, func(cfg *ads.Config) {
 		cfg.InboxSize = 2
 	})
+	// Register unblock after startClientCfg so LIFO cleanup unblocks Apply
+	// before stop() waits for client.Run to return if a Wait helper fails.
+	t.Cleanup(unblock)
 	srv.WaitRequestCount(t, 2)
 
-	// v1 lands in the coordinator (blocked in Apply); v2 and v3 fill the
-	// inbox; v4 overflows it.
+	// Push v1 first and wait until the coordinator is actually blocked inside
+	// Apply(v1), ensuring inbox is empty before filling it.
 	srv.Push(xds.ClusterType, "v1", &clusterv3.Cluster{Name: "a"})
+	waitFor(t, func() bool {
+		return len(applier.snapshot()) >= 1
+	}, 2*time.Second, "v1 entering Apply")
+
+	// v2 and v3 fill the bounded inbox (size 2); v4 overflows it. Wait until
+	// the receiver actually records the overflow before releasing gate, so
+	// gate cannot unblock before v2..v4 traverse gRPC.
 	srv.Push(xds.ClusterType, "v2", &clusterv3.Cluster{Name: "b"})
 	srv.Push(xds.ClusterType, "v3", &clusterv3.Cluster{Name: "c"})
 	srv.Push(xds.ClusterType, "v4", &clusterv3.Cluster{Name: "d"})
+	waitFor(t, func() bool {
+		return metricValue(t, registry, "xds.inbox_overflow_total") >= 1
+	}, 2*time.Second, "inbox overflow")
 
 	// Unblock: the coordinator finishes v1 and then processes the queued
 	// overflow error, which ends the stream.
-	close(gate)
+	unblock()
 	srv.WaitStreamCount(t, 2)
 
 	// v4 never reached the applier: it was dropped at the receiver, on

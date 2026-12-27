@@ -202,6 +202,16 @@ func (c *Client) runStream(ctx context.Context, conn *grpc.ClientConn) (bool, er
 
 	hadTraffic := false
 	for {
+		// Prioritize teardown once the context is canceled or the receiver
+		// has exited (stream error or inbox overflow), rather than letting
+		// Go's pseudo-random select drain queued inbox items on a doomed stream.
+		select {
+		case <-streamCtx.Done():
+			return hadTraffic, streamCtx.Err()
+		case err := <-errCh:
+			return hadTraffic, err
+		default:
+		}
 		select {
 		case <-streamCtx.Done():
 			return hadTraffic, streamCtx.Err()
