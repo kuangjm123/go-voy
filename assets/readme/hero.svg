@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="390" viewBox="0 0 1200 390"
+     role="img" aria-labelledby="title desc">
+  <title id="title">go-voy — 无状态纯 Go AI 网关数据面</title>
+  <desc id="desc">go-voy 数据面架构：支持 TLS 与 HTTP/2 入口、VirtualKey 鉴权与 Fail-Closed 限流配额、安全护栏与缓存、OpenAI/Anthropic/Gemini/Ollama 多协议互转与跨厂商 Fallback，以及纯 Delta ADS 零重启热更新。</desc>
+
+  <defs>
+    <linearGradient id="gvBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#080c14"/>
+      <stop offset="100%" stop-color="#0a1622"/>
+    </linearGradient>
+    <linearGradient id="gvBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="390" rx="24" fill="url(#gvBg)"/>
+  <rect x="1" y="1" width="1198" height="388" rx="23" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <rect x="56" y="42" width="56" height="4" rx="2" fill="url(#gvBar)"/>
+
+  <!-- Left: Identity & Concrete Value -->
+  <g transform="translate(56 64)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <text x="0" y="16" font-size="18" font-weight="600" fill="#34d399" letter-spacing="1.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">AI GATEWAY DATA PLANE</text>
+
+    <text x="0" y="84" font-size="60" font-weight="800" fill="#f1f5f9" letter-spacing="-1">go-voy</text>
+
+    <text x="0" y="132" font-size="22" font-weight="500" fill="#cbd5e1">无状态纯 Go AI 代理数据面：多协议互转、</text>
+    <text x="0" y="164" font-size="22" font-weight="500" fill="#cbd5e1">流式 SSE 转发与纯 Delta ADS 零重启热加载</text>
+
+    <g transform="translate(0 202)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">
+      <rect x="0" y="0" width="136" height="36" rx="10" fill="#131b2e" stroke="#24324a" stroke-width="1.5"/>
+      <text x="68" y="24" text-anchor="middle" fill="#6ee7b7">Stateless Go</text>
+
+      <rect x="150" y="0" width="128" height="36" rx="10" fill="#131b2e" stroke="#24324a" stroke-width="1.5"/>
+      <text x="214" y="24" text-anchor="middle" fill="#7dd3fc">TLS · H2</text>
+
+      <rect x="292" y="0" width="144" height="36" rx="10" fill="#131b2e" stroke="#24324a" stroke-width="1.5"/>
+      <text x="364" y="24" text-anchor="middle" fill="#fde68a">Fail-Closed</text>
+    </g>
+
+    <text x="0" y="278" font-size="18" fill="#94a3b8">零直连 DB · O(1) Store · 原生 MCP Gateway</text>
+  </g>
+
+  <!-- Right: Data Plane Filter Pipeline Specimen -->
+  <g transform="translate(566 40)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="0" y="0" width="578" height="310" rx="18" fill="#0d1320" stroke="#1e293b" stroke-width="1.5"/>
+    <text x="24" y="34" font-size="16" font-weight="700" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">LIVE REQUEST PIPELINE</text>
+    <circle cx="546" cy="28" r="5" fill="#34d399"/>
+
+    <!-- Stage 1 -->
+    <rect x="24" y="50" width="530" height="52" rx="10" fill="#131b2e" stroke="#38bdf8" stroke-width="1.5"/>
+    <text x="40" y="83" font-size="20" font-weight="700" fill="#f1f5f9">TLS / H2 入口</text>
+    <text x="218" y="83" font-size="18" fill="#7dd3fc">VirtualKey 鉴权 · Redis 限流</text>
+
+    <!-- Stage 2 -->
+    <rect x="24" y="114" width="530" height="52" rx="10" fill="#131b2e" stroke="#818cf8" stroke-width="1.5"/>
+    <text x="40" y="147" font-size="20" font-weight="700" fill="#f1f5f9">护栏 &amp; 缓存</text>
+    <text x="218" y="147" font-size="18" fill="#a5b4fc">可逆 PII 脱敏 · 精确/语义缓存</text>
+
+    <!-- Stage 3 -->
+    <rect x="24" y="178" width="530" height="52" rx="10" fill="#131b2e" stroke="#34d399" stroke-width="1.5"/>
+    <text x="40" y="211" font-size="20" font-weight="700" fill="#f1f5f9">多协议转换</text>
+    <text x="218" y="211" font-size="18" fill="#6ee7b7">OpenAI · Anthropic · Gemini</text>
+
+    <!-- Stage 4 -->
+    <rect x="24" y="242" width="530" height="50" rx="10" fill="#131b2e" stroke="#fbbf24" stroke-width="1.5"/>
+    <text x="40" y="274" font-size="20" font-weight="700" fill="#fde68a">容灾 &amp; Outbox</text>
+    <text x="218" y="274" font-size="18" fill="#cbd5e1">首字节前切池 · Kafka 异步上报</text>
+  </g>
+</svg>

@@ -50,6 +50,7 @@ type UsageReportInput struct {
 	Attempts         []AttemptRecord
 	Streamed         bool
 	RouteTraceJSON   string
+	UserPrompt       string
 }
 
 // BuildUsageReport constructs an immutable, redacted *aigwv1.UsageReport.
@@ -98,6 +99,7 @@ func BuildUsageReport(in UsageReportInput) *aigwv1.UsageReport {
 		Attempts:            buildAttemptReports(in.Attempts),
 		Streamed:            in.Streamed,
 		RouteTraceJson:      in.RouteTraceJSON,
+		UserPrompt:          TruncateUserPrompt(in.UserPrompt),
 	}
 }
 

@@ -81,6 +81,7 @@ type UsageLogRecord struct {
 	ReasoningTokens     int64     `json:"reasoning_tokens"`
 	PricingVersion      string    `json:"pricing_version"`
 	Streamed            bool      `json:"streamed"`
+	UserPrompt          string    `json:"user_prompt,omitempty"`
 	EstimatedCostMicros int64     `json:"estimated_cost_micros,omitempty"`
 	PricingSource       string    `json:"pricing_source,omitempty"`
 }

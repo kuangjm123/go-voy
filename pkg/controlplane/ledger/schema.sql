@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS usage_reports (
     cached_input_tokens   BIGINT      NOT NULL DEFAULT 0,
     cache_creation_tokens BIGINT      NOT NULL DEFAULT 0,
     reasoning_tokens      BIGINT      NOT NULL DEFAULT 0,
+    user_prompt           TEXT        NOT NULL DEFAULT '',
     received_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS ttft_ms BIGINT NOT NULL DEFAULT 0;
@@ -52,6 +53,7 @@ ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS tpot_ms BIGINT NOT NULL DEFAU
 ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS cached_input_tokens BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS cache_creation_tokens BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS reasoning_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE usage_reports ADD COLUMN IF NOT EXISTS user_prompt TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_usage_reports_request_uuid ON usage_reports (request_uuid);
 CREATE INDEX IF NOT EXISTS idx_usage_reports_team_time ON usage_reports (team_id, occurred_at DESC);
 

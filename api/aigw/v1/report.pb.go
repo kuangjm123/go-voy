@@ -401,8 +401,10 @@ type UsageReport struct {
 	Tpot *durationpb.Duration `protobuf:"bytes,26,opt,name=tpot,proto3" json:"tpot,omitempty"`
 	// 命中 RouteGroup 智能路由组时的白盒决策 RouteTrace JSON（不含正文或密钥）。
 	RouteTraceJson string `protobuf:"bytes,27,opt,name=route_trace_json,json=routeTraceJson,proto3" json:"route_trace_json,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// 本次 AI 调用的用户输入 Prompt（按最大字符上限安全截断，供用量明细审计展示）。
+	UserPrompt    string `protobuf:"bytes,28,opt,name=user_prompt,json=userPrompt,proto3" json:"user_prompt,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UsageReport) Reset() {
@@ -620,6 +622,13 @@ func (x *UsageReport) GetTpot() *durationpb.Duration {
 func (x *UsageReport) GetRouteTraceJson() string {
 	if x != nil {
 		return x.RouteTraceJson
+	}
+	return ""
+}
+
+func (x *UsageReport) GetUserPrompt() string {
+	if x != nil {
+		return x.UserPrompt
 	}
 	return ""
 }
@@ -1100,7 +1109,7 @@ const file_aigw_v1_report_proto_rawDesc = "" +
 	"\rprompt_tokens\x18\b \x01(\x04R\fpromptTokens\x12+\n" +
 	"\x11completion_tokens\x18\t \x01(\x04R\x10completionTokens\x12\x1a\n" +
 	"\bbillable\x18\n" +
-	" \x01(\bR\bbillable\"\xa0\t\n" +
+	" \x01(\bR\bbillable\"\xc1\t\n" +
 	"\vUsageReport\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12!\n" +
 	"\frequest_uuid\x18\x02 \x01(\tR\vrequestUuid\x12\x1d\n" +
@@ -1131,7 +1140,9 @@ const file_aigw_v1_report_proto_rawDesc = "" +
 	"\x10reasoning_tokens\x18\x18 \x01(\x04R\x0freasoningTokens\x12-\n" +
 	"\x04ttft\x18\x19 \x01(\v2\x19.google.protobuf.DurationR\x04ttft\x12-\n" +
 	"\x04tpot\x18\x1a \x01(\v2\x19.google.protobuf.DurationR\x04tpot\x12(\n" +
-	"\x10route_trace_json\x18\x1b \x01(\tR\x0erouteTraceJson\"\xf4\b\n" +
+	"\x10route_trace_json\x18\x1b \x01(\tR\x0erouteTraceJson\x12\x1f\n" +
+	"\vuser_prompt\x18\x1c \x01(\tR\n" +
+	"userPrompt\"\xf4\b\n" +
 	"\fBillingEvent\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12!\n" +
 	"\frequest_uuid\x18\x02 \x01(\tR\vrequestUuid\x12\x1d\n" +

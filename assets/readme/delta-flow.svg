@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="340" viewBox="0 0 1200 340"
+     role="img" aria-labelledby="title desc">
+  <title id="title">go-voy 纯 Delta ADS 零扇出热更新机制</title>
+  <desc id="desc">展示 go-voy 如何通过单一 Resource TypeURL 接收 Delta 增量帧、锁外预解码错误隔离、单次 WLock 两阶段生效并在不中断在途 SSE 请求的情况下优雅排空旧连接池。</desc>
+
+  <rect width="1200" height="340" rx="24" fill="#080c14"/>
+  <rect x="1" y="1" width="1198" height="338" rx="23" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <text x="48" y="54" font-size="22" font-weight="700" fill="#f1f5f9">纯 Delta ADS 热更新：单帧原子生效、零扇出、零断流</text>
+    <text x="48" y="82" font-size="18" fill="#94a3b8">只订阅单一聚合 Resource TypeURL，断线重连仅发资源名与 xxHash64 版本哈希</text>
+
+    <!-- Card 1 -->
+    <rect x="48" y="112" width="338" height="186" rx="16" fill="#0d1320" stroke="#38bdf8" stroke-width="1.5"/>
+    <text x="72" y="148" font-size="16" font-weight="700" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">01 · DELTA WIRE FRAME</text>
+    <text x="72" y="186" font-size="22" font-weight="700" fill="#f1f5f9">增量下发，改 1 条推 1 条</text>
+    <text x="72" y="224" font-size="18" fill="#cbd5e1">· Route / Endpoint 反指父级</text>
+    <text x="72" y="254" font-size="18" fill="#cbd5e1">· 重连仅发 xxHash64 版本表</text>
+    <text x="72" y="282" font-size="18" fill="#94a3b8">· GOAWAY 触发 10ms 快连</text>
+
+    <!-- Arrow 1 -> 2 -->
+    <path d="M 386 205 L 424 205" stroke="#38bdf8" stroke-width="2.5"/>
+    <path d="M 418 199 L 428 205 L 418 211" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Card 2 -->
+    <rect x="431" y="112" width="338" height="186" rx="16" fill="#0d1320" stroke="#818cf8" stroke-width="1.5"/>
+    <text x="455" y="148" font-size="16" font-weight="700" fill="#a5b4fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">02 · SINGLE WLOCK APPLY</text>
+    <text x="455" y="186" font-size="22" font-weight="700" fill="#f1f5f9">O(1) 原地写入与错误隔离</text>
+    <text x="455" y="224" font-size="18" fill="#cbd5e1">· 坏条目隔离并 JSON NACK</text>
+    <text x="455" y="254" font-size="18" fill="#cbd5e1">· 先底层 Update 后上层删</text>
+    <text x="455" y="282" font-size="18" fill="#94a3b8">· 仅局部重编译脏路由表</text>
+
+    <!-- Arrow 2 -> 3 -->
+    <path d="M 769 205 L 807 205" stroke="#34d399" stroke-width="2.5"/>
+    <path d="M 801 199 L 811 205 L 801 211" fill="none" stroke="#34d399" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Card 3 -->
+    <rect x="814" y="112" width="338" height="186" rx="16" fill="#0d1320" stroke="#34d399" stroke-width="1.5"/>
+    <text x="838" y="148" font-size="16" font-weight="700" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">03 · GRACEFUL RUNTIME</text>
+    <text x="838" y="186" font-size="22" font-weight="700" fill="#f1f5f9">无中断切换与 Fail-Closed</text>
+    <text x="838" y="224" font-size="18" fill="#cbd5e1">· 入口单次 RLock 取只读指针</text>
+    <text x="838" y="254" font-size="18" fill="#cbd5e1">· 旧连接池 retiring 排空 SSE</text>
+    <text x="838" y="282" font-size="18" fill="#94a3b8">· 缺失策略严格 Fail-Closed</text>
+  </g>
+</svg>

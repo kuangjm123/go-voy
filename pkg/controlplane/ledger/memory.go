@@ -491,6 +491,7 @@ func (m *MemoryStore) ListUsageReports(_ context.Context, teamID string, limit i
 			ReasoningTokens:     int64(r.GetReasoningTokens()),
 			PricingVersion:      r.GetPricingVersion(),
 			Streamed:            r.GetStreamed(),
+			UserPrompt:          r.GetUserPrompt(),
 			EstimatedCostMicros: costMicros,
 			PricingSource:       pricingSrc,
 		})

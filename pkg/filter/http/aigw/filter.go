@@ -86,6 +86,7 @@ type filter struct {
 	responseCode  int
 	failureReason string
 	reqModel      string
+	userPrompt    string
 	configGen     uint64
 	isAIRoute     bool
 
@@ -248,6 +249,7 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		return voyhttp.StopIterationData
 	}
 	f.reqModel = meta.Model
+	f.userPrompt = aigw.ExtractUserPrompt(ctx.Request.Body)
 
 	if f.vk != nil {
 		if permErr := aigw.CheckModelPermission(f.vk, meta.Model); permErr != nil {
@@ -294,6 +296,7 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		if gRes.Action == guardrails.ActionModify && len(gRes.Body) > 0 {
 			ctx.Request.Body = gRes.Body
 			ctx.Request.Headers.Del("Content-Length")
+			f.userPrompt = aigw.ExtractUserPrompt(ctx.Request.Body)
 		}
 	}
 
@@ -1028,6 +1031,7 @@ func (f *filter) finalize() {
 				Attempts:         attempts,
 				Streamed:         f.streamed,
 				RouteTraceJSON:   routeTraceJSON,
+				UserPrompt:       f.userPrompt,
 			}))
 		}
 	})

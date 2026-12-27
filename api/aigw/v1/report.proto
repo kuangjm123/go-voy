@@ -190,6 +190,9 @@ message UsageReport {
 
   // 命中 RouteGroup 智能路由组时的白盒决策 RouteTrace JSON（不含正文或密钥）。
   string route_trace_json = 27;
+
+  // 本次 AI 调用的用户输入 Prompt（按最大字符上限安全截断，供用量明细审计展示）。
+  string user_prompt = 28;
 }
 
 // BillingEvent 驱动控制面侧的预留状态机。一个下游请求恰好产生一个

@@ -128,8 +128,9 @@ func (p *PostgresStore) SaveUsageReport(ctx context.Context, report *aigwv1.Usag
 			team_id, member_id, virtual_key_id, requested_model, upstream_model, api_path,
 			response_code, failure_reason, token_usage_source, prompt_tokens, completion_tokens,
 			total_tokens, config_generation, pricing_version, attempts_json, streamed,
-			ttft_ms, tpot_ms, cached_input_tokens, cache_creation_tokens, reasoning_tokens
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
+			ttft_ms, tpot_ms, cached_input_tokens, cache_creation_tokens, reasoning_tokens,
+			user_prompt
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
 		ON CONFLICT (event_id) DO NOTHING
 	`, report.GetEventId(), report.GetRequestUuid(), report.GetRequestId(), report.GetNodeId(),
 		occurred, durMs, ttfbMs, teamID, memberID, vkID,
@@ -137,7 +138,8 @@ func (p *PostgresStore) SaveUsageReport(ctx context.Context, report *aigwv1.Usag
 		int(report.GetResponseCode()), report.GetFailureReason(), report.GetTokenUsageSource().String(),
 		int64(report.GetPromptTokens()), int64(report.GetCompletionTokens()), int64(report.GetTotalTokens()),
 		report.GetConfigGeneration(), report.GetPricingVersion(), string(attemptsJSON), report.GetStreamed(),
-		ttftMs, tpotMs, int64(report.GetCachedInputTokens()), int64(report.GetCacheCreationTokens()), int64(report.GetReasoningTokens()))
+		ttftMs, tpotMs, int64(report.GetCachedInputTokens()), int64(report.GetCacheCreationTokens()), int64(report.GetReasoningTokens()),
+		report.GetUserPrompt())
 	if err != nil {
 		return false, err
 	}
@@ -443,12 +445,12 @@ func (p *PostgresStore) GetReservation(ctx context.Context, reservationID string
 }
 
 func (p *PostgresStore) GetUsageByRequestUUID(ctx context.Context, requestUUID string) (*aigwv1.UsageReport, bool, error) {
-	var eventID, reqID string
+	var eventID, reqID, userPrompt string
 	var pt, ct, tt int64
 	err := p.db.QueryRowContext(ctx, `
-		SELECT event_id, request_id, prompt_tokens, completion_tokens, total_tokens
+		SELECT event_id, request_id, prompt_tokens, completion_tokens, total_tokens, COALESCE(user_prompt, '')
 		FROM usage_reports WHERE request_uuid=$1 LIMIT 1
-	`, requestUUID).Scan(&eventID, &reqID, &pt, &ct, &tt)
+	`, requestUUID).Scan(&eventID, &reqID, &pt, &ct, &tt, &userPrompt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -462,6 +464,7 @@ func (p *PostgresStore) GetUsageByRequestUUID(ctx context.Context, requestUUID s
 		PromptTokens:     uint64(pt),
 		CompletionTokens: uint64(ct),
 		TotalTokens:      uint64(tt),
+		UserPrompt:       userPrompt,
 	}, true, nil
 }
 
@@ -531,7 +534,7 @@ func (p *PostgresStore) ListUsageReports(ctx context.Context, teamID string, lim
 		       api_path, response_code, failure_reason, token_usage_source,
 		       prompt_tokens, completion_tokens, total_tokens,
 		       cached_input_tokens, cache_creation_tokens, reasoning_tokens,
-		       pricing_version, streamed, COALESCE(attempts_json::text, '[]')
+		       pricing_version, streamed, COALESCE(user_prompt, ''), COALESCE(attempts_json::text, '[]')
 		FROM usage_reports
 		WHERE ($1 = '' OR team_id = $1)
 		ORDER BY occurred_at DESC
@@ -554,7 +557,7 @@ func (p *PostgresStore) ListUsageReports(ctx context.Context, teamID string, lim
 			&r.RequestedModel, &r.UpstreamModel, &r.APIPath, &r.ResponseCode, &r.FailureReason,
 			&r.TokenUsageSource, &r.PromptTokens, &r.CompletionTokens, &r.TotalTokens,
 			&r.CachedInputTokens, &r.CacheCreationTokens, &r.ReasoningTokens,
-			&r.PricingVersion, &r.Streamed, &attemptsRaw); err != nil {
+			&r.PricingVersion, &r.Streamed, &r.UserPrompt, &attemptsRaw); err != nil {
 			return nil, err
 		}
 		if attemptsRaw != "" && attemptsRaw != "[]" {
