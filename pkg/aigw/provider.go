@@ -136,7 +136,7 @@ func (s *PoolSelector) OrderTargets(
 		if !TargetSupportsModel(t, requestedModel) {
 			continue
 		}
-		info, ok := snap.ProviderClusters[t.Cluster]
+		info, ok := snap.ProviderClusters.Get(t.Cluster)
 		if !ok {
 			continue
 		}

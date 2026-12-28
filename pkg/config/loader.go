@@ -285,25 +285,6 @@ func validateIstio(b *Bootstrap) error {
 	if adsCfg.BackoffBase > 0 && adsCfg.BackoffMax < adsCfg.BackoffBase {
 		return fmt.Errorf("istio.ads: backoff_max (%s) must be >= backoff_base (%s)", adsCfg.BackoffMax.Std(), adsCfg.BackoffBase.Std())
 	}
-	for i, rt := range adsCfg.RequiredTypes {
-		switch strings.ToUpper(rt) {
-		case "LDS", "CDS", "RDS", "EDS", "SDS",
-			"TEAM_MEMBER", "VIRTUAL_KEY", "PROVIDER_POOL", "FALLBACK", "RATE_LIMIT", "QUOTA",
-			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.LISTENER.V3.LISTENER",
-			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.CLUSTER.V3.CLUSTER",
-			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.ROUTE.V3.ROUTECONFIGURATION",
-			"TYPE.GOOGLEAPIS.COM/ENVOY.CONFIG.ENDPOINT.V3.CLUSTERLOADASSIGNMENT",
-			"TYPE.GOOGLEAPIS.COM/ENVOY.EXTENSIONS.TRANSPORT_SOCKETS.TLS.V3.SECRET",
-			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.TEAMMEMBERCONFIG",
-			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.VIRTUALKEYCONFIG",
-			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.PROVIDERPOOL",
-			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.FALLBACKPOLICY",
-			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.RATELIMITPOLICY",
-			"TYPE.GOOGLEAPIS.COM/GOVOY.AIGW.V1.QUOTAPOLICY":
-		default:
-			return fmt.Errorf("istio.ads: required_types[%d]: unsupported type %q", i, rt)
-		}
-	}
 	return nil
 }
 

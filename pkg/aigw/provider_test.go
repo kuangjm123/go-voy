@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go-voy/pkg/config"
+	"go-voy/pkg/cowmap"
 )
 
 func TestModelRoutingAndTargetSelection(t *testing.T) {
@@ -61,9 +62,9 @@ func TestModelRoutingAndTargetSelection(t *testing.T) {
 	}
 
 	snap := &RuntimeSnapshot{
-		ProviderClusters: map[string]ProviderClusterInfo{
+		ProviderClusters: cowmap.FromMap(4, map[string]ProviderClusterInfo{
 			"c1": {Cluster: "c1", Provider: "openai", BaseURL: "https://api.openai.com"},
-		},
+		}),
 	}
 	pool := &ProviderPool{
 		Name:      "pool/openai",

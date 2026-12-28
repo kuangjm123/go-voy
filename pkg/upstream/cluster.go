@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 )
+
+const defaultDNSTimeout = 5 * time.Second
 
 type clusterStats struct {
 	membershipTotal    *stats.Gauge
@@ -35,18 +38,33 @@ type Cluster struct {
 	tlsProvider TLSConfigProvider
 
 	mu    sync.RWMutex
-	hosts []*Host
+	hosts atomic.Pointer[[]*Host]
 
 	scope *stats.Scope
 	stats *clusterStats
 
 	hcMu           sync.Mutex
 	healthCheckers []*healthChecker
+	bgOnce         sync.Once
+	bgStarted      atomic.Bool
 	retireMu       sync.Mutex
 	retireDone     chan struct{}
 	retireWG       sync.WaitGroup
 	active         atomic.Int64
 	closed         atomic.Bool
+}
+
+func (c *Cluster) loadHosts() []*Host {
+	p := c.hosts.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func (c *Cluster) storeHosts(hosts []*Host) {
+	cp := hosts
+	c.hosts.Store(&cp)
 }
 
 // NewCluster builds a cluster from static or dynamic config without an SDS store.
@@ -55,8 +73,17 @@ func NewCluster(cfg config.Cluster, root *stats.Scope) (*Cluster, error) {
 }
 
 // NewClusterWithSecrets builds a cluster with optional SDS secret resolution
-// for upstream TLS/mTLS.
+// for upstream TLS/mTLS and starts its background health check and DNS refresh
+// loops immediately.
 func NewClusterWithSecrets(cfg config.Cluster, root *stats.Scope, secrets *secret.Store) (*Cluster, error) {
+	c, err := newClusterWithSecrets(cfg, root, secrets, true)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func newClusterWithSecrets(cfg config.Cluster, root *stats.Scope, secrets *secret.Store, startBg bool) (*Cluster, error) {
 	scope := root.Scope("cluster." + cfg.Name + ".")
 	c := &Cluster{
 		name:       cfg.Name,
@@ -91,6 +118,7 @@ func NewClusterWithSecrets(cfg config.Cluster, root *stats.Scope, secrets *secre
 	c.tlsProvider = tlsProvider
 	c.poolCfg = poolCfg
 
+	var initialHosts []*Host
 	for _, locality := range cfg.LoadAssignment.Endpoints {
 		for _, ep := range locality.LBEndpoints {
 			addrs, err := resolveEndpoint(ep.Endpoint.Address.SocketAddress)
@@ -100,18 +128,33 @@ func NewClusterWithSecrets(cfg config.Cluster, root *stats.Scope, secrets *secre
 			}
 			for _, addr := range addrs {
 				hostScope := scope.Scope("host." + sanitizeStatName(addr.dialAddr) + ".")
-				c.hosts = append(c.hosts, newHost(addr.dialAddr, addr.originalHost, addr.port, ep.Weight, ep.Metadata, poolCfg, hostScope))
+				initialHosts = append(initialHosts, newHost(addr.dialAddr, addr.originalHost, addr.port, ep.Weight, ep.Metadata, poolCfg, hostScope))
 			}
 		}
 	}
-	if len(c.hosts) == 0 && !strings.EqualFold(cfg.Type, "EDS") {
+	if len(initialHosts) == 0 && !strings.EqualFold(cfg.Type, "EDS") {
 		return nil, fmt.Errorf("cluster %q: no endpoints", cfg.Name)
 	}
-	c.stats.membershipTotal.Set(int64(len(c.hosts)))
+	c.storeHosts(initialHosts)
+	c.stats.membershipTotal.Set(int64(len(initialHosts)))
 	c.updateHealthyGauge()
-	c.startHealthCheckers(c.hosts)
-	c.startDNSRefresh()
+	if startBg {
+		c.StartBackground()
+	}
 	return c, nil
+}
+
+// StartBackground starts active health checking and STRICT_DNS refresh loops
+// once. Safe to call multiple times or after Close().
+func (c *Cluster) StartBackground() {
+	if c == nil || c.closed.Load() {
+		return
+	}
+	c.bgOnce.Do(func() {
+		c.bgStarted.Store(true)
+		c.startHealthCheckers(c.loadHosts())
+		c.startDNSRefresh()
+	})
 }
 
 func (c *Cluster) startDNSRefresh() {
@@ -162,7 +205,9 @@ func resolveEndpoint(addr config.SocketAddress) ([]resolvedEndpoint, error) {
 	host := addr.Address
 	port := strconv.Itoa(int(addr.PortValue))
 	if net.ParseIP(host) == nil {
-		ips, err := net.LookupHost(host)
+		ctx, cancel := context.WithTimeout(context.Background(), defaultDNSTimeout)
+		ips, err := net.DefaultResolver.LookupHost(ctx, host)
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("resolve %s: %w", host, err)
 		}
@@ -261,7 +306,7 @@ func (c *Cluster) SetBlockPrivateIPs(block bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.poolCfg.BlockPrivateIPs = block
-	for _, h := range c.hosts {
+	for _, h := range c.loadHosts() {
 		if h != nil && h.pool != nil {
 			h.pool.setBlockPrivateIPs(block)
 		}
@@ -294,11 +339,9 @@ func (c *Cluster) BeginUse() func() {
 // cluster (including both cluster-level refs and host round-trips).
 func (c *Cluster) ActiveRequests() int64 {
 	total := c.active.Load()
-	c.mu.RLock()
-	for _, h := range c.hosts {
+	for _, h := range c.loadHosts() {
 		total += h.ActiveRequests()
 	}
-	c.mu.RUnlock()
 	return total
 }
 
@@ -365,11 +408,12 @@ func (c *Cluster) UpdateHosts(la config.LoadAssignment) error {
 	}
 
 	c.mu.Lock()
-	used := make([]bool, len(c.hosts))
+	curHosts := c.loadHosts()
+	used := make([]bool, len(curHosts))
 	nextHosts := make([]*Host, 0, len(desired))
 	for _, spec := range desired {
 		var reused *Host
-		for i, old := range c.hosts {
+		for i, old := range curHosts {
 			if used[i] {
 				continue
 			}
@@ -391,19 +435,21 @@ func (c *Cluster) UpdateHosts(la config.LoadAssignment) error {
 		nextHosts = append(nextHosts, newHost(spec.dialAddr, spec.originalHost, spec.port, spec.weight, spec.metadata, c.poolCfg, hostScope))
 	}
 	var removed []*Host
-	for i, old := range c.hosts {
+	for i, old := range curHosts {
 		if !used[i] {
 			removed = append(removed, old)
 		}
 	}
-	c.hosts = nextHosts
+	c.storeHosts(nextHosts)
 	c.cfg.LoadAssignment = la
 	c.mu.Unlock()
 
-	c.stopHealthCheckers()
 	c.stats.membershipTotal.Set(int64(len(nextHosts)))
 	c.updateHealthyGauge()
-	c.startHealthCheckers(nextHosts)
+	if c.bgStarted.Load() {
+		c.stopHealthCheckers()
+		c.startHealthCheckers(nextHosts)
+	}
 
 	if len(removed) > 0 {
 		c.retireMu.Lock()
@@ -462,16 +508,16 @@ func equalStringMap(a, b map[string]string) bool {
 	return true
 }
 
-// PickHost selects a healthy (and non-ejected) host. If all healthy hosts are
-// temporarily ejected by passive outlier detection, falls back to all healthy
-// hosts rather than blackholing traffic. Returns nil only when every endpoint
-// is actively unhealthy.
+// PickHost selects a healthy (and non-ejected) host lock-free via atomic hosts
+// snapshot. If all healthy hosts are temporarily ejected by passive outlier
+// detection, falls back to all healthy hosts rather than blackholing traffic.
+// Returns nil only when every endpoint is actively unhealthy.
 func (c *Cluster) PickHost(lbCtx *LBContext) *Host {
 	now := time.Now()
-	c.mu.RLock()
-	healthy := make([]*Host, 0, len(c.hosts))
+	hosts := c.loadHosts()
+	healthy := make([]*Host, 0, len(hosts))
 	var ejected []*Host
-	for _, h := range c.hosts {
+	for _, h := range hosts {
 		if !h.Healthy() {
 			continue
 		}
@@ -481,7 +527,6 @@ func (c *Cluster) PickHost(lbCtx *LBContext) *Host {
 		}
 		healthy = append(healthy, h)
 	}
-	c.mu.RUnlock()
 	if len(healthy) == 0 {
 		if len(ejected) == 0 {
 			return nil
@@ -492,10 +537,8 @@ func (c *Cluster) PickHost(lbCtx *LBContext) *Host {
 }
 
 func (c *Cluster) updateHealthyGauge() {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
 	healthy := int64(0)
-	for _, h := range c.hosts {
+	for _, h := range c.loadHosts() {
 		if h.Healthy() {
 			healthy++
 		}
@@ -513,15 +556,14 @@ type ClusterSnapshot struct {
 
 // Snapshot returns a copy of the cluster state.
 func (c *Cluster) Snapshot() ClusterSnapshot {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	hosts := c.loadHosts()
 	out := ClusterSnapshot{
 		Name:     c.name,
 		Type:     c.cfg.Type,
 		LBPolicy: c.lb.Name(),
-		Hosts:    make([]HostSnapshot, 0, len(c.hosts)),
+		Hosts:    make([]HostSnapshot, 0, len(hosts)),
 	}
-	for _, h := range c.hosts {
+	for _, h := range hosts {
 		out.Hosts = append(out.Hosts, HostSnapshot{
 			Address:        h.Address,
 			Healthy:        h.Healthy(),
@@ -544,10 +586,7 @@ func (c *Cluster) Close() {
 	c.retireWG.Wait()
 
 	c.stopHealthCheckers()
-	c.mu.RLock()
-	hosts := append([]*Host(nil), c.hosts...)
-	c.mu.RUnlock()
-	for _, h := range hosts {
+	for _, h := range c.loadHosts() {
 		h.close()
 	}
 }

@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/bundle"
 	"go-voy/pkg/config"
+	"go-voy/pkg/cowmap"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/router"
 	"go-voy/pkg/secret"
@@ -21,40 +23,6 @@ func TestListModelsEndpointFilteredByVirtualKey(t *testing.T) {
 	mac := hmac.New(sha256.New, hmacSecret)
 	mac.Write([]byte(rawToken))
 	digest := mac.Sum(nil)
-
-	secStore := secret.NewStore()
-	_ = secStore.Sync("v1", []secret.Entry{{
-		Name:    "sds/vk-hmac-v1",
-		Kind:    secret.KindGeneric,
-		Generic: hmacSecret,
-	}})
-
-	snapStore := aigw.NewSnapshotStore()
-	snapStore.Swap(&aigw.RuntimeSnapshot{
-		Generation: 1,
-		TeamMembers: map[string]*aigw.TeamMember{
-			"tm/team_a/alice": {TeamID: "team_a", MemberID: "alice", Role: aigw.RoleMember, Status: aigw.StatusActive},
-		},
-		VirtualKeys: map[string]*aigw.VirtualKey{
-			"vk_test123": {
-				KeyID:    "vk_test123",
-				TeamID:   "team_a",
-				MemberID: "alice",
-				Status:   aigw.StatusActive,
-				Verifier: aigw.VirtualKeyVerifier{
-					Version:    1,
-					SecretName: "sds/vk-hmac-v1",
-					Digest:     digest,
-				},
-				AllowedModels: []string{"deepseek-chat"},
-				AllowedRoutes: []string{"*"},
-			},
-		},
-		Pools: map[string]*aigw.ProviderPool{
-			"pool/deepseek": {Name: "pool/deepseek"},
-			"pool/openai":   {Name: "pool/openai"},
-		},
-	})
 
 	prov, err := router.NewProvider(&config.RouteConfig{
 		Name: "ai_routes",
@@ -79,15 +47,47 @@ func TestListModelsEndpointFilteredByVirtualKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rtHandle := router.NewProviderHandle(prov)
+
+	bundles := bundle.NewStore()
+	bundles.Publish(&bundle.RuntimeBundle{
+		Generation: 1,
+		Routes:     cowmap.FromMap(4, map[string]*router.Provider{"ai_routes": prov}),
+		AIGW: &aigw.RuntimeSnapshot{
+			Generation: 1,
+			TeamMembers: cowmap.FromMap(4, map[string]*aigw.TeamMember{
+				"tm/team_a/alice": {TeamID: "team_a", MemberID: "alice", Role: aigw.RoleMember, Status: aigw.StatusActive},
+			}),
+			VirtualKeys: cowmap.FromMap(4, map[string]*aigw.VirtualKey{
+				"vk_test123": {
+					KeyID:    "vk_test123",
+					TeamID:   "team_a",
+					MemberID: "alice",
+					Status:   aigw.StatusActive,
+					Verifier: aigw.VirtualKeyVerifier{
+						Version:    1,
+						SecretName: "sds/vk-hmac-v1",
+						Digest:     digest,
+					},
+					AllowedModels: []string{"deepseek-chat"},
+					AllowedRoutes: []string{"*"},
+				},
+			}),
+			Pools: cowmap.FromMap(4, map[string]*aigw.ProviderPool{
+				"pool/deepseek": {Name: "pool/deepseek"},
+				"pool/openai":   {Name: "pool/openai"},
+			}),
+		},
+		Secrets: cowmap.FromMap(4, map[string]*secret.Entry{
+			"sds/vk-hmac-v1": {Name: "sds/vk-hmac-v1", Kind: secret.KindGeneric, Generic: hmacSecret},
+		}),
+	})
 
 	fac := NewFactory(Dependencies{
-		NodeID:      "node-1",
-		RouteHandle: rtHandle,
-		Snapshots:   snapStore,
-		Secrets:     secStore,
-		Metrics:     aigw.NewMetrics(stats.NewRegistry()),
-		RequireAuth: true,
+		NodeID:          "node-1",
+		RouteConfigName: "ai_routes",
+		Bundles:         bundles,
+		Metrics:         aigw.NewMetrics(stats.NewRegistry()),
+		RequireAuth:     true,
 	})
 	flt := fac()
 	defer flt.OnDestroy()

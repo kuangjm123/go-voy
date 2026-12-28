@@ -17,6 +17,7 @@ import (
 	aigwv1 "go-voy/api/aigw/v1"
 	"go-voy/pkg/aigw"
 	"go-voy/pkg/aigw/codec"
+	"go-voy/pkg/bundle"
 	"go-voy/pkg/config"
 	"go-voy/pkg/guardrails"
 	voyhttp "go-voy/pkg/http"
@@ -24,7 +25,6 @@ import (
 	"go-voy/pkg/report"
 	rgruntime "go-voy/pkg/routegroup/runtime"
 	"go-voy/pkg/router"
-	"go-voy/pkg/secret"
 )
 
 // FilterName is the canonical HTTP filter registration name.
@@ -38,9 +38,9 @@ var (
 // Dependencies are the shared runtime components injected into the AI filter.
 type Dependencies struct {
 	NodeID          string
-	RouteHandle     *router.ProviderHandle
-	Snapshots       *aigw.SnapshotStore
-	Secrets         *secret.Store
+	RouteConfigName string
+	StaticRoute     *router.Provider // non-nil only for static inline RouteConfig listeners
+	Bundles         *bundle.Store
 	Selector        *aigw.PoolSelector
 	Cooldown        *aigw.CooldownTracker
 	Policy          policy.Engine
@@ -110,6 +110,29 @@ type filter struct {
 	modelRoute       parsedModelRoute
 }
 
+func (f *filter) currentBundle(ctx *voyhttp.StreamContext) *bundle.RuntimeBundle {
+	if ctx != nil {
+		if b, ok := ctx.ConfigSnapshot.(*bundle.RuntimeBundle); ok && b != nil {
+			return b
+		}
+	}
+	if f.deps.Bundles != nil {
+		b := f.deps.Bundles.Load()
+		if b != nil && ctx != nil {
+			ctx.ConfigSnapshot = b
+		}
+		return b
+	}
+	return nil
+}
+
+func (f *filter) resolveProvider(b *bundle.RuntimeBundle) *router.Provider {
+	if f.deps.RouteConfigName != "" {
+		return b.RouteProvider(f.deps.RouteConfigName)
+	}
+	return f.deps.StaticRoute
+}
+
 func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, endStream bool) voyhttp.FilterHeadersStatus {
 	f.startedAt = time.Now()
 	f.requestUUID = aigw.NewUUIDv4()
@@ -131,7 +154,8 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		parsedModel = parseModelEndpoint(ctx.Request.Method, ctx.Request.Path)
 	}
 
-	provider := f.deps.RouteHandle.Get()
+	b := f.currentBundle(ctx)
+	provider := f.resolveProvider(b)
 	if provider == nil {
 		f.sendAIError(ctx, 503, "route configuration warming", "server_error", "warming", nil)
 		return voyhttp.StopIterationHeaders
@@ -144,6 +168,9 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		f.sendAIError(ctx, 404, "no route match", "invalid_request_error", "no_route", nil)
 		return voyhttp.StopIterationHeaders
 	}
+	// Share the matched route with the downstream router filter so both filters
+	// always agree on the exact same route from the same RuntimeBundle.
+	ctx.Route = route
 	if route.AI == nil {
 		return voyhttp.ContinueHeaders
 	}
@@ -157,18 +184,20 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		id      aigw.RequestIdentity
 		authed  bool
 	)
-	if !f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
-		f.configGen = snap.Generation
-		if parsedModel.kind == modelEndpointOllamaVersion {
-			return
-		}
-		if f.deps.RequireAuth || len(snap.VirtualKeys) > 0 {
-			vk, id, authErr = aigw.AuthenticateVirtualKeyHeaders(snap, f.deps.Secrets, ctx.Request.Headers.Get("Authorization"), ctx.Request.Headers.Get("X-Api-Key"))
-			authed = true
-		}
-	}) {
+	var snap *aigw.RuntimeSnapshot
+	if b != nil {
+		snap = b.AIGW
+	}
+	if snap == nil {
 		f.sendAIError(ctx, 503, "ai gateway snapshot warming", "server_error", "warming", nil)
 		return voyhttp.StopIterationHeaders
+	}
+	f.configGen = snap.Generation
+	if parsedModel.kind != modelEndpointOllamaVersion {
+		if f.deps.RequireAuth || snap.VirtualKeys.Len() > 0 {
+			vk, id, authErr = aigw.AuthenticateVirtualKeyHeaders(snap, b, ctx.Request.Headers.Get("Authorization"), ctx.Request.Headers.Get("X-Api-Key"))
+			authed = true
+		}
 	}
 
 	// /api/version is an unauthenticated Ollama capability probe (like /healthz);
@@ -227,7 +256,8 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		f.activeHeld = true
 	}
 
-	if f.deps.Snapshots == nil || f.deps.Snapshots.Generation() == 0 {
+	b := f.currentBundle(ctx)
+	if b == nil || b.AIGW == nil {
 		f.sendAIError(ctx, 503, "ai gateway snapshot warming", "server_error", "warming", nil)
 		return voyhttp.StopIterationData
 	}
@@ -337,33 +367,26 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		snapGen     uint64
 	)
 
-	// Single microsecond RLock: extract all immutable references for this
-	// request before running any external I/O (RouteGroup Advisor, Redis, LLM).
-	if !f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
-		snapGen = snap.Generation
-		if f.deps.Policy != nil {
-			rlPolicies, missingPol = f.collectRateLimits(snap, aiRoute)
-			if missingPol == "" {
-				qPolicies, missingPol = f.collectQuotas(snap, aiRoute)
-			}
-			if missingPol != "" {
-				return
-			}
+	// Lock-free read from the SAME per-request immutable RuntimeBundle captured
+	// at DecodeHeaders so auth, rate-limits, quotas, RouteGroup, pools, and
+	// fallback policies all come from one coherent Generation.
+	snap := b.AIGW
+	snapGen = snap.Generation
+	if f.deps.Policy != nil {
+		rlPolicies, missingPol = f.collectRateLimits(snap, aiRoute)
+		if missingPol == "" {
+			qPolicies, missingPol = f.collectQuotas(snap, aiRoute)
 		}
-
+	}
+	if missingPol == "" {
 		rgPrepared = f.prepareRouteGroup(snap, meta.Model)
-		if rgPrepared != nil {
-			return
+		if rgPrepared == nil {
+			primaryPool = aigw.ResolveRoutePool(aiRoute, meta.Model)
+			if aiRoute.FallbackPolicy != "" {
+				fb, _ = snap.Fallbacks.Get(aiRoute.FallbackPolicy)
+			}
+			plan, planErr = aigw.BuildAttemptPlan(snap, f.deps.Selector, f.deps.Cooldown, aiRoute, meta.Model, primaryPool, fb)
 		}
-
-		primaryPool = aigw.ResolveRoutePool(aiRoute, meta.Model)
-		if aiRoute.FallbackPolicy != "" {
-			fb = snap.Fallbacks[aiRoute.FallbackPolicy]
-		}
-		plan, planErr = aigw.BuildAttemptPlan(snap, f.deps.Selector, f.deps.Cooldown, aiRoute, meta.Model, primaryPool, fb)
-	}) {
-		f.sendAIError(ctx, 503, "ai gateway snapshot warming", "server_error", "warming", nil)
-		return voyhttp.StopIterationData
 	}
 	f.configGen = snapGen
 
@@ -564,6 +587,36 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		RequestHeadersToRemove: f.route.RequestHeadersToRemove,
 	}
 
+	// Pre-capture only the tiny set of ProviderPools and credential bytes needed
+	// by this request's planned candidates so attemptExecutor never retains a
+	// reference to the full RuntimeBundle across long-lived LLM streams.
+	capturedPools := make(map[string]*aigw.ProviderPool, len(plan))
+	capturedCreds := make(map[string][]byte, len(plan))
+	capturePoolAndCred := func(poolName, credName string) {
+		if poolName != "" {
+			if _, ok := capturedPools[poolName]; !ok {
+				if p, ok := snap.Pools.Get(poolName); ok && p != nil {
+					capturedPools[poolName] = p
+				}
+			}
+		}
+		if credName != "" && b != nil {
+			if _, ok := capturedCreds[credName]; !ok {
+				if raw, _, ok := b.GetGeneric(credName); ok && len(raw) > 0 {
+					capturedCreds[credName] = raw
+				}
+			}
+		}
+	}
+	for _, cand := range plan {
+		capturePoolAndCred(cand.Pool, cand.CredentialSecret)
+	}
+	if rgCtx != nil {
+		for _, src := range rgCtx.Sources {
+			capturePoolAndCred(src.Pool, src.CredentialSecret)
+		}
+	}
+
 	aiCtx := &aigw.RequestContext{
 		Identity:             f.identity,
 		VirtualKey:           f.vk,
@@ -593,8 +646,8 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 			req:            ctx.Request,
 			requestedModel: meta.Model,
 			rewrite:        rewrite,
-			snapshots:      f.deps.Snapshots,
-			secrets:        f.deps.Secrets,
+			pools:          capturedPools,
+			creds:          capturedCreds,
 			cooldown:       f.deps.Cooldown,
 			metrics:        f.deps.Metrics,
 		},
@@ -1052,7 +1105,7 @@ func (f *filter) collectRateLimits(snap *aigw.RuntimeSnapshot, aiRoute *config.A
 			continue
 		}
 		seen[name] = struct{}{}
-		pol, ok := snap.RateLimits[name]
+		pol, ok := snap.RateLimits.Get(name)
 		if !ok || pol == nil {
 			return nil, name
 		}
@@ -1076,7 +1129,7 @@ func (f *filter) collectQuotas(snap *aigw.RuntimeSnapshot, aiRoute *config.AIRou
 			continue
 		}
 		seen[name] = struct{}{}
-		pol, ok := snap.Quotas[name]
+		pol, ok := snap.Quotas.Get(name)
 		if !ok || pol == nil {
 			return nil, name
 		}
@@ -1144,22 +1197,32 @@ func (f *filter) sendAIError(ctx *voyhttp.StreamContext, status int, msg, errTyp
 	}
 }
 
+type staticCredLookup map[string][]byte
+
+func (m staticCredLookup) GetGeneric(name string) ([]byte, uint64, bool) {
+	raw, ok := m[name]
+	if !ok || len(raw) == 0 {
+		return nil, 0, false
+	}
+	return append([]byte(nil), raw...), 0, true
+}
+
 type attemptExecutor struct {
 	req            *voyhttp.Request
 	requestedModel string
 	rewrite        aigw.RouteRewriteConfig
-	snapshots      *aigw.SnapshotStore
-	secrets        *secret.Store
+	pools          map[string]*aigw.ProviderPool
+	creds          staticCredLookup
 	cooldown       *aigw.CooldownTracker
 	metrics        *aigw.Metrics
 }
 
 func (e *attemptExecutor) BuildRequest(cand aigw.AttemptCandidate, attempt int, idempotencyKey string, hostAuthority string) (*nethttp.Request, error) {
-	return aigw.BuildUpstreamAttemptRequest(e.req, e.secrets, cand, e.requestedModel, e.rewrite, attempt, idempotencyKey, hostAuthority)
+	return aigw.BuildUpstreamAttemptRequest(e.req, e.creds, cand, e.requestedModel, e.rewrite, attempt, idempotencyKey, hostAuthority)
 }
 
 func (e *attemptExecutor) ShouldCooldown(cand aigw.AttemptCandidate, statusCode int) (bool, time.Duration, aigw.CooldownScope) {
-	pool, ok := e.snapshots.GetPool(cand.Pool)
+	pool, ok := e.pools[cand.Pool]
 	if !ok || pool == nil || pool.Cooldown == nil {
 		return false, 0, 0
 	}

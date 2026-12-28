@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/bundle"
+	"go-voy/pkg/cowmap"
 	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 )
@@ -53,29 +55,33 @@ func TestMCPGatewayRBACFilteringAndRestToMCP(t *testing.T) {
 	// 3. Configure VirtualKey snapshot & secrets.
 	secStore := secret.NewStore()
 	hmacKey := []byte("mcp-hmac-test-key-32-bytes-long!")
-	_ = secStore.Sync("v1", []secret.Entry{{Name: "sds/vk-hmac", Kind: secret.KindGeneric, Generic: hmacKey}})
+	_ = secStore.Upsert("v1", secret.Entry{Name: "sds/vk-hmac", Kind: secret.KindGeneric, Generic: hmacKey})
 	rawVK := "vk_agent01.secretvalue"
 	mac := hmac.New(sha256.New, hmacKey)
 	_, _ = mac.Write([]byte(rawVK))
 	digest := mac.Sum(nil)
 
-	snaps := aigw.NewSnapshotStore()
-	snaps.Swap(&aigw.RuntimeSnapshot{
+	bundles := bundle.NewStore()
+	bundles.Publish(&bundle.RuntimeBundle{
 		Generation: 1,
-		TeamMembers: map[string]*aigw.TeamMember{
-			"tm/team_eng/alice": {Name: "tm/team_eng/alice", TeamID: "team_eng", MemberID: "alice", Role: aigw.RoleMember, Status: aigw.StatusActive},
+		AIGW: &aigw.RuntimeSnapshot{
+			Generation: 1,
+			TeamMembers: cowmap.FromMap(4, map[string]*aigw.TeamMember{
+				"tm/team_eng/alice": {Name: "tm/team_eng/alice", TeamID: "team_eng", MemberID: "alice", Role: aigw.RoleMember, Status: aigw.StatusActive},
+			}),
+			VirtualKeys: cowmap.FromMap(4, map[string]*aigw.VirtualKey{
+				"vk_agent01": {
+					Name: "vk/vk_agent01", KeyID: "vk_agent01", TeamID: "team_eng", MemberID: "alice",
+					Status: aigw.StatusActive, Verifier: aigw.VirtualKeyVerifier{Version: 1, SecretName: "sds/vk-hmac", Digest: digest},
+				},
+			}),
 		},
-		VirtualKeys: map[string]*aigw.VirtualKey{
-			"vk_agent01": {
-				Name: "vk/vk_agent01", KeyID: "vk_agent01", TeamID: "team_eng", MemberID: "alice",
-				Status: aigw.StatusActive, Verifier: aigw.VirtualKeyVerifier{Version: 1, SecretName: "sds/vk-hmac", Digest: digest},
-			},
-		},
+		Secrets: cowmap.FromMap(4, secStore.SnapshotEntries()),
 	})
 
 	var audited []AuditEvent
 	gw := NewGateway(GatewayConfig{
-		Snapshots:   snaps,
+		Bundles:     bundles,
 		Secrets:     secStore,
 		Registry:    stats.NewRegistry(),
 		RequireAuth: true,

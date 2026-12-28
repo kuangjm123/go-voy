@@ -32,16 +32,27 @@ type filterStats struct {
 	upstreamRqTime  *stats.Histogram
 }
 
-// NewFactory creates a router filter factory for a static route provider.
-// defaultTimeout is used when the matched route does not configure a timeout.
-func NewFactory(cm *upstream.Manager, provider *Provider, scope *stats.Scope, defaultTimeout time.Duration) voyhttp.FilterFactory {
-	return NewDynamicFactory(cm, NewProviderHandle(provider), scope, defaultTimeout)
+// ConfigSnapshotView is an optional per-request immutable config snapshot
+// attached to StreamContext.ConfigSnapshot (implemented by *bundle.RuntimeBundle).
+// Keeping this interface local avoids an import cycle with pkg/bundle.
+type ConfigSnapshotView interface {
+	RouteProvider(name string) *Provider
+	Cluster(name string) *upstream.Cluster
 }
 
-// NewDynamicFactory creates a router filter factory backed by an atomically
-// swappable ProviderHandle. Each request captures one snapshot at DecodeHeaders
-// and keeps it for the lifetime of the request.
-func NewDynamicFactory(cm *upstream.Manager, handle *ProviderHandle, scope *stats.Scope, defaultTimeout time.Duration) voyhttp.FilterFactory {
+// NewFactory creates a router filter factory for a static inline route provider.
+func NewFactory(cm *upstream.Manager, provider *Provider, scope *stats.Scope, defaultTimeout time.Duration) voyhttp.FilterFactory {
+	return newFactory(cm, provider, "", scope, defaultTimeout)
+}
+
+// NewBundleFactory creates a router filter factory that reads routes and
+// upstream clusters purely from the per-request immutable ConfigSnapshotView
+// attached to StreamContext.
+func NewBundleFactory(routeConfigName string, scope *stats.Scope, defaultTimeout time.Duration) voyhttp.FilterFactory {
+	return newFactory(nil, nil, routeConfigName, scope, defaultTimeout)
+}
+
+func newFactory(cm *upstream.Manager, staticProvider *Provider, routeConfigName string, scope *stats.Scope, defaultTimeout time.Duration) voyhttp.FilterFactory {
 	if defaultTimeout <= 0 {
 		defaultTimeout = 15 * time.Second
 	}
@@ -52,20 +63,51 @@ func NewDynamicFactory(cm *upstream.Manager, handle *ProviderHandle, scope *stat
 		upstreamRqTime:  scope.Histogram("upstream_rq_time"),
 	}
 	return func() voyhttp.StreamFilter {
-		return &filter{cm: cm, handle: handle, defaultTimeout: defaultTimeout, stats: st}
+		return &filter{
+			cm:              cm,
+			staticProvider:  staticProvider,
+			routeConfigName: routeConfigName,
+			defaultTimeout:  defaultTimeout,
+			stats:           st,
+		}
 	}
 }
 
 type filter struct {
 	voyhttp.PassThroughFilter
 
-	cm             *upstream.Manager
-	handle         *ProviderHandle
-	defaultTimeout time.Duration
-	stats          *filterStats
+	cm              *upstream.Manager
+	staticProvider  *Provider
+	routeConfigName string
+	defaultTimeout  time.Duration
+	stats           *filterStats
 
 	route     *Route
 	forwarded bool
+}
+
+func (f *filter) resolveProvider(ctx *voyhttp.StreamContext) *Provider {
+	if f.routeConfigName != "" {
+		if ctx != nil {
+			if snap, ok := ctx.ConfigSnapshot.(ConfigSnapshotView); ok && snap != nil {
+				return snap.RouteProvider(f.routeConfigName)
+			}
+		}
+		return nil
+	}
+	return f.staticProvider
+}
+
+func (f *filter) resolveCluster(ctx *voyhttp.StreamContext, name string) *upstream.Cluster {
+	if ctx != nil {
+		if snap, ok := ctx.ConfigSnapshot.(ConfigSnapshotView); ok && snap != nil {
+			return snap.Cluster(name)
+		}
+	}
+	if f.cm == nil {
+		return nil
+	}
+	return f.cm.Get(name)
 }
 
 // DecodeHeaders matches a route and starts forwarding for header-only
@@ -74,15 +116,20 @@ func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 	if f.forwarded {
 		return voyhttp.StopIterationHeaders
 	}
-	provider := f.handle.Get()
-	if provider == nil {
-		f.localReply(ctx, 503, "route configuration warming")
-		return voyhttp.StopIterationHeaders
-	}
-	f.route = provider.Match(ctx.Request)
-	if f.route == nil {
-		f.localReply(ctx, 404, "no route match")
-		return voyhttp.StopIterationHeaders
+	if preMatched, ok := ctx.Route.(*Route); ok && preMatched != nil {
+		f.route = preMatched
+	} else {
+		provider := f.resolveProvider(ctx)
+		if provider == nil {
+			f.localReply(ctx, 503, "route configuration warming")
+			return voyhttp.StopIterationHeaders
+		}
+		f.route = provider.Match(ctx.Request)
+		if f.route == nil {
+			f.localReply(ctx, 404, "no route match")
+			return voyhttp.StopIterationHeaders
+		}
+		ctx.Route = f.route
 	}
 	ctx.RouteMeta = &voyhttp.RouteMeta{
 		RouteName:   f.route.Name,
@@ -136,7 +183,10 @@ func (f *filter) forward(ctx *voyhttp.StreamContext) {
 		}
 	}
 
-	cluster := f.cm.Get(f.route.Cluster)
+	cluster := f.resolveCluster(ctx, f.route.Cluster)
+	// Decision phase complete; drop per-request config bundle reference before
+	// entering potentially long-lived upstream I/O.
+	ctx.ReleaseConfigSnapshot()
 	if cluster == nil {
 		f.localReply(ctx, 503, "no cluster "+f.route.Cluster)
 		return
@@ -305,6 +355,15 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 	start := time.Now()
 	f.stats.upstreamRqTotal.Inc()
 
+	// Pre-resolve every planned cluster from the request's immutable config
+	// snapshot, then release the snapshot reference BEFORE entering upstream
+	// HTTP/SSE I/O so long-lived streams never pin historical bundle maps.
+	planClusters := make([]*upstream.Cluster, len(aiCtx.Plan))
+	for i, cand := range aiCtx.Plan {
+		planClusters[i] = f.resolveCluster(ctx, cand.Cluster)
+	}
+	ctx.ReleaseConfigSnapshot()
+
 	for i, cand := range aiCtx.Plan {
 		if baseCtx.Err() != nil {
 			lastErr = baseCtx.Err()
@@ -316,7 +375,7 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 			f.stats.upstreamRqRetry.Inc()
 		}
 
-		cluster := f.cm.Get(cand.Cluster)
+		cluster := planClusters[i]
 		if cluster == nil {
 			lastErr = fmt.Errorf("no cluster %s", cand.Cluster)
 			aiCtx.Attempts = append(aiCtx.Attempts, aigw.AttemptRecord{

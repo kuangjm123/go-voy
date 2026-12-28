@@ -13,7 +13,6 @@ import (
 
 	"go-voy/pkg/aigw/codec"
 	voyhttp "go-voy/pkg/http"
-	"go-voy/pkg/secret"
 )
 
 const (
@@ -85,7 +84,7 @@ type RouteRewriteConfig struct {
 // AI attempt from the immutable downstream voyhttp.Request snapshot.
 func BuildUpstreamAttemptRequest(
 	req *voyhttp.Request,
-	secrets *secret.Store,
+	secrets SecretLookup,
 	candidate AttemptCandidate,
 	requestedModel string,
 	rewrite RouteRewriteConfig,
@@ -132,7 +131,11 @@ func BuildUpstreamAttemptRequest(
 		return nil, fmt.Errorf("invalid candidate base_url %q", candidate.BaseURL)
 	}
 
-	credBytes, _, ok := secrets.GetGeneric(candidate.CredentialSecret)
+	var credBytes []byte
+	var ok bool
+	if secrets != nil {
+		credBytes, _, ok = secrets.GetGeneric(candidate.CredentialSecret)
+	}
 	if !ok || len(credBytes) == 0 {
 		return nil, fmt.Errorf("credential secret %q unavailable", candidate.CredentialSecret)
 	}

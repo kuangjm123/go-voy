@@ -103,73 +103,23 @@ func NewStore() *Store {
 	}
 }
 
-// Sync atomically replaces the store contents with entries (SotW full set).
-// Entries with identical content keep their existing generation; new or changed
-// entries receive a monotonically increasing generation.
-func (s *Store) Sync(version string, entries []Entry) error {
-	seen := make(map[string]struct{}, len(entries))
-	for i := range entries {
-		e := &entries[i]
-		if e.Name == "" {
-			return fmt.Errorf("secret[%d]: name is required", i)
-		}
-		if _, dup := seen[e.Name]; dup {
-			return fmt.Errorf("secret: duplicate name %q", e.Name)
-		}
-		seen[e.Name] = struct{}{}
-		switch e.Kind {
-		case KindGeneric:
-			if len(e.Generic) == 0 {
-				return fmt.Errorf("secret %q: generic secret is empty", e.Name)
-			}
-			if e.digest == ([32]byte{}) {
-				e.digest = ComputeDigest(e.Kind, e.Generic)
-			}
-		case KindTLSCertificate:
-			if len(e.Cert.Certificate) == 0 || e.Cert.PrivateKey == nil {
-				return fmt.Errorf("secret %q: tls_certificate is incomplete", e.Name)
-			}
-		case KindValidationContext:
-			if e.RootCAs == nil {
-				return fmt.Errorf("secret %q: validation_context root CAs missing", e.Name)
-			}
-		default:
-			return fmt.Errorf("secret %q: unsupported kind %v", e.Name, e.Kind)
-		}
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	next := make(map[string]*Entry, len(entries))
-	for i := range entries {
-		e := entries[i]
-		if e.Kind == KindGeneric {
-			e.Generic = append([]byte(nil), e.Generic...)
-		}
-		e.Version = version
-		if old, ok := s.entries[e.Name]; ok && old.Kind == e.Kind && old.digest == e.digest && e.digest != ([32]byte{}) {
-			e.Generation = old.Generation
-		} else {
-			e.Generation = s.nextGen.Add(1)
-		}
-		cp := e
-		next[e.Name] = &cp
-	}
-	s.entries = next
-	return nil
-}
-
 // Upsert inserts or updates a single secret entry in O(1). Unchanged content
 // keeps its existing generation; new or modified entries bump generation.
 func (s *Store) Upsert(version string, e Entry) error {
+	_, err := s.UpsertAndGet(version, e)
+	return err
+}
+
+// UpsertAndGet inserts or updates a single secret entry in O(1) and returns
+// the stored immutable *Entry pointer for inclusion in atomic RuntimeBundles.
+func (s *Store) UpsertAndGet(version string, e Entry) (*Entry, error) {
 	if e.Name == "" {
-		return fmt.Errorf("secret: name is required")
+		return nil, fmt.Errorf("secret: name is required")
 	}
 	switch e.Kind {
 	case KindGeneric:
 		if len(e.Generic) == 0 {
-			return fmt.Errorf("secret %q: generic secret is empty", e.Name)
+			return nil, fmt.Errorf("secret %q: generic secret is empty", e.Name)
 		}
 		if e.digest == ([32]byte{}) {
 			e.digest = ComputeDigest(e.Kind, e.Generic)
@@ -177,14 +127,14 @@ func (s *Store) Upsert(version string, e Entry) error {
 		e.Generic = append([]byte(nil), e.Generic...)
 	case KindTLSCertificate:
 		if len(e.Cert.Certificate) == 0 || e.Cert.PrivateKey == nil {
-			return fmt.Errorf("secret %q: tls_certificate is incomplete", e.Name)
+			return nil, fmt.Errorf("secret %q: tls_certificate is incomplete", e.Name)
 		}
 	case KindValidationContext:
 		if e.RootCAs == nil {
-			return fmt.Errorf("secret %q: validation_context root CAs missing", e.Name)
+			return nil, fmt.Errorf("secret %q: validation_context root CAs missing", e.Name)
 		}
 	default:
-		return fmt.Errorf("secret %q: unsupported kind %v", e.Name, e.Kind)
+		return nil, fmt.Errorf("secret %q: unsupported kind %v", e.Name, e.Kind)
 	}
 
 	e.Version = version
@@ -195,9 +145,25 @@ func (s *Store) Upsert(version string, e Entry) error {
 		e.Generation = s.nextGen.Add(1)
 	}
 	cp := e
-	s.entries[e.Name] = &cp
+	ptr := &cp
+	s.entries[e.Name] = ptr
 	s.mu.Unlock()
-	return nil
+	return ptr, nil
+}
+
+// SnapshotEntries returns a shallow copy of the immutable *Entry map (used to
+// seed initial RuntimeBundles).
+func (s *Store) SnapshotEntries() map[string]*Entry {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	out := make(map[string]*Entry, len(s.entries))
+	for k, v := range s.entries {
+		out[k] = v
+	}
+	s.mu.RUnlock()
+	return out
 }
 
 // Delete removes a single secret entry by name in O(1).

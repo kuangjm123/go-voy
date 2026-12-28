@@ -208,12 +208,18 @@ func (h *HCM) handleRequest(req *voyhttp.Request) bool {
 		streamCancel()
 	}()
 
-	ctx := &voyhttp.StreamContext{
-		Context:    streamCtx,
-		Request:    req,
-		StreamInfo: si,
-		Metadata:   make(voyhttp.Metadata),
+	var cfgSnap any
+	if h.cfg.SnapshotLoader != nil {
+		cfgSnap = h.cfg.SnapshotLoader()
 	}
+	ctx := &voyhttp.StreamContext{
+		Context:        streamCtx,
+		Request:        req,
+		StreamInfo:     si,
+		ConfigSnapshot: cfgSnap,
+		Metadata:       make(voyhttp.Metadata),
+	}
+	defer ctx.ReleaseConfigSnapshot()
 
 	voyhttp.RunDecode(ctx, filters)
 	if ctx.Response != nil && ctx.Response.BodyStream != nil {

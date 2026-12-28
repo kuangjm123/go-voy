@@ -1,8 +1,8 @@
-// Package store implements go-voy's incremental RWMutex-backed Delta xDS
+// Package store implements go-voy's incremental atomic.Pointer-backed Delta xDS
 // applier. Every DeltaDiscoveryResponse frame is pre-decoded and validated
-// lock-free, then applied atomically under a single WLock in two phases
-// (Updates bottom-up, then Removals top-down) with O(1) map writes, local
-// per-RouteConfig route recompilation, and graceful Cluster/Listener retiring.
+// lock-free, prepared under a control-plane-only applyMu (never contended by
+// data-plane request reads or Admin Status reads), and published atomically as
+// a single coherent *bundle.RuntimeBundle backed by sharded COWMaps.
 package store
 
 import (
@@ -10,10 +10,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	aigwv1 "go-voy/api/aigw/v1"
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/bundle"
 	"go-voy/pkg/config"
+	"go-voy/pkg/cowmap"
 	"go-voy/pkg/routegroup"
 	"go-voy/pkg/router"
 	"go-voy/pkg/secret"
@@ -24,12 +27,11 @@ import (
 
 // Options wires the runtime managers into the Delta xDS Store.
 type Options struct {
-	Clusters     *upstream.Manager
-	RouteHandles map[string]*router.ProviderHandle
-	Secrets      *secret.Store
-	AIGW         *aigw.SnapshotStore
-	Security     *aigw.SecurityPolicy
-	OnListeners  func([]config.Listener) error
+	Clusters    *upstream.Manager
+	Secrets     *secret.Store
+	Bundles     *bundle.Store
+	Security    *aigw.SecurityPolicy
+	OnListeners func([]config.Listener) error
 }
 
 // Status is the admin-facing view of Store state.
@@ -44,17 +46,18 @@ type Status struct {
 	LastDiagnostics  []xds.Diagnostic       `json:"last_diagnostics,omitempty"`
 }
 
-// Store implements ads.DeltaApplier with O(1) incremental updates.
+// Store implements ads.DeltaApplier with sharded-COW atomic.Pointer publishing.
 type Store struct {
 	clusters    *upstream.Manager
 	secrets     *secret.Store
-	aigwStore   *aigw.SnapshotStore
+	bundles     *bundle.Store
 	security    *aigw.SecurityPolicy
 	onListeners func([]config.Listener) error
 
-	mu               sync.RWMutex
+	// applyMu serializes control-plane ApplyDelta frames only. Neither the
+	// data-plane hot path nor Admin Status() ever acquires applyMu.
+	applyMu          sync.Mutex
 	activeGeneration uint64
-	routeHandles     map[string]*router.ProviderHandle
 	clusterConfigs   map[string]config.Cluster
 	endpoints        map[string]config.LoadAssignment
 	routes           map[string]*storedRoute
@@ -63,21 +66,48 @@ type Store struct {
 	routeGroups      map[string]*routegroup.Group
 	vkKeyIDByResKey  map[string]string
 	lastDiagnostics  []xds.Diagnostic
+
+	// statusPtr holds an immutable admin Status snapshot published lock-free
+	// alongside every RuntimeBundle update.
+	statusPtr atomic.Pointer[Status]
 }
 
-// New creates a Delta xDS Store.
+// New creates a Delta xDS Store and seeds its atomic BundleStore with any
+// pre-existing static Clusters and Secrets.
 func New(opts Options) *Store {
-	handles := make(map[string]*router.ProviderHandle, len(opts.RouteHandles))
-	for k, v := range opts.RouteHandles {
-		handles[k] = v
+	bs := opts.Bundles
+	if bs == nil {
+		bs = bundle.NewStore()
 	}
-	return &Store{
+
+	prev := bs.Load()
+	if prev == nil {
+		prev = bundle.NewEmpty()
+	}
+	var seedClusters map[string]*upstream.Cluster
+	if opts.Clusters != nil {
+		seedClusters = opts.Clusters.SnapshotClusters()
+	}
+	var seedSecrets map[string]*secret.Entry
+	if opts.Secrets != nil {
+		seedSecrets = opts.Secrets.SnapshotEntries()
+	}
+	if len(seedClusters) > 0 || len(seedSecrets) > 0 {
+		bs.Publish(&bundle.RuntimeBundle{
+			Generation: prev.Generation,
+			Routes:     prev.Routes,
+			AIGW:       prev.AIGW,
+			Clusters:   prev.Clusters.Apply(seedClusters, nil),
+			Secrets:    prev.Secrets.Apply(seedSecrets, nil),
+		})
+	}
+
+	s := &Store{
 		clusters:        opts.Clusters,
 		secrets:         opts.Secrets,
-		aigwStore:       opts.AIGW,
+		bundles:         bs,
 		security:        opts.Security,
 		onListeners:     opts.OnListeners,
-		routeHandles:    handles,
 		clusterConfigs:  make(map[string]config.Cluster),
 		endpoints:       make(map[string]config.LoadAssignment),
 		routes:          make(map[string]*storedRoute),
@@ -86,23 +116,13 @@ func New(opts Options) *Store {
 		routeGroups:     make(map[string]*routegroup.Group),
 		vkKeyIDByResKey: make(map[string]string),
 	}
+	s.statusPtr.Store(&Status{})
+	return s
 }
 
-// EnsureRouteHandle returns an existing ProviderHandle for routeName or creates
-// and registers one thread-safely so dynamic listeners can bind to routes.
-func (s *Store) EnsureRouteHandle(routeName string) *router.ProviderHandle {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ensureRouteHandleLocked(routeName)
-}
-
-func (s *Store) ensureRouteHandleLocked(routeName string) *router.ProviderHandle {
-	if h, ok := s.routeHandles[routeName]; ok {
-		return h
-	}
-	h := router.NewProviderHandle(nil)
-	s.routeHandles[routeName] = h
-	return h
+// Bundles returns the atomic BundleStore updated by this Delta xDS Store.
+func (s *Store) Bundles() *bundle.Store {
+	return s.bundles
 }
 
 type decodedFrame struct {
@@ -122,12 +142,14 @@ type decodedFrame struct {
 
 // ApplyDelta implements ads.DeltaApplier.
 // Invalid resources are isolated and reported in diagnostics without blocking
-// valid resources in the same frame.
+// valid resources in the same frame. Valid updates and removals are prepared
+// off the hot path and published atomically via a single atomic.Pointer swap
+// on BundleStore.
 func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, removed []string) []xds.Diagnostic {
 	var diags []xds.Diagnostic
 	var frame decodedFrame
 
-	// 1. Lock-free pre-decode & validation (minimizes WLock hold time).
+	// 1. Lock-free pre-decode & single-resource validation.
 	for _, dr := range updates {
 		if dr.Resource == nil || dr.Resource.Kind == nil {
 			diags = append(diags, xds.Diagnostic{Key: dr.Name, Error: "empty resource oneof kind"})
@@ -235,54 +257,93 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 		}
 	}
 
-	// 2. Acquire WLock: Phase A (Updates bottom-up) -> Phase B (Removals top-down).
+	// 2. Serialize control-plane state transitions (never blocks hot-path reads
+	// or Admin Status() reads).
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
 	var (
-		dirtyRCs         = make(map[string]struct{})
-		listenersDirty   bool
-		orderedListeners []config.Listener
-		clustersToRetire []string
-		secretsToDelete  []string
-		aigwOps          []func(tx *aigw.StoreTx)
+		dirtyRCs             = make(map[string]struct{})
+		listenersDirty       bool
+		orderedListeners     []config.Listener
+		secretUpserts        map[string]*secret.Entry
+		secretDeletes        []string
+		secretsToDelete      []string
+		clusterUpserts       map[string]*upstream.Cluster
+		clusterDeletes       []string
+		clusterNamesToRemove []string
+		preparedClusters     []*upstream.Cluster
+		clustersToRetire     []*upstream.Cluster
+		routeUpserts         map[string]*router.Provider
+		aigwOps              []func(tx *aigw.StoreTx)
 	)
 
-	s.mu.Lock()
+	// --- Phase A: Prepare Updates (bottom-up) ---
 
-	// --- Phase A: Updates (bottom-up) ---
 	// A1. Secrets first so TLS listeners/clusters/pools see them immediately.
 	for _, item := range frame.secrets {
 		if s.secrets == nil {
 			diags = append(diags, xds.Diagnostic{Key: item.key, Error: "secret store is not configured"})
 			continue
 		}
-		if err := s.secrets.Upsert(item.ver, item.entry); err != nil {
+		ptr, err := s.secrets.UpsertAndGet(item.ver, item.entry)
+		if err != nil {
 			diags = append(diags, xds.Diagnostic{Key: item.key, Error: err.Error()})
 			continue
 		}
-		// If any listener references this secret, re-trigger OnListeners so
-		// listeners that waited on a secret reload cleanly.
+		if secretUpserts == nil {
+			secretUpserts = make(map[string]*secret.Entry, len(frame.secrets))
+		}
+		secretUpserts[ptr.Name] = ptr
 		if len(s.listeners) > 0 {
 			listenersDirty = true
 		}
 	}
 
-	// A2. Clusters (UpsertDynamic preserves unchanged connection pools).
+	// A2a. Record Endpoints first so same-frame EDS Cluster + Endpoint updates
+	// only call UpdateHosts once with the latest LoadAssignment.
+	updatedEndpoints := make(map[string]struct {
+		key string
+		la  config.LoadAssignment
+	}, len(frame.endpoints))
+	for _, item := range frame.endpoints {
+		s.endpoints[item.la.ClusterName] = item.la
+		updatedEndpoints[item.la.ClusterName] = struct {
+			key string
+			la  config.LoadAssignment
+		}{key: item.key, la: item.la}
+	}
+
+	// A2b. Prepare dynamic Clusters (reusing unchanged connection pools).
+	updatedClusterNames := make(map[string]struct{}, len(frame.clusters))
 	for _, item := range frame.clusters {
+		var cl *upstream.Cluster
 		if s.clusters != nil {
-			if err := s.clusters.UpsertDynamic(item.cfg); err != nil {
+			nc, reused, err := s.clusters.PrepareDynamic(item.cfg)
+			if err != nil {
 				diags = append(diags, xds.Diagnostic{Key: item.key, Error: err.Error()})
 				continue
 			}
+			cl = nc
+			if !reused {
+				preparedClusters = append(preparedClusters, nc)
+			}
+			if clusterUpserts == nil {
+				clusterUpserts = make(map[string]*upstream.Cluster, len(frame.clusters))
+			}
+			clusterUpserts[item.cfg.Name] = nc
 		}
 		s.clusterConfigs[item.cfg.Name] = item.cfg
-		if strings.EqualFold(item.cfg.Type, "EDS") {
-			if la, ok := s.endpoints[item.cfg.EDSServiceName]; ok && s.clusters != nil {
-				if cl := s.clusters.Get(item.cfg.Name); cl != nil {
-					if err := cl.UpdateHosts(la); err != nil {
-						diags = append(diags, xds.Diagnostic{Key: item.key, Error: err.Error()})
-					}
+		updatedClusterNames[item.cfg.Name] = struct{}{}
+
+		if strings.EqualFold(item.cfg.Type, "EDS") && cl != nil {
+			if la, ok := s.endpoints[item.cfg.EDSServiceName]; ok {
+				if err := cl.UpdateHosts(la); err != nil {
+					diags = append(diags, xds.Diagnostic{Key: item.key, Error: err.Error()})
 				}
 			}
 		}
+
 		if item.cfg.Provider != nil {
 			info := aigw.ProviderClusterInfo{
 				Cluster:           item.cfg.Name,
@@ -299,23 +360,28 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 		}
 	}
 
-	// A3. Endpoints (EDS).
-	for _, item := range frame.endpoints {
-		s.endpoints[item.la.ClusterName] = item.la
-		if s.clusters != nil {
-			for name, cfg := range s.clusterConfigs {
-				if strings.EqualFold(cfg.Type, "EDS") && cfg.EDSServiceName == item.la.ClusterName {
-					if cl := s.clusters.Get(name); cl != nil {
-						if err := cl.UpdateHosts(item.la); err != nil {
-							diags = append(diags, xds.Diagnostic{Key: item.key, Error: err.Error()})
-						}
-					}
+	// A3. Apply EDS updates to existing EDS clusters not already updated in A2b.
+	if s.clusters != nil && len(updatedEndpoints) > 0 {
+		for name, cfg := range s.clusterConfigs {
+			if _, alreadyUpdated := updatedClusterNames[name]; alreadyUpdated {
+				continue
+			}
+			if !strings.EqualFold(cfg.Type, "EDS") {
+				continue
+			}
+			epItem, ok := updatedEndpoints[cfg.EDSServiceName]
+			if !ok {
+				continue
+			}
+			if cl := s.clusters.Get(name); cl != nil {
+				if err := cl.UpdateHosts(epItem.la); err != nil {
+					diags = append(diags, xds.Diagnostic{Key: epItem.key, Error: err.Error()})
 				}
 			}
 		}
 	}
 
-	// A4. AI Gateway domain resources (O(1) into aigwStore.ApplyBatch).
+	// A4. AI Gateway domain resources.
 	for _, item := range frame.teamMembers {
 		tm := item.tm
 		aigwOps = append(aigwOps, func(tx *aigw.StoreTx) { tx.UpsertTeamMember(tm.Name, tm) })
@@ -337,7 +403,6 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 		aigwOps = append(aigwOps, func(tx *aigw.StoreTx) { tx.UpsertFallback(fb.Name, fb) })
 	}
 	if len(frame.routeGroups) > 0 {
-		// Validate DAG across candidate route groups before committing.
 		byID := make(map[string]*routegroup.Group, len(s.routeGroups)+len(frame.routeGroups))
 		for _, g := range s.routeGroups {
 			byID[g.ID] = g
@@ -383,9 +448,6 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 
 	// A6. Listeners.
 	for _, item := range frame.listeners {
-		if item.rcName != "" {
-			s.ensureRouteHandleLocked(item.rcName)
-		}
 		s.listeners[item.l.Name] = item.l
 		listenersDirty = true
 	}
@@ -439,24 +501,17 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 		case strings.HasPrefix(key, "cluster/"):
 			clName := strings.TrimPrefix(key, "cluster/")
 			delete(s.clusterConfigs, clName)
-			clustersToRetire = append(clustersToRetire, clName)
+			clusterDeletes = append(clusterDeletes, clName)
+			clusterNamesToRemove = append(clusterNamesToRemove, clName)
 			aigwOps = append(aigwOps, func(tx *aigw.StoreTx) { tx.DeleteProviderCluster(clName) })
 		case strings.HasPrefix(key, "secret/"):
 			secName := strings.TrimPrefix(key, "secret/")
+			secretDeletes = append(secretDeletes, secName)
 			secretsToDelete = append(secretsToDelete, secName)
 		}
 	}
 
-	// --- Commit O(1) AI Store updates BEFORE swapping route handles ---
-	if s.aigwStore != nil && len(aigwOps) > 0 {
-		s.aigwStore.ApplyBatch(func(tx *aigw.StoreTx) {
-			for _, op := range aigwOps {
-				op(tx)
-			}
-		})
-	}
-
-	// --- Locally recompile ONLY dirty RouteConfigs (zero fan-out to untouched listeners) ---
+	// --- Compile ONLY dirty RouteConfigs before atomic publish ---
 	for rcName := range dirtyRCs {
 		rc := buildRouteConfigFromBucket(rcName, s.routesByRC[rcName])
 		provider, err := router.NewProvider(rc)
@@ -464,10 +519,54 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 			diags = append(diags, xds.Diagnostic{Key: "route_config/" + rcName, Error: err.Error()})
 			continue
 		}
-		handle := s.ensureRouteHandleLocked(rcName)
-		handle.Swap(provider)
+		if routeUpserts == nil {
+			routeUpserts = make(map[string]*router.Provider, len(dirtyRCs))
+		}
+		routeUpserts[rcName] = provider
 	}
 
+	// --- Commit prepared clusters into Manager (old clusters retired post-publish) ---
+	committedClusters := make([]*upstream.Cluster, 0, len(preparedClusters))
+	if s.clusters != nil {
+		for _, nc := range preparedClusters {
+			old, err := s.clusters.CommitDynamic(nc)
+			if err != nil {
+				nc.Close()
+				delete(clusterUpserts, nc.Name())
+				diags = append(diags, xds.Diagnostic{Key: xds.ClusterKey(nc.Name()), Error: err.Error()})
+				continue
+			}
+			committedClusters = append(committedClusters, nc)
+			if old != nil {
+				clustersToRetire = append(clustersToRetire, old)
+			}
+		}
+	}
+
+	// --- Stage 2: Build & ATOMICALLY publish unified RuntimeBundle ---
+	s.activeGeneration++
+	prevBundle := s.bundles.Load()
+	if prevBundle == nil {
+		prevBundle = bundle.NewEmpty()
+	}
+	nextAIGW := prevBundle.AIGW
+	if len(aigwOps) > 0 {
+		var tx aigw.StoreTx
+		for _, op := range aigwOps {
+			op(&tx)
+		}
+		nextAIGW = tx.ApplyTo(prevBundle.AIGW, s.activeGeneration)
+	}
+	nextBundle := &bundle.RuntimeBundle{
+		Generation: s.activeGeneration,
+		Routes:     applyCOW(prevBundle.Routes, routeUpserts, nil, 8),
+		AIGW:       nextAIGW,
+		Clusters:   applyCOW(prevBundle.Clusters, clusterUpserts, clusterDeletes, 16),
+		Secrets:    applyCOW(prevBundle.Secrets, secretUpserts, secretDeletes, 16),
+	}
+	s.bundles.Publish(nextBundle)
+
+	// --- Prepare ordered listeners against the newly published secret set ---
 	if listenersDirty && s.onListeners != nil {
 		names := make([]string, 0, len(s.listeners))
 		for name := range s.listeners {
@@ -477,7 +576,7 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 		orderedListeners = make([]config.Listener, 0, len(names))
 		for _, name := range names {
 			l := s.listeners[name]
-			if s.listenerSecretsReadyLocked(l) {
+			if s.listenerSecretsReady(nextBundle, l) {
 				orderedListeners = append(orderedListeners, l)
 			} else {
 				diags = append(diags, xds.Diagnostic{
@@ -488,23 +587,27 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 		}
 	}
 
-	s.activeGeneration++
 	if len(diags) > 0 {
 		s.lastDiagnostics = append([]xds.Diagnostic(nil), diags...)
 	} else {
 		s.lastDiagnostics = nil
 	}
-	onListeners := s.onListeners
-	s.mu.Unlock()
+	s.publishStatus(nextBundle)
 
-	// --- Post-swap lifecycle actions (retire old clusters / update listeners / delete old secrets) ---
-	if listenersDirty && onListeners != nil {
-		if err := onListeners(orderedListeners); err != nil {
+	// --- Stage 3: Post-publish lifecycle actions ---
+	for _, nc := range committedClusters {
+		nc.StartBackground()
+	}
+	if listenersDirty && s.onListeners != nil {
+		if err := s.onListeners(orderedListeners); err != nil {
 			diags = append(diags, xds.Diagnostic{Key: "listeners", Error: err.Error()})
 		}
 	}
 	if s.clusters != nil {
-		for _, name := range clustersToRetire {
+		for _, old := range clustersToRetire {
+			s.clusters.Retire(old)
+		}
+		for _, name := range clusterNamesToRemove {
 			s.clusters.Remove(name)
 		}
 	}
@@ -517,18 +620,31 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 	return diags
 }
 
-func (s *Store) listenerSecretsReadyLocked(l config.Listener) bool {
+func applyCOW[V any](cur *cowmap.Map[V], upserts map[string]V, deletes []string, buckets int) *cowmap.Map[V] {
+	if cur == nil {
+		cur = cowmap.New[V](buckets)
+	}
+	return cur.Apply(upserts, deletes)
+}
+
+func (s *Store) listenerSecretsReady(b *bundle.RuntimeBundle, l config.Listener) bool {
 	if s.secrets == nil {
 		return true
+	}
+	hasSecret := func(name string, kind secret.Kind) bool {
+		if b != nil && b.Secrets != nil {
+			return b.HasSecret(name, kind)
+		}
+		return s.secrets.Has(name, kind)
 	}
 	checkTLS := func(t *config.DownstreamTLSConfig) bool {
 		if t == nil {
 			return true
 		}
-		if t.ServerCertificateSecret != "" && !s.secrets.Has(t.ServerCertificateSecret, secret.KindTLSCertificate) {
+		if t.ServerCertificateSecret != "" && !hasSecret(t.ServerCertificateSecret, secret.KindTLSCertificate) {
 			return false
 		}
-		if t.ValidationContextSecret != "" && !s.secrets.Has(t.ValidationContextSecret, secret.KindValidationContext) {
+		if t.ValidationContextSecret != "" && !hasSecret(t.ValidationContextSecret, secret.KindValidationContext) {
 			return false
 		}
 		return true
@@ -542,6 +658,36 @@ func (s *Store) listenerSecretsReadyLocked(l config.Listener) bool {
 		}
 	}
 	return true
+}
+
+func (s *Store) publishStatus(b *bundle.RuntimeBundle) {
+	out := &Status{
+		ActiveGeneration: s.activeGeneration,
+		RouteCount:       len(s.routes),
+		LastDiagnostics:  append([]xds.Diagnostic(nil), s.lastDiagnostics...),
+	}
+	for name := range s.clusterConfigs {
+		out.Clusters = append(out.Clusters, name)
+	}
+	sort.Strings(out.Clusters)
+	for name := range s.listeners {
+		out.Listeners = append(out.Listeners, name)
+	}
+	sort.Strings(out.Listeners)
+	for name := range s.endpoints {
+		out.Endpoints = append(out.Endpoints, name)
+	}
+	sort.Strings(out.Endpoints)
+	for name := range s.routesByRC {
+		out.RouteConfigs = append(out.RouteConfigs, name)
+	}
+	sort.Strings(out.RouteConfigs)
+	if b != nil && b.Secrets != nil && b.Secrets.Len() > 0 {
+		out.Secrets = b.SnapshotRedactedSecrets()
+	} else if s.secrets != nil {
+		out.Secrets = s.secrets.SnapshotRedacted()
+	}
+	s.statusPtr.Store(out)
 }
 
 func buildRouteConfigFromBucket(rcName string, bucket map[string]*storedRoute) *config.RouteConfig {
@@ -584,34 +730,11 @@ func buildRouteConfigFromBucket(rcName string, bucket map[string]*storedRoute) *
 	}
 }
 
-// Status returns an admin-facing snapshot of the Store.
+// Status returns an admin-facing snapshot of the Store without acquiring any lock.
 func (s *Store) Status() Status {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	out := Status{
-		ActiveGeneration: s.activeGeneration,
-		RouteCount:       len(s.routes),
-		LastDiagnostics:  append([]xds.Diagnostic(nil), s.lastDiagnostics...),
+	if st := s.statusPtr.Load(); st != nil {
+		cp := *st
+		return cp
 	}
-	for name := range s.clusterConfigs {
-		out.Clusters = append(out.Clusters, name)
-	}
-	sort.Strings(out.Clusters)
-	for name := range s.listeners {
-		out.Listeners = append(out.Listeners, name)
-	}
-	sort.Strings(out.Listeners)
-	for name := range s.endpoints {
-		out.Endpoints = append(out.Endpoints, name)
-	}
-	sort.Strings(out.Endpoints)
-	for name := range s.routesByRC {
-		out.RouteConfigs = append(out.RouteConfigs, name)
-	}
-	sort.Strings(out.RouteConfigs)
-	if s.secrets != nil {
-		out.Secrets = s.secrets.SnapshotRedacted()
-	}
-	return out
+	return Status{}
 }

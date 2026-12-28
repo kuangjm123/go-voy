@@ -88,16 +88,17 @@ func TestM9HTTP2TransportCircuitBreakerAndOutlierDetection(t *testing.T) {
 	}
 
 	// 4. Verify Cluster.PickHost skips ejected host when another healthy host exists.
+	h2 := newHost(addr, addr, 0, 1, nil, PoolConfig{MaxConnections: 2}, reg.Scope("test2."))
+	defer h2.close()
 	c := &Cluster{
-		name:  "outlier-test",
-		cfg:   config.Cluster{Name: "outlier-test"},
-		lb:    NewLoadBalancer("ROUND_ROBIN"),
-		hosts: []*Host{h, newHost(addr, addr, 0, 1, nil, PoolConfig{MaxConnections: 2}, reg.Scope("test2."))},
+		name: "outlier-test",
+		cfg:  config.Cluster{Name: "outlier-test"},
+		lb:   NewLoadBalancer("ROUND_ROBIN"),
 	}
-	defer c.hosts[1].close()
+	c.storeHosts([]*Host{h, h2})
 	for i := 0; i < 5; i++ {
 		picked := c.PickHost(nil)
-		if picked != c.hosts[1] {
+		if picked != h2 {
 			t.Fatalf("expected non-ejected host[1], got %v", picked)
 		}
 	}

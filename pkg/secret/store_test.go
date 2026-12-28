@@ -60,8 +60,10 @@ func TestSecretStoreRedactionAndRotation(t *testing.T) {
 	e3 := Entry{Name: "tls/ca", Kind: KindValidationContext, RootCAs: pool}
 	e3.SetDigest(ComputeDigest(KindValidationContext, certPEM))
 
-	if err := store.Sync("v1", []Entry{e1, e2, e3}); err != nil {
-		t.Fatalf("Sync v1: %v", err)
+	for _, e := range []Entry{e1, e2, e3} {
+		if err := store.Upsert("v1", e); err != nil {
+			t.Fatalf("Upsert v1: %v", err)
+		}
 	}
 
 	got1, gen1, ok := store.GetGeneric("cred/openai")
@@ -75,9 +77,11 @@ func TestSecretStoreRedactionAndRotation(t *testing.T) {
 		t.Fatal("store mutated by caller")
 	}
 
-	// Idempotent re-sync with identical content preserves generation.
-	if err := store.Sync("v2", []Entry{e1, e2, e3}); err != nil {
-		t.Fatalf("Sync v2: %v", err)
+	// Idempotent re-upsert with identical content preserves generation.
+	for _, e := range []Entry{e1, e2, e3} {
+		if err := store.Upsert("v2", e); err != nil {
+			t.Fatalf("Upsert v2: %v", err)
+		}
 	}
 	_, genAfterSame, _ := store.GetGeneric("cred/openai")
 	if genAfterSame != gen1 {
@@ -86,8 +90,8 @@ func TestSecretStoreRedactionAndRotation(t *testing.T) {
 
 	// Rotation increments generation.
 	e1Rot := Entry{Name: "cred/openai", Kind: KindGeneric, Generic: []byte(rawKey2)}
-	if err := store.Sync("v3", []Entry{e1Rot, e2, e3}); err != nil {
-		t.Fatalf("Sync v3: %v", err)
+	if err := store.Upsert("v3", e1Rot); err != nil {
+		t.Fatalf("Upsert v3: %v", err)
 	}
 	got2, gen2, ok := store.GetGeneric("cred/openai")
 	if !ok || string(got2) != rawKey2 || gen2 <= gen1 {

@@ -218,7 +218,7 @@ func (f *filter) buildCatalogFor(route *router.Route, snap *aigw.RuntimeSnapshot
 	}
 	if snap != nil {
 		for pn := range poolNames {
-			pool, ok := snap.Pools[pn]
+			pool, ok := snap.Pools.Get(pn)
 			if !ok || pool == nil {
 				continue
 			}
@@ -236,15 +236,15 @@ func (f *filter) buildCatalogFor(route *router.Route, snap *aigw.RuntimeSnapshot
 			vkID = f.identity.VirtualKeyID
 		}
 		unlisted := make(map[string]struct{})
-		for _, g := range snap.RouteGroups {
+		snap.RouteGroups.Range(func(_ string, g *routegroup.Group) bool {
 			if g == nil || g.Disabled {
-				continue
+				return true
 			}
 			if g.TeamID != "" && g.TeamID != teamID {
-				continue
+				return true
 			}
 			if !g.AllowsKey(vkID) {
-				continue
+				return true
 			}
 			exposed := g.ExposedModelID()
 			if exposed != "" && (f.vk == nil || aigw.CheckModelPermission(f.vk, exposed) == nil) {
@@ -275,7 +275,8 @@ func (f *filter) buildCatalogFor(route *router.Route, snap *aigw.RuntimeSnapshot
 					}
 				}
 			}
-		}
+			return true
+		})
 		for id := range byID {
 			if _, hide := unlisted[strings.ToLower(id)]; hide && byID[id].OwnedBy != "route-group" {
 				delete(byID, id)
@@ -300,12 +301,12 @@ func resolvePoolMetadata(snap *aigw.RuntimeSnapshot, poolName string) (owner str
 	if snap == nil || poolName == "" {
 		return "", nil
 	}
-	pool, ok := snap.Pools[poolName]
+	pool, ok := snap.Pools.Get(poolName)
 	if !ok || pool == nil {
 		return "", nil
 	}
 	for _, t := range pool.Targets {
-		info, ok := snap.ProviderClusters[t.Cluster]
+		info, ok := snap.ProviderClusters.Get(t.Cluster)
 		if !ok {
 			continue
 		}
@@ -628,11 +629,11 @@ func (f *filter) handleListModels(ctx *voyhttp.StreamContext, query url.Values) 
 		return
 	}
 
-	var ct string
-	var body []byte
-	f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
-		ct, body = f.renderModelsListPayload(f.route, snap, kinds, formatText)
-	})
+	var snap *aigw.RuntimeSnapshot
+	if b := f.currentBundle(ctx); b != nil {
+		snap = b.AIGW
+	}
+	ct, body := f.renderModelsListPayload(f.route, snap, kinds, formatText)
 	etag := computeListETag(nethttp.StatusOK, body)
 	extra := make(voyhttp.HeaderMap)
 	extra.Set("ETag", etag)
@@ -659,13 +660,22 @@ func (f *filter) handleListModelsLongPoll(ctx *voyhttp.StreamContext, kinds map[
 	reqCtx := ctx.RequestContext()
 	waitStr := strconv.Itoa(waitSec)
 
+	// Long-poll waits for fresh updates, so drop the entry snapshot and read
+	// fresh coherent bundles per wakeup.
+	ctx.ReleaseConfigSnapshot()
+
 	for {
-		// Subscribe BEFORE reading state so no concurrent swap is missed.
-		snapCh := f.deps.Snapshots.Changed()
-		routeCh := f.deps.RouteHandle.Changed()
+		// Subscribe BEFORE reading state so no concurrent publish is missed.
+		bundleCh := f.deps.Bundles.Changed()
+		b := f.deps.Bundles.Load()
+		prov := f.resolveProvider(b)
+		var curSnap *aigw.RuntimeSnapshot
+		if b != nil {
+			curSnap = b.AIGW
+		}
 
 		curRoute := f.route
-		if prov := f.deps.RouteHandle.Get(); prov != nil && ctx.Request != nil {
+		if prov != nil && ctx.Request != nil {
 			if m := prov.Match(ctx.Request); m != nil && m.AI != nil {
 				curRoute = m
 			} else if m := matchDefaultV1Route(prov, ctx.Request); m != nil && m.AI != nil {
@@ -673,11 +683,7 @@ func (f *filter) handleListModelsLongPoll(ctx *voyhttp.StreamContext, kinds map[
 			}
 		}
 
-		var ct string
-		var body []byte
-		f.deps.Snapshots.View(func(curSnap *aigw.RuntimeSnapshot) {
-			ct, body = f.renderModelsListPayload(curRoute, curSnap, kinds, formatText)
-		})
+		ct, body := f.renderModelsListPayload(curRoute, curSnap, kinds, formatText)
 		etag := computeListETag(nethttp.StatusOK, body)
 		if !ifNoneMatchMatches(ifNoneMatch, etag) {
 			extra := make(voyhttp.HeaderMap)
@@ -708,8 +714,7 @@ func (f *filter) handleListModelsLongPoll(ctx *voyhttp.StreamContext, kinds map[
 				ctx.StreamInfo.ResponseCode = nethttp.StatusNotModified
 			}
 			return
-		case <-snapCh:
-		case <-routeCh:
+		case <-bundleCh:
 		}
 
 		// Coalesce burst writes with a short 200ms settle debounce.
@@ -727,10 +732,11 @@ func (f *filter) handleListModelsLongPoll(ctx *voyhttp.StreamContext, kinds map[
 
 // handleGetModel implements GET /v1/models/{id...} and GET /models/{id...}.
 func (f *filter) handleGetModel(ctx *voyhttp.StreamContext, requestedID string) {
-	var catalog []catalogModel
-	f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
-		catalog = f.buildCatalogFor(f.route, snap)
-	})
+	var snap *aigw.RuntimeSnapshot
+	if b := f.currentBundle(ctx); b != nil {
+		snap = b.AIGW
+	}
+	catalog := f.buildCatalogFor(f.route, snap)
 	var matched *catalogModel
 	for i := range catalog {
 		if catalog[i].ID == requestedID {
@@ -772,10 +778,11 @@ func bareModelID(id string) string {
 
 // handleGeminiListModels implements GET /v1beta/models.
 func (f *filter) handleGeminiListModels(ctx *voyhttp.StreamContext) {
-	var catalog []catalogModel
-	f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
-		catalog = f.buildCatalogFor(f.route, snap)
-	})
+	var snap *aigw.RuntimeSnapshot
+	if b := f.currentBundle(ctx); b != nil {
+		snap = b.AIGW
+	}
+	catalog := f.buildCatalogFor(f.route, snap)
 	type geminiEntry struct {
 		Name                       string   `json:"name"`
 		DisplayName                string   `json:"displayName"`
@@ -805,10 +812,11 @@ func (f *filter) handleGeminiListModels(ctx *voyhttp.StreamContext) {
 
 // handleOllamaTags implements GET /api/tags.
 func (f *filter) handleOllamaTags(ctx *voyhttp.StreamContext) {
-	var catalog []catalogModel
-	f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
-		catalog = f.buildCatalogFor(f.route, snap)
-	})
+	var snap *aigw.RuntimeSnapshot
+	if b := f.currentBundle(ctx); b != nil {
+		snap = b.AIGW
+	}
+	catalog := f.buildCatalogFor(f.route, snap)
 	type ollamaModel struct {
 		Name         string         `json:"name"`
 		Model        string         `json:"model"`
@@ -881,10 +889,11 @@ func (f *filter) handleOllamaShow(ctx *voyhttp.StreamContext) {
 		return
 	}
 
-	var catalog []catalogModel
-	f.deps.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
-		catalog = f.buildCatalogFor(f.route, snap)
-	})
+	var snap *aigw.RuntimeSnapshot
+	if b := f.currentBundle(ctx); b != nil {
+		snap = b.AIGW
+	}
+	catalog := f.buildCatalogFor(f.route, snap)
 	var matched *catalogModel
 	for i := range catalog {
 		if catalog[i].ID == target || bareModelID(catalog[i].ID) == bareModelID(target) {

@@ -7,9 +7,14 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-
-	"go-voy/pkg/secret"
 )
+
+// SecretLookup provides read-only access to generic SDS secrets (satisfied by
+// *secret.Store, immutable RuntimeBundle snapshots, and per-request credential
+// maps).
+type SecretLookup interface {
+	GetGeneric(name string) ([]byte, uint64, bool)
+}
 
 var authKeyIDPattern = regexp.MustCompile(`^vk_[a-z0-9_]{5,29}$`)
 
@@ -63,7 +68,7 @@ func ExtractCredentialToken(authHeader, xAPIKey string) (string, bool) {
 // AuthenticateVirtualKey verifies `<key_id>.<secret>` from an Authorization
 // header against the immutable RuntimeSnapshot using constant-time HMAC-SHA256
 // comparison. It never leaks the raw token or verifier digest in errors.
-func AuthenticateVirtualKey(snap *RuntimeSnapshot, secrets *secret.Store, authHeader string) (*VirtualKey, RequestIdentity, *AuthError) {
+func AuthenticateVirtualKey(snap *RuntimeSnapshot, secrets SecretLookup, authHeader string) (*VirtualKey, RequestIdentity, *AuthError) {
 	rawToken, ok := ExtractBearerToken(authHeader)
 	if !ok {
 		return nil, RequestIdentity{}, &AuthError{
@@ -78,7 +83,7 @@ func AuthenticateVirtualKey(snap *RuntimeSnapshot, secrets *secret.Store, authHe
 
 // AuthenticateVirtualKeyHeaders verifies `<key_id>.<secret>` extracted from
 // either `Authorization: Bearer <token>` or `x-api-key: <token>`.
-func AuthenticateVirtualKeyHeaders(snap *RuntimeSnapshot, secrets *secret.Store, authHeader, xAPIKey string) (*VirtualKey, RequestIdentity, *AuthError) {
+func AuthenticateVirtualKeyHeaders(snap *RuntimeSnapshot, secrets SecretLookup, authHeader, xAPIKey string) (*VirtualKey, RequestIdentity, *AuthError) {
 	rawToken, ok := ExtractCredentialToken(authHeader, xAPIKey)
 	if !ok {
 		return nil, RequestIdentity{}, &AuthError{
@@ -91,7 +96,7 @@ func AuthenticateVirtualKeyHeaders(snap *RuntimeSnapshot, secrets *secret.Store,
 	return authenticateVirtualKeyToken(snap, secrets, rawToken)
 }
 
-func authenticateVirtualKeyToken(snap *RuntimeSnapshot, secrets *secret.Store, rawToken string) (*VirtualKey, RequestIdentity, *AuthError) {
+func authenticateVirtualKeyToken(snap *RuntimeSnapshot, secrets SecretLookup, rawToken string) (*VirtualKey, RequestIdentity, *AuthError) {
 
 	dot := strings.IndexByte(rawToken, '.')
 	if dot <= 0 || dot == len(rawToken)-1 {
@@ -121,7 +126,7 @@ func authenticateVirtualKeyToken(snap *RuntimeSnapshot, secrets *secret.Store, r
 			Code:       "warming",
 		}
 	}
-	vk, exists := snap.VirtualKeys[keyID]
+	vk, exists := snap.VirtualKeys.Get(keyID)
 	if !exists || vk == nil {
 		return nil, RequestIdentity{}, &AuthError{
 			StatusCode: 401,
@@ -131,7 +136,11 @@ func authenticateVirtualKeyToken(snap *RuntimeSnapshot, secrets *secret.Store, r
 		}
 	}
 
-	hmacKey, _, hasSecret := secrets.GetGeneric(vk.Verifier.SecretName)
+	var hmacKey []byte
+	var hasSecret bool
+	if secrets != nil {
+		hmacKey, _, hasSecret = secrets.GetGeneric(vk.Verifier.SecretName)
+	}
 	if !hasSecret || len(hmacKey) == 0 {
 		return nil, RequestIdentity{}, &AuthError{
 			StatusCode: 503,
@@ -163,7 +172,7 @@ func authenticateVirtualKeyToken(snap *RuntimeSnapshot, secrets *secret.Store, r
 	}
 
 	tmKey := "tm/" + vk.TeamID + "/" + vk.MemberID
-	tm, tmOK := snap.TeamMembers[tmKey]
+	tm, tmOK := snap.TeamMembers.Get(tmKey)
 	if !tmOK || tm == nil || tm.Status != StatusActive {
 		return nil, RequestIdentity{}, &AuthError{
 			StatusCode: 403,

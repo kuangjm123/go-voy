@@ -76,10 +76,8 @@ func TestListenerSDSCertHotRotationAndMTLS(t *testing.T) {
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caPEM)
 
-	_ = store.Sync("v1", []secret.Entry{
-		{Name: "sds/server", Kind: secret.KindTLSCertificate, Cert: c1},
-		{Name: "sds/ca", Kind: secret.KindValidationContext, RootCAs: pool},
-	})
+	_ = store.Upsert("v1", secret.Entry{Name: "sds/server", Kind: secret.KindTLSCertificate, Cert: c1})
+	_ = store.Upsert("v1", secret.Entry{Name: "sds/ca", Kind: secret.KindValidationContext, RootCAs: pool})
 
 	reg := stats.NewRegistry()
 	ln, err := New(ListenerConfig{
@@ -137,10 +135,7 @@ func TestListenerSDSCertHotRotationAndMTLS(t *testing.T) {
 
 	// Rotate server certificate in SDS Store to srv-v2.local without restarting Listener.
 	c2, _ := tls.X509KeyPair(cert2PEM, key2PEM)
-	_ = store.Sync("v2", []secret.Entry{
-		{Name: "sds/server", Kind: secret.KindTLSCertificate, Cert: c2},
-		{Name: "sds/ca", Kind: secret.KindValidationContext, RootCAs: pool},
-	})
+	_ = store.Upsert("v2", secret.Entry{Name: "sds/server", Kind: secret.KindTLSCertificate, Cert: c2})
 
 	// New connection sees srv-v2.local immediately; existing conn1 remains healthy.
 	conn2, err := tls.Dial("tcp", addr, &tls.Config{

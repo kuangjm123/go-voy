@@ -74,6 +74,21 @@ func (f *filter) forwardRouteGroup(ctx *voyhttp.StreamContext, aiCtx *aigw.Reque
 	totalAttempts := 0
 	candidates := rg.Outcome.Candidates
 
+	// Pre-resolve candidate clusters from the per-request immutable config
+	// snapshot and release the snapshot before entering long-lived retries/SSE.
+	candClusters := make(map[string]*upstream.Cluster, len(rg.Sources)+len(candidates))
+	for _, src := range rg.Sources {
+		if _, ok := candClusters[src.Cluster]; !ok {
+			candClusters[src.Cluster] = f.resolveCluster(ctx, src.Cluster)
+		}
+	}
+	for _, pc := range candidates {
+		if _, ok := candClusters[pc.Cluster]; !ok {
+			candClusters[pc.Cluster] = f.resolveCluster(ctx, pc.Cluster)
+		}
+	}
+	ctx.ReleaseConfigSnapshot()
+
 	for round := 0; round <= rgruntime.MaxPatienceRounds; round++ {
 		if round > 0 {
 			// Replan on Patience retry round
@@ -146,7 +161,7 @@ func (f *filter) forwardRouteGroup(ctx *voyhttp.StreamContext, aiCtx *aigw.Reque
 				f.stats.upstreamRqRetry.Inc()
 			}
 
-			cluster := f.cm.Get(pc.Cluster)
+			cluster := candClusters[pc.Cluster]
 			if cluster == nil {
 				lease.Release()
 				lastErr = fmt.Errorf("no cluster %s", pc.Cluster)

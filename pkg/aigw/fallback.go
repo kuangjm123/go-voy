@@ -46,7 +46,7 @@ func BuildAttemptPlan(
 		if _, dup := seen[key]; dup {
 			return
 		}
-		info, ok := snap.ProviderClusters[t.Cluster]
+		info, ok := snap.ProviderClusters.Get(t.Cluster)
 		if !ok {
 			return
 		}
@@ -65,7 +65,7 @@ func BuildAttemptPlan(
 	}
 
 	if primaryPoolName != "" {
-		if pool, ok := snap.Pools[primaryPoolName]; ok {
+		if pool, ok := snap.Pools.Get(primaryPoolName); ok {
 			for _, t := range selector.OrderTargets(pool, snap, route, requestedModel, cooldown) {
 				addTarget(primaryPoolName, t)
 			}
@@ -78,14 +78,14 @@ func BuildAttemptPlan(
 				break
 			}
 			poolName, targetName := parseRef(ref)
-			pool, ok := snap.Pools[poolName]
+			pool, ok := snap.Pools.Get(poolName)
 			if !ok {
 				continue
 			}
 			if targetName != "" {
 				for _, t := range pool.Targets {
 					if t.Name == targetName && TargetSupportsModel(t, requestedModel) {
-						info, ok := snap.ProviderClusters[t.Cluster]
+						info, ok := snap.ProviderClusters.Get(t.Cluster)
 						if !ok {
 							continue
 						}

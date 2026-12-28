@@ -152,28 +152,6 @@ static_resources:
 	if _, err := Parse(noSecurity); err == nil {
 		t.Fatal("expected error when neither tls nor insecure is configured")
 	}
-
-	// Reject invalid required_types.
-	badRequired := []byte(`
-node:
-  id: govoy-01
-  cluster: prod
-istio:
-  ads:
-    address: 127.0.0.1:18010
-    insecure: true
-    required_types: [UNKNOWN]
-static_resources:
-  listeners:
-    - name: ingress
-      address: 127.0.0.1:10080
-      filter_chains:
-        - filters:
-            - name: envoy.filters.network.http_connection_manager
-`)
-	if _, err := Parse(badRequired); err == nil {
-		t.Fatal("expected error for unsupported required_types")
-	}
 }
 
 func TestLoadExampleConfigs(t *testing.T) {

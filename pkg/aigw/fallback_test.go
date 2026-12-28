@@ -5,15 +5,16 @@ import (
 	"time"
 
 	"go-voy/pkg/config"
+	"go-voy/pkg/cowmap"
 )
 
 func TestAttemptPlannerBudgetAndTriggers(t *testing.T) {
 	snap := &RuntimeSnapshot{
-		ProviderClusters: map[string]ProviderClusterInfo{
+		ProviderClusters: cowmap.FromMap(4, map[string]ProviderClusterInfo{
 			"c_openai": {Cluster: "c_openai", Provider: "openai", BaseURL: "https://api.openai.com"},
 			"c_vllm":   {Cluster: "c_vllm", Provider: "vllm", BaseURL: "https://vllm.internal"},
-		},
-		Pools: map[string]*ProviderPool{
+		}),
+		Pools: cowmap.FromMap(4, map[string]*ProviderPool{
 			"pool/openai": {
 				Name:      "pool/openai",
 				Selection: SelectionWeightedRoundRobin,
@@ -30,7 +31,7 @@ func TestAttemptPlannerBudgetAndTriggers(t *testing.T) {
 					{Name: "v2", Cluster: "c_vllm", CredentialSecret: "cred/v2", Weight: 1, Enabled: true},
 				},
 			},
-		},
+		}),
 	}
 
 	fb := &FallbackPolicy{

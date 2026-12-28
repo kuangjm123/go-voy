@@ -111,10 +111,17 @@ func TestRemoveHopByHopHeaders(t *testing.T) {
 	}
 }
 
-func TestDynamicProviderHandleWarmingAndSwap(t *testing.T) {
+type stubSnapshotView struct {
+	routes   map[string]*Provider
+	clusters map[string]*upstream.Cluster
+}
+
+func (s *stubSnapshotView) RouteProvider(name string) *Provider    { return s.routes[name] }
+func (s *stubSnapshotView) Cluster(name string) *upstream.Cluster  { return s.clusters[name] }
+
+func TestBundleFactoryWarmingAndMatch(t *testing.T) {
 	reg := stats.NewRegistry()
-	handle := NewProviderHandle(nil)
-	factory := NewDynamicFactory(upstream.NewManager(reg.Scope("")), handle, reg.Scope("http.test.router."), 0)
+	factory := NewBundleFactory("r", reg.Scope("http.test.router."), 0)
 
 	// Before any route config is loaded, requests get 503 warming (not 404).
 	f := factory()
@@ -129,7 +136,7 @@ func TestDynamicProviderHandleWarmingAndSwap(t *testing.T) {
 		t.Fatalf("expected 503 warming response, got %+v", ctx.Response)
 	}
 
-	// Swap in a compiled Provider and verify Match works.
+	// Attach a compiled Provider via ConfigSnapshotView and verify DecodeHeaders matches.
 	p1, err := NewProvider(&config.RouteConfig{
 		Name: "r",
 		VirtualHosts: []config.VirtualHost{{
@@ -145,9 +152,17 @@ func TestDynamicProviderHandleWarmingAndSwap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
 	}
-	handle.Swap(p1)
 
-	if route := handle.Get().Match(&voyhttp.Request{Path: "/v1/a", Headers: voyhttp.HeaderMap{}}); route == nil || route.Cluster != "c1" {
-		t.Fatalf("expected c1 after swap, got %+v", route)
+	f2 := factory()
+	ctx2 := &voyhttp.StreamContext{
+		Request:        &voyhttp.Request{Method: "POST", Path: "/v1/a", Host: "example.com", Headers: voyhttp.HeaderMap{}},
+		ConfigSnapshot: &stubSnapshotView{routes: map[string]*Provider{"r": p1}},
+		Metadata:       make(voyhttp.Metadata),
+	}
+	if status := f2.DecodeHeaders(ctx2, ctx2.Request.Headers, false); status != voyhttp.ContinueHeaders {
+		t.Fatalf("expected ContinueHeaders after snapshot attached, got %v", status)
+	}
+	if ctx2.RouteMeta == nil || ctx2.RouteMeta.Cluster != "c1" {
+		t.Fatalf("expected c1 after snapshot attached, got %+v", ctx2.RouteMeta)
 	}
 }

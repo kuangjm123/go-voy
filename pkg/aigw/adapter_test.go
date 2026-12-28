@@ -44,8 +44,8 @@ func TestOpenAIAdapterRewriteAndStreamReject(t *testing.T) {
 
 	// BuildUpstreamAttemptRequest strips downstream auth, rewrites model, injects SDS key
 	secrets := secret.NewStore()
-	if err := secrets.Sync("v1", []secret.Entry{
-		{Name: "cred/openai-1", Kind: secret.KindGeneric, Generic: []byte("sk-real-provider-key")},
+	if err := secrets.Upsert("v1", secret.Entry{
+		Name: "cred/openai-1", Kind: secret.KindGeneric, Generic: []byte("sk-real-provider-key"),
 	}); err != nil {
 		t.Fatal(err)
 	}

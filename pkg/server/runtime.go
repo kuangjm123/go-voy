@@ -6,6 +6,7 @@ import (
 	"google.golang.org/grpc"
 
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/bundle"
 	"go-voy/pkg/config"
 	"go-voy/pkg/controlplane/pricing"
 	"go-voy/pkg/guardrails"
@@ -20,10 +21,10 @@ import (
 // GatewayRuntime holds process-wide AI Gateway state shared across all
 // listeners and HTTP connection managers.
 type GatewayRuntime struct {
-	NodeID     string
-	Secrets    *secret.Store
-	Snapshots  *aigw.SnapshotStore
-	Selector   *aigw.PoolSelector
+	NodeID      string
+	Secrets     *secret.Store
+	Bundles     *bundle.Store
+	Selector    *aigw.PoolSelector
 	Adaptive   *aigw.AdaptiveTracker
 	Cooldown   *aigw.CooldownTracker
 	Policy     policy.Engine
@@ -119,7 +120,7 @@ func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDi
 	return &GatewayRuntime{
 		NodeID:      nodeID,
 		Secrets:     secret.NewStore(),
-		Snapshots:   aigw.NewSnapshotStore(),
+		Bundles:     bundle.NewStore(),
 		Selector:    selector,
 		Adaptive:    adaptive,
 		Cooldown:    cooldown,

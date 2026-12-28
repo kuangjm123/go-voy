@@ -7,13 +7,15 @@ import (
 	"testing"
 
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/bundle"
 	"go-voy/pkg/config"
+	"go-voy/pkg/cowmap"
 	"go-voy/pkg/guardrails"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/router"
 )
 
-func buildTestRouteHandle(t *testing.T) (*router.ProviderHandle, *aigw.SnapshotStore) {
+func buildTestBundles(t *testing.T) *bundle.Store {
 	t.Helper()
 	prov, err := router.NewProvider(&config.RouteConfig{
 		Name: "test",
@@ -35,32 +37,36 @@ func buildTestRouteHandle(t *testing.T) (*router.ProviderHandle, *aigw.SnapshotS
 	if err != nil {
 		t.Fatalf("NewProvider: %v", err)
 	}
-	snaps := aigw.NewSnapshotStore()
-	snaps.Swap(&aigw.RuntimeSnapshot{
+	bundles := bundle.NewStore()
+	bundles.Publish(&bundle.RuntimeBundle{
 		Generation: 1,
-		ProviderClusters: map[string]aigw.ProviderClusterInfo{
-			"c1": {
-				Cluster:           "c1",
-				Provider:          "openai",
-				BaseURL:           "https://api.openai.com/v1",
-				APIStyle:          "OPENAI_CHAT",
-				SupportsStreaming: true,
-			},
-		},
-		Pools: map[string]*aigw.ProviderPool{
-			"pool-a": {
-				Name: "pool-a",
-				Targets: []aigw.ProviderTarget{{
-					Name:    "t1",
-					Cluster: "c1",
-					Weight:  1,
-					Enabled: true,
-					Models:  []aigw.ModelMapping{{RequestedModel: "gpt-4o", UpstreamModel: "gpt-4o"}},
-				}},
-			},
+		Routes:     cowmap.FromMap(4, map[string]*router.Provider{"test": prov}),
+		AIGW: &aigw.RuntimeSnapshot{
+			Generation: 1,
+			ProviderClusters: cowmap.FromMap(4, map[string]aigw.ProviderClusterInfo{
+				"c1": {
+					Cluster:           "c1",
+					Provider:          "openai",
+					BaseURL:           "https://api.openai.com/v1",
+					APIStyle:          "OPENAI_CHAT",
+					SupportsStreaming: true,
+				},
+			}),
+			Pools: cowmap.FromMap(4, map[string]*aigw.ProviderPool{
+				"pool-a": {
+					Name: "pool-a",
+					Targets: []aigw.ProviderTarget{{
+						Name:    "t1",
+						Cluster: "c1",
+						Weight:  1,
+						Enabled: true,
+						Models:  []aigw.ModelMapping{{RequestedModel: "gpt-4o", UpstreamModel: "gpt-4o"}},
+					}},
+				},
+			}),
 		},
 	})
-	return router.NewProviderHandle(prov), snaps
+	return bundles
 }
 
 func newTestStreamCtx(req *voyhttp.Request) *voyhttp.StreamContext {
@@ -72,16 +78,16 @@ func newTestStreamCtx(req *voyhttp.Request) *voyhttp.StreamContext {
 }
 
 func TestAIGWFilterGuardrailsPIIRedactAndRestoreAndBlock(t *testing.T) {
-	handle, snaps := buildTestRouteHandle(t)
+	bundles := buildTestBundles(t)
 	cg, err := guardrails.NewContentGuard(true, nil)
 	if err != nil {
 		t.Fatalf("NewContentGuard: %v", err)
 	}
 	chain := guardrails.NewChain(cg, guardrails.NewPIIGuard(true))
 	factory := NewFactory(Dependencies{
-		RouteHandle: handle,
-		Snapshots:   snaps,
-		Guardrails:  chain,
+		RouteConfigName: "test",
+		Bundles:         bundles,
+		Guardrails:      chain,
 	})
 
 	// 1. Prompt injection must be blocked locally with 400 content_policy_violation

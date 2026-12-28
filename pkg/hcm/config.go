@@ -60,6 +60,7 @@ type Config struct {
 	MaxHeaderBytes    int                       `yaml:"max_header_bytes"`
 	MaxRequestBytes   int                       `yaml:"max_request_bytes"`
 	DynamicPipeline   *voyhttp.DynamicPipeline  `yaml:"-"`
+	SnapshotLoader    func() any                `yaml:"-"`
 	TrustedProxies    []string                  `yaml:"trusted_proxies"`
 	CORS              *CORSConfig               `yaml:"cors"`
 	RouteConfig       *config.RouteConfig       `yaml:"route_config"`

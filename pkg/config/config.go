@@ -290,7 +290,7 @@ type IstioConfig struct {
 	ADS *ADSConfig `yaml:"ads"`
 }
 
-// ADSConfig configures the SotW ADS management server connection.
+// ADSConfig configures the Delta ADS management server connection.
 type ADSConfig struct {
 	Address             string        `yaml:"address"`
 	ServerName          string        `yaml:"server_name"`
@@ -299,7 +299,6 @@ type ADSConfig struct {
 	InitialFetchTimeout Duration      `yaml:"initial_fetch_timeout"`
 	BackoffBase         Duration      `yaml:"backoff_base"`
 	BackoffMax          Duration      `yaml:"backoff_max"`
-	RequiredTypes       []string      `yaml:"required_types"`
 	EnableLDS           bool          `yaml:"enable_lds,omitempty"`
 }
 

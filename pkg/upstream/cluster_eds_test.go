@@ -105,12 +105,10 @@ func TestClusterUpdateHostsReusesUnchangedAndScalesZero(t *testing.T) {
 	if err := c.UpdateHosts(la2); err != nil {
 		t.Fatalf("UpdateHosts v2: %v", err)
 	}
-	c.mu.RLock()
-	if len(c.hosts) != 2 || c.hosts[0] != picked1 {
-		c.mu.RUnlock()
+	hosts := c.loadHosts()
+	if len(hosts) != 2 || hosts[0] != picked1 {
 		t.Fatalf("expected unchanged hostA to be reused across UpdateHosts")
 	}
-	c.mu.RUnlock()
 
 	// Scale to zero.
 	if err := c.UpdateHosts(makeEndpointConfig("eds-svc", "", 0)); err != nil {

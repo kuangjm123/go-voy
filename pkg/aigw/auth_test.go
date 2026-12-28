@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"go-voy/pkg/cowmap"
 	"go-voy/pkg/secret"
 )
 
@@ -23,8 +24,8 @@ func TestVirtualKeyAuthAndPermissions(t *testing.T) {
 	digest := computeHMAC(hmacKey, rawToken)
 
 	secrets := secret.NewStore()
-	if err := secrets.Sync("v1", []secret.Entry{
-		{Name: "aigw/vkey-hmac", Kind: secret.KindGeneric, Generic: hmacKey},
+	if err := secrets.Upsert("v1", secret.Entry{
+		Name: "aigw/vkey-hmac", Kind: secret.KindGeneric, Generic: hmacKey,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +54,7 @@ func TestVirtualKeyAuthAndPermissions(t *testing.T) {
 	}
 
 	snap := &RuntimeSnapshot{
-		TeamMembers: map[string]*TeamMember{
+		TeamMembers: cowmap.FromMap(4, map[string]*TeamMember{
 			"tm/team_alpha/member_001": {
 				Name:     "tm/team_alpha/member_001",
 				TeamID:   "team_alpha",
@@ -61,10 +62,10 @@ func TestVirtualKeyAuthAndPermissions(t *testing.T) {
 				Role:     RoleMember,
 				Status:   StatusActive,
 			},
-		},
-		VirtualKeys: map[string]*VirtualKey{
+		}),
+		VirtualKeys: cowmap.FromMap(4, map[string]*VirtualKey{
 			"vk_0123456789abcdef": vk,
-		},
+		}),
 	}
 
 	// 1. Valid auth + route/model permissions.
@@ -123,22 +124,25 @@ func TestVirtualKeyAuthAndPermissions(t *testing.T) {
 	// 6. Disabled VirtualKey -> 401 key_disabled.
 	disabledVK := *vk
 	disabledVK.Status = StatusDisabled
-	snap.VirtualKeys[vk.KeyID] = &disabledVK
+	snap.VirtualKeys = snap.VirtualKeys.Apply(map[string]*VirtualKey{vk.KeyID: &disabledVK}, nil)
 	if _, _, err := AuthenticateVirtualKey(snap, secrets, "Bearer "+rawToken); err == nil || err.StatusCode != 401 || err.Reason != "key_disabled" {
 		t.Fatalf("expected 401 key_disabled, got %+v", err)
 	}
-	snap.VirtualKeys[vk.KeyID] = vk
+	snap.VirtualKeys = snap.VirtualKeys.Apply(map[string]*VirtualKey{vk.KeyID: vk}, nil)
 
 	// 7. Disabled TeamMember -> 403 member_disabled.
-	snap.TeamMembers["tm/team_alpha/member_001"].Status = StatusDisabled
+	tmDisabled := &TeamMember{Name: "tm/team_alpha/member_001", TeamID: "team_alpha", MemberID: "member_001", Role: RoleMember, Status: StatusDisabled}
+	snap.TeamMembers = snap.TeamMembers.Apply(map[string]*TeamMember{"tm/team_alpha/member_001": tmDisabled}, nil)
 	if _, _, err := AuthenticateVirtualKey(snap, secrets, "Bearer "+rawToken); err == nil || err.StatusCode != 403 || err.Reason != "member_disabled" {
 		t.Fatalf("expected 403 member_disabled, got %+v", err)
 	}
 
 	// 8. HMAC key rotation immediately invalidates old digest until verifier rotates.
-	snap.TeamMembers["tm/team_alpha/member_001"].Status = StatusActive
-	if err := secrets.Sync("v2", []secret.Entry{
-		{Name: "aigw/vkey-hmac", Kind: secret.KindGeneric, Generic: []byte("rotated-hmac-key")},
+	tmActive := *tmDisabled
+	tmActive.Status = StatusActive
+	snap.TeamMembers = snap.TeamMembers.Apply(map[string]*TeamMember{"tm/team_alpha/member_001": &tmActive}, nil)
+	if err := secrets.Upsert("v2", secret.Entry{
+		Name: "aigw/vkey-hmac", Kind: secret.KindGeneric, Generic: []byte("rotated-hmac-key"),
 	}); err != nil {
 		t.Fatal(err)
 	}

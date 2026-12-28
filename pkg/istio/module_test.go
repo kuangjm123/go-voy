@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"go-voy/pkg/bundle"
 	"go-voy/pkg/config"
-	"go-voy/pkg/router"
 	"go-voy/pkg/stats"
 	"go-voy/pkg/upstream"
 )
@@ -76,9 +76,9 @@ func TestModuleTLSMaterialAndValidation(t *testing.T) {
 				KeyFile:  keyPath,
 			},
 		},
-		Clusters:     cm,
-		RouteHandles: map[string]*router.ProviderHandle{"ai_routes": router.NewProviderHandle(nil)},
-		Registry:     reg,
+		Clusters: cm,
+		Bundles:  bundle.NewStore(),
+		Registry: reg,
 	})
 	if err != nil {
 		t.Fatalf("New with mTLS: %v", err)

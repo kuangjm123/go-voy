@@ -25,6 +25,8 @@ type healthChecker struct {
 	cfg         config.HealthCheck
 	tlsProvider TLSConfigProvider
 	hosts       []*Host
+	ctx         context.Context
+	cancel      context.CancelFunc
 	stopCh      chan struct{}
 	wg          sync.WaitGroup
 
@@ -44,11 +46,14 @@ func newHealthChecker(cluster *Cluster, cfg config.HealthCheck, tlsProvider TLSC
 	for _, host := range hosts {
 		states[host] = &hostHealthState{}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &healthChecker{
 		cluster:     cluster,
 		cfg:         cfg,
 		tlsProvider: tlsProvider,
 		hosts:       append([]*Host(nil), hosts...),
+		ctx:         ctx,
+		cancel:      cancel,
 		stopCh:      make(chan struct{}),
 		states:      states,
 		hostClient:  make(map[*Host]*cachedHCClient, len(hosts)),
@@ -63,6 +68,7 @@ func (h *healthChecker) start() {
 }
 
 func (h *healthChecker) stop() {
+	h.cancel()
 	close(h.stopCh)
 	h.wg.Wait()
 	h.mu.Lock()
@@ -186,7 +192,7 @@ func (h *healthChecker) check(host *Host) bool {
 			reqHost = h.cfg.HTTPHealthCheck.Host
 		}
 		targetURL := scheme + "://" + reqHost + h.cfg.HTTPHealthCheck.Path
-		req, err := nethttp.NewRequest(nethttp.MethodGet, targetURL, nil)
+		req, err := nethttp.NewRequestWithContext(h.ctx, nethttp.MethodGet, targetURL, nil)
 		if err != nil {
 			return false
 		}
@@ -200,7 +206,7 @@ func (h *healthChecker) check(host *Host) bool {
 		return resp.StatusCode >= 200 && resp.StatusCode < 300
 	}
 
-	conn, err := net.DialTimeout("tcp", host.Address, timeout)
+	conn, err := (&net.Dialer{Timeout: timeout}).DialContext(h.ctx, "tcp", host.Address)
 	if err != nil {
 		return false
 	}

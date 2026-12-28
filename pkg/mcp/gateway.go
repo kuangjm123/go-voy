@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/bundle"
 	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 )
@@ -75,7 +76,7 @@ type AuditEvent struct {
 
 // GatewayConfig bundles MCP gateway dependencies.
 type GatewayConfig struct {
-	Snapshots   *aigw.SnapshotStore
+	Bundles     *bundle.Store
 	Secrets     *secret.Store
 	Registry    *stats.Registry
 	HTTPClient  *nethttp.Client
@@ -172,18 +173,23 @@ func (g *Gateway) ServeHTTP(w nethttp.ResponseWriter, r *nethttp.Request) {
 	var authErr *aigw.AuthError
 	var needAuth bool
 	ready := false
-	if g.cfg.Snapshots != nil {
-		ready = g.cfg.Snapshots.View(func(snap *aigw.RuntimeSnapshot) {
-			if g.cfg.RequireAuth || len(snap.VirtualKeys) > 0 {
+	if g.cfg.Bundles != nil {
+		if b := g.cfg.Bundles.Load(); b != nil && b.AIGW != nil {
+			ready = true
+			if g.cfg.RequireAuth || b.AIGW.VirtualKeys.Len() > 0 {
 				needAuth = true
-				_, reqID, err := aigw.AuthenticateVirtualKeyHeaders(snap, g.cfg.Secrets, r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"))
+				var secLookup aigw.SecretLookup = b
+				if b.Secrets.Len() == 0 && g.cfg.Secrets != nil {
+					secLookup = g.cfg.Secrets
+				}
+				_, reqID, err := aigw.AuthenticateVirtualKeyHeaders(b.AIGW, secLookup, r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"))
 				if err != nil {
 					authErr = err
 				} else {
 					id = &reqID
 				}
 			}
-		})
+		}
 	}
 	if g.cfg.RequireAuth && !ready {
 		writeRPCError(w, nethttp.StatusServiceUnavailable, nil, -32000, "gateway snapshot warming")

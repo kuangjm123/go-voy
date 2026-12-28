@@ -113,13 +113,23 @@ type Metadata map[string]any
 
 // StreamContext is the per request state passed through the HTTP filter chain.
 type StreamContext struct {
-	Context    context.Context
-	Request    *Request
-	Response   *Response
-	StreamInfo *streaminfo.StreamInfo
-	RouteMeta  *RouteMeta
-	Route      any
-	Metadata   Metadata
+	Context        context.Context
+	Request        *Request
+	Response       *Response
+	StreamInfo     *streaminfo.StreamInfo
+	RouteMeta      *RouteMeta
+	Route          any
+	ConfigSnapshot any
+	Metadata       Metadata
+}
+
+// ReleaseConfigSnapshot clears the per-request immutable config snapshot once
+// routing/auth/pool decisions finish so long-lived streaming responses never
+// retain historical snapshot tables in memory.
+func (c *StreamContext) ReleaseConfigSnapshot() {
+	if c != nil {
+		c.ConfigSnapshot = nil
+	}
 }
 
 // RequestContext returns the stream's cancelable context, defaulting to

@@ -17,8 +17,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/bundle"
 	"go-voy/pkg/config"
-	"go-voy/pkg/router"
 	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 	"go-voy/pkg/upstream"
@@ -31,15 +31,12 @@ type Options struct {
 	Node              config.Node
 	ADS               *config.ADSConfig
 	Clusters          *upstream.Manager
-	RouteHandles      map[string]*router.ProviderHandle
 	Secrets           *secret.Store
-	AIGW              *aigw.SnapshotStore
-	Security          *aigw.SecurityPolicy
-	OnListeners       func([]config.Listener) error
-	EnableLDS         bool
-	EnableM3Resources bool
-	Registry          *stats.Registry
-	DialOptions       []grpc.DialOption
+	Bundles           *bundle.Store
+	Security    *aigw.SecurityPolicy
+	OnListeners func([]config.Listener) error
+	Registry    *stats.Registry
+	DialOptions []grpc.DialOption
 }
 
 // Status is the admin-facing snapshot of Delta ADS subscription and Store state.
@@ -77,12 +74,11 @@ func New(opts Options) (*Module, error) {
 	}
 
 	st := xdsstore.New(xdsstore.Options{
-		Clusters:     opts.Clusters,
-		RouteHandles: opts.RouteHandles,
-		Secrets:      opts.Secrets,
-		AIGW:         opts.AIGW,
-		Security:     opts.Security,
-		OnListeners:  opts.OnListeners,
+		Clusters:    opts.Clusters,
+		Secrets:     opts.Secrets,
+		Bundles:     opts.Bundles,
+		Security:    opts.Security,
+		OnListeners: opts.OnListeners,
 	})
 
 	client, err := ads.New(ads.Config{

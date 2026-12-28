@@ -121,147 +121,96 @@ func (m *Manager) AddStatic(cfg config.Cluster) error {
 	return nil
 }
 
-// AddOrUpdate creates a cluster and atomically swaps it in. Any replaced
-// cluster enters retiring and is closed after its grace period and in-flight
-// requests complete.
-func (m *Manager) AddOrUpdate(cfg config.Cluster) error {
-	cluster, err := NewClusterWithSecrets(cfg, m.scope, m.secretStore())
-	if err != nil {
-		return err
-	}
-	if m.isBlockPrivateIPs() {
-		cluster.SetBlockPrivateIPs(true)
-	}
-	m.mu.Lock()
-	old := m.clusters[cfg.Name]
-	m.clusters[cfg.Name] = cluster
-	m.mu.Unlock()
-	if old != nil {
-		m.retire(old)
-	}
-	return nil
-}
-
-// SyncDynamic atomically applies an authoritative SotW CDS cluster set.
-//
-// Invariants:
-//   - Static clusters are never deleted or overwritten; attempting to redefine
-//     a static cluster in cfgs returns an error without mutating active state.
-//   - Unchanged dynamic clusters (equal config) are reused without rebuilding
-//     connection pools.
-//   - All new/changed clusters are constructed before swapping; on any error,
-//     newly built clusters are closed and active state stays untouched.
-//   - Replaced or removed dynamic clusters enter retiring so in-flight requests
-//     finish without pool errors.
-func (m *Manager) SyncDynamic(cfgs []config.Cluster) error {
-	seen := make(map[string]struct{}, len(cfgs))
-	for _, cfg := range cfgs {
-		if cfg.Name == "" {
-			return fmt.Errorf("cds: cluster name is required")
-		}
-		if _, dup := seen[cfg.Name]; dup {
-			return fmt.Errorf("cds: duplicate cluster %q", cfg.Name)
-		}
-		seen[cfg.Name] = struct{}{}
+// PrepareDynamic builds or reuses a dynamic cluster without mutating the active
+// Manager map or starting background health check/DNS loops yet. When reused is
+// false, the caller must either install it via CommitDynamic (and call
+// StartBackground) or Close() it on rollback.
+func (m *Manager) PrepareDynamic(cfg config.Cluster) (*Cluster, bool, error) {
+	if cfg.Name == "" {
+		return nil, false, fmt.Errorf("cds: cluster name is required")
 	}
 
 	m.mu.RLock()
-	for _, cfg := range cfgs {
-		if _, isStatic := m.static[cfg.Name]; isStatic {
-			m.mu.RUnlock()
-			return fmt.Errorf("cds: cluster %q is static and cannot be modified by dynamic CDS", cfg.Name)
-		}
+	if _, isStatic := m.static[cfg.Name]; isStatic {
+		m.mu.RUnlock()
+		return nil, false, fmt.Errorf("cds: cluster %q is static and cannot be modified dynamically", cfg.Name)
 	}
-	snapshot := make(map[string]*Cluster, len(m.clusters))
-	for k, v := range m.clusters {
-		snapshot[k] = v
-	}
+	existing := m.clusters[cfg.Name]
 	m.mu.RUnlock()
 
-	next := make(map[string]*Cluster, len(cfgs))
-	built := make([]*Cluster, 0)
-	for _, cfg := range cfgs {
-		if existing, ok := snapshot[cfg.Name]; ok && equalClusterConfig(existing.cfg, cfg) {
-			next[cfg.Name] = existing
-			continue
-		}
-		c, err := NewClusterWithSecrets(cfg, m.scope, m.secretStore())
-		if err != nil {
-			for _, b := range built {
-				b.Close()
-			}
-			return err
-		}
-		if m.isBlockPrivateIPs() {
-			c.SetBlockPrivateIPs(true)
-		}
-		built = append(built, c)
-		next[cfg.Name] = c
+	if existing != nil && equalClusterConfig(existing.cfg, cfg) {
+		return existing, true, nil
 	}
 
-	var toRetire []*Cluster
+	nc, err := newClusterWithSecrets(cfg, m.scope, m.secretStore(), false)
+	if err != nil {
+		return nil, false, err
+	}
+	if m.isBlockPrivateIPs() {
+		nc.SetBlockPrivateIPs(true)
+	}
+	return nc, false, nil
+}
+
+// CommitDynamic installs a prepared cluster into the Manager map and returns
+// any replaced cluster (which the caller should retire asynchronously after
+// publishing its atomic RuntimeBundle).
+func (m *Manager) CommitDynamic(nc *Cluster) (*Cluster, error) {
+	if nc == nil {
+		return nil, fmt.Errorf("cds: nil cluster")
+	}
 	m.mu.Lock()
-	for name, old := range m.clusters {
-		if _, isStatic := m.static[name]; isStatic {
-			continue
-		}
-		if _, kept := next[name]; !kept {
-			delete(m.clusters, name)
-			toRetire = append(toRetire, old)
-		}
+	if _, isStatic := m.static[nc.name]; isStatic {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cds: cluster %q is static and cannot be modified dynamically", nc.name)
 	}
-	for name, nc := range next {
-		if old := m.clusters[name]; old != nil && old != nc {
-			toRetire = append(toRetire, old)
-		}
-		m.clusters[name] = nc
-	}
+	old := m.clusters[nc.name]
+	m.clusters[nc.name] = nc
 	m.mu.Unlock()
-
-	for _, old := range toRetire {
-		m.retire(old)
+	if old == nc {
+		return nil, nil
 	}
-	return nil
+	return old, nil
+}
+
+// Retire asynchronously stops health checks and drains a replaced or removed
+// cluster before closing its connection pools.
+func (m *Manager) Retire(c *Cluster) {
+	if c == nil {
+		return
+	}
+	m.retire(c)
+}
+
+// SnapshotClusters returns a shallow copy of the active name -> *Cluster map
+// (used to seed initial RuntimeBundles).
+func (m *Manager) SnapshotClusters() map[string]*Cluster {
+	m.mu.RLock()
+	out := make(map[string]*Cluster, len(m.clusters))
+	for k, v := range m.clusters {
+		out[k] = v
+	}
+	m.mu.RUnlock()
+	return out
 }
 
 // UpsertDynamic adds or updates a single dynamic cluster in O(1). Unchanged
 // clusters (equal config) reuse their existing connection pool; replaced
 // clusters enter retiring so in-flight requests drain cleanly.
 func (m *Manager) UpsertDynamic(cfg config.Cluster) error {
-	if cfg.Name == "" {
-		return fmt.Errorf("cds: cluster name is required")
-	}
-
-	m.mu.RLock()
-	if _, isStatic := m.static[cfg.Name]; isStatic {
-		m.mu.RUnlock()
-		return fmt.Errorf("cds: cluster %q is static and cannot be modified dynamically", cfg.Name)
-	}
-	existing := m.clusters[cfg.Name]
-	m.mu.RUnlock()
-
-	if existing != nil && equalClusterConfig(existing.cfg, cfg) {
-		return nil
-	}
-
-	nc, err := NewClusterWithSecrets(cfg, m.scope, m.secretStore())
+	nc, reused, err := m.PrepareDynamic(cfg)
 	if err != nil {
 		return err
 	}
-	if m.isBlockPrivateIPs() {
-		nc.SetBlockPrivateIPs(true)
+	if reused {
+		return nil
 	}
-
-	m.mu.Lock()
-	if _, isStatic := m.static[cfg.Name]; isStatic {
-		m.mu.Unlock()
+	old, err := m.CommitDynamic(nc)
+	if err != nil {
 		nc.Close()
-		return fmt.Errorf("cds: cluster %q is static and cannot be modified dynamically", cfg.Name)
+		return err
 	}
-	old := m.clusters[cfg.Name]
-	m.clusters[cfg.Name] = nc
-	m.mu.Unlock()
-
+	nc.StartBackground()
 	if old != nil && old != nc {
 		m.retire(old)
 	}
@@ -292,8 +241,6 @@ func equalClusterConfig(a, b config.Cluster) bool {
 }
 
 func (m *Manager) retire(c *Cluster) {
-	c.stopHealthCheckers()
-
 	m.mu.Lock()
 	select {
 	case <-m.done:
@@ -316,6 +263,8 @@ func (m *Manager) retire(c *Cluster) {
 			m.mu.Unlock()
 			c.Close()
 		}()
+
+		c.stopHealthCheckers()
 
 		if grace > 0 {
 			timer := time.NewTimer(grace)

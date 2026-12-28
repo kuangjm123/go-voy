@@ -260,7 +260,7 @@ func TestConnPoolConcurrentCancelAndClose(t *testing.T) {
 	}
 }
 
-func TestClusterManagerSyncDynamicStaticOwnershipAndRetiring(t *testing.T) {
+func TestClusterManagerUpsertDynamicStaticOwnershipAndRetiring(t *testing.T) {
 	inFlightStarted := make(chan struct{})
 	releaseInFlight := make(chan struct{})
 	srv1 := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
@@ -287,22 +287,22 @@ func TestClusterManagerSyncDynamicStaticOwnershipAndRetiring(t *testing.T) {
 	if err := mgr.AddStatic(makeClusterConfig("static_obs", h1, p1, 4)); err != nil {
 		t.Fatalf("AddStatic: %v", err)
 	}
-	if err := mgr.SyncDynamic([]config.Cluster{makeClusterConfig("dyn", h1, p1, 4)}); err != nil {
-		t.Fatalf("SyncDynamic v1: %v", err)
+	if err := mgr.UpsertDynamic(makeClusterConfig("dyn", h1, p1, 4)); err != nil {
+		t.Fatalf("UpsertDynamic v1: %v", err)
 	}
 
 	// Reject attempts to overwrite static clusters.
-	if err := mgr.SyncDynamic([]config.Cluster{makeClusterConfig("static_obs", h2, p2, 4)}); err == nil {
+	if err := mgr.UpsertDynamic(makeClusterConfig("static_obs", h2, p2, 4)); err == nil {
 		t.Fatal("expected error overwriting static cluster")
 	}
 	if mgr.Get("static_obs") == nil || mgr.Get("dyn") == nil {
-		t.Fatal("static or dynamic cluster missing after rejected sync")
+		t.Fatal("static or dynamic cluster missing after rejected upsert")
 	}
 
 	// Unchanged dynamic cluster must keep the exact *Cluster pointer.
 	dynV1 := mgr.Get("dyn")
-	if err := mgr.SyncDynamic([]config.Cluster{makeClusterConfig("dyn", h1, p1, 4)}); err != nil {
-		t.Fatalf("SyncDynamic idempotent: %v", err)
+	if err := mgr.UpsertDynamic(makeClusterConfig("dyn", h1, p1, 4)); err != nil {
+		t.Fatalf("UpsertDynamic idempotent: %v", err)
 	}
 	if mgr.Get("dyn") != dynV1 {
 		t.Fatal("unchanged dynamic cluster was rebuilt instead of reused")
@@ -327,11 +327,11 @@ func TestClusterManagerSyncDynamicStaticOwnershipAndRetiring(t *testing.T) {
 	<-inFlightStarted
 
 	// Replace dyn with srv2 while /slow is still in flight on dynV1.
-	if err := mgr.SyncDynamic([]config.Cluster{makeClusterConfig("dyn", h2, p2, 4)}); err != nil {
-		t.Fatalf("SyncDynamic v2: %v", err)
+	if err := mgr.UpsertDynamic(makeClusterConfig("dyn", h2, p2, 4)); err != nil {
+		t.Fatalf("UpsertDynamic v2: %v", err)
 	}
 	if mgr.Get("static_obs") == nil {
-		t.Fatal("static cluster deleted by SyncDynamic")
+		t.Fatal("static cluster deleted by UpsertDynamic")
 	}
 	if mgr.RetiringCount() != 1 {
 		t.Fatalf("RetiringCount = %d, want 1", mgr.RetiringCount())

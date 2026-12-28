@@ -41,6 +41,7 @@ type Config struct {
 	TrustedProxies    []string
 	CORS              *hcm.CORSConfig
 	Factories         []voyhttp.FilterFactory
+	SnapshotLoader    func() any
 	Sinks             []accesslog.Sink
 	Registry          *stats.Registry
 }
@@ -271,12 +272,18 @@ func (s *Server) ServeHTTP(w nethttp.ResponseWriter, r *nethttp.Request) {
 	filters := s.chain.NewFilters()
 	defer voyhttp.DestroyFilters(filters)
 
-	ctx := &voyhttp.StreamContext{
-		Context:    r.Context(),
-		Request:    req,
-		StreamInfo: si,
-		Metadata:   make(voyhttp.Metadata),
+	var cfgSnap any
+	if s.cfg.SnapshotLoader != nil {
+		cfgSnap = s.cfg.SnapshotLoader()
 	}
+	ctx := &voyhttp.StreamContext{
+		Context:        r.Context(),
+		Request:        req,
+		StreamInfo:     si,
+		ConfigSnapshot: cfgSnap,
+		Metadata:       make(voyhttp.Metadata),
+	}
+	defer ctx.ReleaseConfigSnapshot()
 	voyhttp.RunDecode(ctx, filters)
 
 	if ctx.Response != nil && ctx.Response.BodyStream != nil {

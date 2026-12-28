@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"go-voy/pkg/cowmap"
 	"go-voy/pkg/stats"
 )
 
@@ -15,11 +16,11 @@ func TestAdaptiveEWMASelectionPrefersFastHealthyTarget(t *testing.T) {
 	selector.SetAdaptiveTracker(tracker)
 
 	snap := &RuntimeSnapshot{
-		ProviderClusters: map[string]ProviderClusterInfo{
+		ProviderClusters: cowmap.FromMap(4, map[string]ProviderClusterInfo{
 			"c-slow": {Cluster: "c-slow", Provider: "openai", BaseURL: "https://a.example", APIStyle: "OPENAI_CHAT", SupportsStreaming: true},
 			"c-fast": {Cluster: "c-fast", Provider: "azure", BaseURL: "https://b.example", APIStyle: "OPENAI_CHAT", SupportsStreaming: true},
 			"c-err":  {Cluster: "c-err", Provider: "bedrock", BaseURL: "https://c.example", APIStyle: "OPENAI_CHAT", SupportsStreaming: true},
-		},
+		}),
 	}
 	pool := &ProviderPool{
 		Name:      "chat-pool",

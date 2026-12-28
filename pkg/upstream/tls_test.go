@@ -125,7 +125,10 @@ func TestUpstreamHTTPSAndMTLS(t *testing.T) {
 	eCA.SetDigest(secret.ComputeDigest(secret.KindValidationContext, pki.caPEM))
 	eCli := secret.Entry{Name: "tls/client", Kind: secret.KindTLSCertificate, Cert: pki.cliCert}
 	eCli.SetDigest(secret.ComputeDigest(secret.KindTLSCertificate, pki.cliCertPB, pki.cliKeyPB))
-	if err := secrets.Sync("v1", []secret.Entry{eCA, eCli}); err != nil {
+	if err := secrets.Upsert("v1", eCA); err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.Upsert("v1", eCli); err != nil {
 		t.Fatal(err)
 	}
 
@@ -140,8 +143,8 @@ func TestUpstreamHTTPSAndMTLS(t *testing.T) {
 		ValidationContextSecret: "tls/ca",
 		ClientCertificateSecret: "tls/client",
 	}
-	if err := mgr.AddOrUpdate(cfg); err != nil {
-		t.Fatalf("AddOrUpdate: %v", err)
+	if err := mgr.UpsertDynamic(cfg); err != nil {
+		t.Fatalf("UpsertDynamic: %v", err)
 	}
 
 	cluster := mgr.Get("openai_tls")
@@ -164,7 +167,7 @@ func TestUpstreamHTTPSAndMTLS(t *testing.T) {
 	// Wrong CA must fail verification.
 	badCA := secret.Entry{Name: "tls/bad-ca", Kind: secret.KindValidationContext, RootCAs: otherPKI.caPool}
 	badCA.SetDigest(secret.ComputeDigest(secret.KindValidationContext, otherPKI.caPEM))
-	if err := secrets.Sync("v2", []secret.Entry{badCA, eCli}); err != nil {
+	if err := secrets.Upsert("v2", badCA); err != nil {
 		t.Fatal(err)
 	}
 	cfgBad := makeClusterConfig("openai_bad_ca", h, p, 4)
@@ -174,7 +177,7 @@ func TestUpstreamHTTPSAndMTLS(t *testing.T) {
 		ValidationContextSecret: "tls/bad-ca",
 		ClientCertificateSecret: "tls/client",
 	}
-	if err := mgr.AddOrUpdate(cfgBad); err != nil {
+	if err := mgr.UpsertDynamic(cfgBad); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := mgr.Get("openai_bad_ca").PickHost(&LBContext{Attempt: 1}).RoundTrip(context.Background(), req); err == nil {
@@ -218,7 +221,10 @@ func TestTLSRotationDrainsStaleIdleConnsAndMaxResponseBytes(t *testing.T) {
 		ca.SetDigest(secret.ComputeDigest(secret.KindValidationContext, pki.caPEM))
 		cli := secret.Entry{Name: "tls/cli", Kind: secret.KindTLSCertificate, Cert: pki.cliCert}
 		cli.SetDigest(secret.ComputeDigest(secret.KindTLSCertificate, pki.cliCertPB, pki.cliKeyPB))
-		if err := secrets.Sync(ver, []secret.Entry{ca, cli}); err != nil {
+		if err := secrets.Upsert(ver, ca); err != nil {
+			t.Fatal(err)
+		}
+		if err := secrets.Upsert(ver, cli); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -236,7 +242,7 @@ func TestTLSRotationDrainsStaleIdleConnsAndMaxResponseBytes(t *testing.T) {
 		ValidationContextSecret: "tls/ca",
 		ClientCertificateSecret: "tls/cli",
 	}
-	if err := mgr.AddOrUpdate(cfg); err != nil {
+	if err := mgr.UpsertDynamic(cfg); err != nil {
 		t.Fatal(err)
 	}
 

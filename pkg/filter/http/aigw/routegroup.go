@@ -124,15 +124,15 @@ func buildCandidateSources(snap *aigw.RuntimeSnapshot) []rgruntime.CandidateSour
 		return nil
 	}
 	var out []rgruntime.CandidateSource
-	for poolName, pool := range snap.Pools {
+	snap.Pools.Range(func(poolName string, pool *aigw.ProviderPool) bool {
 		if pool == nil {
-			continue
+			return true
 		}
 		for _, t := range pool.Targets {
 			if !t.Enabled {
 				continue
 			}
-			info, ok := snap.ProviderClusters[t.Cluster]
+			info, ok := snap.ProviderClusters.Get(t.Cluster)
 			if !ok {
 				continue
 			}
@@ -172,7 +172,8 @@ func buildCandidateSources(snap *aigw.RuntimeSnapshot) []rgruntime.CandidateSour
 				})
 			}
 		}
-	}
+		return true
+	})
 	return out
 }
 
@@ -202,7 +203,7 @@ type preparedRouteGroup struct {
 // prepareRouteGroup extracts immutable RouteGroup metadata inside SnapshotStore's
 // short RLock so PlanGroupFor (which may call an external Advisor) runs lock-free.
 func (f *filter) prepareRouteGroup(snap *aigw.RuntimeSnapshot, requestedModel string) *preparedRouteGroup {
-	if snap == nil || len(snap.RouteGroups) == 0 {
+	if snap == nil || snap.RouteGroups.Len() == 0 {
 		return nil
 	}
 	var teamID, vkID string
@@ -210,13 +211,10 @@ func (f *filter) prepareRouteGroup(snap *aigw.RuntimeSnapshot, requestedModel st
 		teamID = f.identity.TeamID
 		vkID = f.identity.VirtualKeyID
 	}
-	g, matchSource := routegroup.LookupGroup(snap.RouteGroups, teamID, requestedModel)
+	allGroups := snap.RouteGroups.ToMap()
+	g, matchSource := routegroup.LookupGroup(allGroups, teamID, requestedModel)
 	if g == nil {
 		return nil
-	}
-	allGroups := make(map[string]*routegroup.Group, len(snap.RouteGroups))
-	for k, v := range snap.RouteGroups {
-		allGroups[k] = v
 	}
 	return &preparedRouteGroup{
 		group:       g,

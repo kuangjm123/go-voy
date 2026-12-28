@@ -11,60 +11,22 @@ import (
 	"time"
 
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/bundle"
 	"go-voy/pkg/config"
+	"go-voy/pkg/cowmap"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/router"
 	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 )
 
-func buildModelsTestFixture(t *testing.T, allowedModels []string) (voyhttp.FilterFactory, *router.ProviderHandle, *aigw.SnapshotStore, string) {
+func buildModelsTestFixture(t *testing.T, allowedModels []string) (voyhttp.FilterFactory, *bundle.Store, string) {
 	t.Helper()
 	hmacSecret := []byte("0123456789abcdef0123456789abcdef")
 	rawToken := "vk_models1.secret99999"
 	mac := hmac.New(sha256.New, hmacSecret)
 	mac.Write([]byte(rawToken))
 	digest := mac.Sum(nil)
-
-	secStore := secret.NewStore()
-	_ = secStore.Sync("v1", []secret.Entry{{
-		Name:    "sds/vk-hmac-v1",
-		Kind:    secret.KindGeneric,
-		Generic: hmacSecret,
-	}})
-
-	snapStore := aigw.NewSnapshotStore()
-	snapStore.Swap(&aigw.RuntimeSnapshot{
-		Generation: 1,
-		TeamMembers: map[string]*aigw.TeamMember{
-			"tm/team_a/alice": {TeamID: "team_a", MemberID: "alice", Role: aigw.RoleMember, Status: aigw.StatusActive},
-		},
-		VirtualKeys: map[string]*aigw.VirtualKey{
-			"vk_models1": {
-				KeyID:         "vk_models1",
-				TeamID:        "team_a",
-				MemberID:      "alice",
-				Status:        aigw.StatusActive,
-				Verifier:      aigw.VirtualKeyVerifier{Version: 1, SecretName: "sds/vk-hmac-v1", Digest: digest},
-				AllowedModels: allowedModels,
-				AllowedRoutes: []string{"*"},
-			},
-		},
-		Pools: map[string]*aigw.ProviderPool{
-			"pool/deepseek": {
-				Name:    "pool/deepseek",
-				Targets: []aigw.ProviderTarget{{Name: "k1", Cluster: "deepseek-prod", Enabled: true}},
-			},
-			"pool/openai": {
-				Name:    "pool/openai",
-				Targets: []aigw.ProviderTarget{{Name: "k1", Cluster: "openai-prod", Enabled: true}},
-			},
-		},
-		ProviderClusters: map[string]aigw.ProviderClusterInfo{
-			"deepseek-prod": {Cluster: "deepseek-prod", Provider: "deepseek", APIStyle: "API_STYLE_OPENAI_CHAT_COMPLETIONS"},
-			"openai-prod":   {Cluster: "openai-prod", Provider: "openai", APIStyle: "API_STYLE_OPENAI_RESPONSES"},
-		},
-	})
 
 	prov, err := router.NewProvider(&config.RouteConfig{
 		Name: "ai_routes",
@@ -91,16 +53,55 @@ func buildModelsTestFixture(t *testing.T, allowedModels []string) (voyhttp.Filte
 	if err != nil {
 		t.Fatal(err)
 	}
-	rtHandle := router.NewProviderHandle(prov)
-	fac := NewFactory(Dependencies{
-		NodeID:      "node-1",
-		RouteHandle: rtHandle,
-		Snapshots:   snapStore,
-		Secrets:     secStore,
-		Metrics:     aigw.NewMetrics(stats.NewRegistry()),
-		RequireAuth: true,
+
+	bundles := bundle.NewStore()
+	bundles.Publish(&bundle.RuntimeBundle{
+		Generation: 1,
+		Routes:     cowmap.FromMap(4, map[string]*router.Provider{"ai_routes": prov}),
+		AIGW: &aigw.RuntimeSnapshot{
+			Generation: 1,
+			TeamMembers: cowmap.FromMap(4, map[string]*aigw.TeamMember{
+				"tm/team_a/alice": {TeamID: "team_a", MemberID: "alice", Role: aigw.RoleMember, Status: aigw.StatusActive},
+			}),
+			VirtualKeys: cowmap.FromMap(4, map[string]*aigw.VirtualKey{
+				"vk_models1": {
+					KeyID:         "vk_models1",
+					TeamID:        "team_a",
+					MemberID:      "alice",
+					Status:        aigw.StatusActive,
+					Verifier:      aigw.VirtualKeyVerifier{Version: 1, SecretName: "sds/vk-hmac-v1", Digest: digest},
+					AllowedModels: allowedModels,
+					AllowedRoutes: []string{"*"},
+				},
+			}),
+			Pools: cowmap.FromMap(4, map[string]*aigw.ProviderPool{
+				"pool/deepseek": {
+					Name:    "pool/deepseek",
+					Targets: []aigw.ProviderTarget{{Name: "k1", Cluster: "deepseek-prod", Enabled: true}},
+				},
+				"pool/openai": {
+					Name:    "pool/openai",
+					Targets: []aigw.ProviderTarget{{Name: "k1", Cluster: "openai-prod", Enabled: true}},
+				},
+			}),
+			ProviderClusters: cowmap.FromMap(4, map[string]aigw.ProviderClusterInfo{
+				"deepseek-prod": {Cluster: "deepseek-prod", Provider: "deepseek", APIStyle: "API_STYLE_OPENAI_CHAT_COMPLETIONS"},
+				"openai-prod":   {Cluster: "openai-prod", Provider: "openai", APIStyle: "API_STYLE_OPENAI_RESPONSES"},
+			}),
+		},
+		Secrets: cowmap.FromMap(4, map[string]*secret.Entry{
+			"sds/vk-hmac-v1": {Name: "sds/vk-hmac-v1", Kind: secret.KindGeneric, Generic: hmacSecret},
+		}),
 	})
-	return fac, rtHandle, snapStore, rawToken
+
+	fac := NewFactory(Dependencies{
+		NodeID:          "node-1",
+		RouteConfigName: "ai_routes",
+		Bundles:         bundles,
+		Metrics:         aigw.NewMetrics(stats.NewRegistry()),
+		RequireAuth:     true,
+	})
+	return fac, bundles, rawToken
 }
 
 func runModelReq(fac voyhttp.FilterFactory, method, path string, hdrs voyhttp.HeaderMap, body []byte) *voyhttp.StreamContext {
@@ -127,7 +128,7 @@ func runModelReq(fac voyhttp.FilterFactory, method, path string, hdrs voyhttp.He
 }
 
 func TestModelsRootAliasQueryParamsSchemaAndETag304(t *testing.T) {
-	fac, _, _, tok := buildModelsTestFixture(t, []string{"*"})
+	fac, _, tok := buildModelsTestFixture(t, []string{"*"})
 
 	// 1. Root GET /models (without /v1) and query param ?limit=100 must both work!
 	for _, path := range []string{"/models", "/v1/models?limit=100"} {
@@ -217,7 +218,7 @@ func TestModelsRootAliasQueryParamsSchemaAndETag304(t *testing.T) {
 }
 
 func TestSingleModelSlashIDAndMultiProtocolEndpoints(t *testing.T) {
-	fac, _, _, tok := buildModelsTestFixture(t, []string{"*"})
+	fac, _, tok := buildModelsTestFixture(t, []string{"*"})
 	hdrs := voyhttp.HeaderMap{}
 	hdrs.Set("Authorization", "Bearer "+tok)
 
@@ -272,7 +273,7 @@ func TestSingleModelSlashIDAndMultiProtocolEndpoints(t *testing.T) {
 }
 
 func TestModelsLongPollWakesOnRouteSwap(t *testing.T) {
-	fac, rtHandle, _, tok := buildModelsTestFixture(t, []string{"*"})
+	fac, bundles, tok := buildModelsTestFixture(t, []string{"*"})
 
 	// Initial fetch to grab ETag.
 	hdrs := voyhttp.HeaderMap{}
@@ -280,7 +281,7 @@ func TestModelsLongPollWakesOnRouteSwap(t *testing.T) {
 	initCtx := runModelReq(fac, http.MethodGet, "/v1/models", hdrs, nil)
 	initETag := initCtx.Response.Headers.Get("ETag")
 
-	// Start long-poll waiting up to 3s; swap routes after 100ms.
+	// Start long-poll waiting up to 3s; publish updated bundle after 100ms.
 	go func() {
 		time.Sleep(100 * time.Millisecond)
 		nextProv, _ := router.NewProvider(&config.RouteConfig{
@@ -302,7 +303,14 @@ func TestModelsLongPollWakesOnRouteSwap(t *testing.T) {
 				}},
 			}},
 		})
-		rtHandle.Swap(nextProv)
+		prev := bundles.Load()
+		bundles.Publish(&bundle.RuntimeBundle{
+			Generation: prev.Generation + 1,
+			Routes:     prev.Routes.Apply(map[string]*router.Provider{"ai_routes": nextProv}, nil),
+			AIGW:       prev.AIGW,
+			Clusters:   prev.Clusters,
+			Secrets:    prev.Secrets,
+		})
 	}()
 
 	waitHdrs := voyhttp.HeaderMap{}
