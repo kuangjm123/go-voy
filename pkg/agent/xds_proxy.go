@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 )
 
@@ -68,6 +69,14 @@ func (p *XDSProxy) Start() (string, error) {
 	p.srv = grpc.NewServer(
 		grpc.MaxRecvMsgSize(xdsProxyMaxMsgSize),
 		grpc.MaxSendMsgSize(xdsProxyMaxMsgSize),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    30 * time.Second,
+			Timeout: 10 * time.Second,
+		}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             15 * time.Second,
+			PermitWithoutStream: true,
+		}),
 	)
 	discoveryv3.RegisterAggregatedDiscoveryServiceServer(p.srv, p)
 	go func() {
@@ -109,6 +118,11 @@ func (p *XDSProxy) DeltaAggregatedResources(down discoveryv3.AggregatedDiscovery
 			grpc.MaxCallRecvMsgSize(xdsProxyMaxMsgSize),
 			grpc.MaxCallSendMsgSize(xdsProxyMaxMsgSize),
 		),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                30 * time.Second,
+			Timeout:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
 	}, p.dialOpts...)
 
 	conn, err := grpc.NewClient(p.upstreamAddr, dialOpts...)
@@ -187,5 +201,3 @@ func (p *XDSProxy) DeltaAggregatedResources(down discoveryv3.AggregatedDiscovery
 		}
 	}
 }
-
-var _ = time.Second
