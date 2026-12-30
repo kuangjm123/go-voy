@@ -61,6 +61,7 @@ func BuildAttemptPlan(
 			CredentialSecret:  t.CredentialSecret,
 			UpstreamModel:     ResolveUpstreamModel(t, route, requestedModel),
 			SupportsStreaming: info.SupportsStreaming,
+			Supply:            t.Supply,
 		})
 	}
 

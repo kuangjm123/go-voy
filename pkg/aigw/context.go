@@ -38,6 +38,7 @@ type AttemptCandidate struct {
 	CredentialSecret  string
 	UpstreamModel     string
 	SupportsStreaming bool
+	Supply            TargetSupplyLimits
 }
 
 // RouteGroupContext attaches L3 RouteGroup orchestration state to a RequestContext.
@@ -110,4 +111,12 @@ type AttemptExecutor interface {
 	RecordCooldown(candidate AttemptCandidate, upstreamModel string, scope CooldownScope, d time.Duration)
 	RecordAttemptResult(provider string, statusCode int, err error)
 	RecordFallback(fromProvider, toProvider, reason string)
+}
+
+// SupplyAwareExecutor is an optional extension of AttemptExecutor that enforces
+// supply-side per-attempt AIMD concurrency, static RPM/TPM fallback, and team
+// share fairness. When a target is supply-limited, the router skips it and
+// fails over to the next Target; when all Targets are exhausted, returns 503 + Retry-After.
+type SupplyAwareExecutor interface {
+	AcquireSupplyAttempt(candidate AttemptCandidate) (release func(statusCode int, actualTokens int64, latency time.Duration, err error), ok bool, reason string)
 }

@@ -16,6 +16,7 @@ const (
 // unmodified tables and unmodified buckets without full-map cloning.
 type RuntimeSnapshot struct {
 	Generation       uint64
+	Teams            *cowmap.Map[*Team]
 	TeamMembers      *cowmap.Map[*TeamMember]
 	VirtualKeys      *cowmap.Map[*VirtualKey] // indexed by key_id
 	Pools            *cowmap.Map[*ProviderPool]
@@ -24,12 +25,15 @@ type RuntimeSnapshot struct {
 	Quotas           *cowmap.Map[*QuotaPolicy]
 	RouteGroups      *cowmap.Map[*routegroup.Group] // indexed by xDS name ("rg/<id>" or "rg/<team>/<id>")
 	ProviderClusters *cowmap.Map[ProviderClusterInfo]
+	PricingCatalog   *PricingCatalog
+	PricingResolver  *RuntimePricing
 }
 
 // NewEmptySnapshot creates an empty immutable RuntimeSnapshot at generation gen.
 func NewEmptySnapshot(gen uint64) *RuntimeSnapshot {
 	return &RuntimeSnapshot{
 		Generation:       gen,
+		Teams:            cowmap.New[*Team](cowBucketsMedium),
 		TeamMembers:      cowmap.New[*TeamMember](cowBucketsMedium),
 		VirtualKeys:      cowmap.New[*VirtualKey](cowBucketsLarge),
 		Pools:            cowmap.New[*ProviderPool](cowBucketsMedium),
@@ -43,22 +47,41 @@ func NewEmptySnapshot(gen uint64) *RuntimeSnapshot {
 
 // StoreTx collects incremental mutations for a single sharded-COW batch update.
 type StoreTx struct {
-	tmUpserts   map[string]*TeamMember
-	tmDeletes   []string
-	vkUpserts   map[string]*VirtualKey
-	vkDeletes   []string
-	poolUpserts map[string]*ProviderPool
-	poolDeletes []string
-	fbUpserts   map[string]*FallbackPolicy
-	fbDeletes   []string
-	rlUpserts   map[string]*RateLimitPolicy
-	rlDeletes   []string
-	qUpserts    map[string]*QuotaPolicy
-	qDeletes    []string
-	rgUpserts   map[string]*routegroup.Group
-	rgDeletes   []string
-	pcUpserts   map[string]ProviderClusterInfo
-	pcDeletes   []string
+	teamUpserts   map[string]*Team
+	teamDeletes   []string
+	tmUpserts     map[string]*TeamMember
+	tmDeletes     []string
+	vkUpserts     map[string]*VirtualKey
+	vkDeletes     []string
+	poolUpserts   map[string]*ProviderPool
+	poolDeletes   []string
+	fbUpserts     map[string]*FallbackPolicy
+	fbDeletes     []string
+	rlUpserts     map[string]*RateLimitPolicy
+	rlDeletes     []string
+	qUpserts      map[string]*QuotaPolicy
+	qDeletes      []string
+	rgUpserts     map[string]*routegroup.Group
+	rgDeletes     []string
+	pcUpserts     map[string]ProviderClusterInfo
+	pcDeletes     []string
+	pricingSet    bool
+	pricingVal    *PricingCatalog
+	pricingEngine *RuntimePricing
+}
+
+func (tx *StoreTx) UpsertTeam(teamID string, t *Team) {
+	if tx.teamUpserts == nil {
+		tx.teamUpserts = make(map[string]*Team)
+	}
+	tx.teamUpserts[teamID] = t
+}
+func (tx *StoreTx) DeleteTeam(teamID string) { tx.teamDeletes = append(tx.teamDeletes, teamID) }
+
+func (tx *StoreTx) SetPricingCatalog(cat *PricingCatalog, resolver *RuntimePricing) {
+	tx.pricingSet = true
+	tx.pricingVal = cat
+	tx.pricingEngine = resolver
 }
 
 func (tx *StoreTx) UpsertTeamMember(name string, tm *TeamMember) {
@@ -131,8 +154,15 @@ func (tx *StoreTx) ApplyTo(base *RuntimeSnapshot, nextGen uint64) *RuntimeSnapsh
 	if base == nil {
 		base = NewEmptySnapshot(0)
 	}
+	pricingCat := base.PricingCatalog
+	pricingRes := base.PricingResolver
+	if tx.pricingSet {
+		pricingCat = tx.pricingVal
+		pricingRes = tx.pricingEngine
+	}
 	return &RuntimeSnapshot{
 		Generation:       nextGen,
+		Teams:            applyCOW(base.Teams, tx.teamUpserts, tx.teamDeletes, cowBucketsMedium),
 		TeamMembers:      applyCOW(base.TeamMembers, tx.tmUpserts, tx.tmDeletes, cowBucketsMedium),
 		VirtualKeys:      applyCOW(base.VirtualKeys, tx.vkUpserts, tx.vkDeletes, cowBucketsLarge),
 		Pools:            applyCOW(base.Pools, tx.poolUpserts, tx.poolDeletes, cowBucketsMedium),
@@ -141,6 +171,8 @@ func (tx *StoreTx) ApplyTo(base *RuntimeSnapshot, nextGen uint64) *RuntimeSnapsh
 		Quotas:           applyCOW(base.Quotas, tx.qUpserts, tx.qDeletes, cowBucketsSmall),
 		RouteGroups:      applyCOW(base.RouteGroups, tx.rgUpserts, tx.rgDeletes, cowBucketsMedium),
 		ProviderClusters: applyCOW(base.ProviderClusters, tx.pcUpserts, tx.pcDeletes, cowBucketsMedium),
+		PricingCatalog:   pricingCat,
+		PricingResolver:  pricingRes,
 	}
 }
 

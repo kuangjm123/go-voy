@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -75,6 +76,31 @@ func (s *Server) ZCard(key string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.zsets[key])
+}
+
+// Set sets a raw key value for test setup (e.g. legacy quota key seeding).
+func (s *Server) Set(key, val string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.kv[key] = val
+}
+
+// GetString returns a raw string value for test assertions.
+func (s *Server) GetString(key string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.kv[key]
+}
+
+// ZScore returns the score of a member in a zset.
+func (s *Server) ZScore(key, member string) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if zs := s.zsets[key]; zs != nil {
+		v, ok := zs[member]
+		return v, ok
+	}
+	return 0, false
 }
 
 // Close stops the server and closes all active client connections.
@@ -201,6 +227,75 @@ func (s *Server) serveConn(c net.Conn) {
 					_, _ = fmt.Fprintf(w, "$%d\r\n%s\r\n", len(val), val)
 				}
 			}
+		case "DEL":
+			if len(args) < 2 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				var deleted int
+				for _, k := range args[1:] {
+					if _, ok := s.kv[k]; ok {
+						delete(s.kv, k)
+						delete(s.exp, k)
+						deleted++
+					}
+					if _, ok := s.hashes[k]; ok {
+						delete(s.hashes, k)
+						deleted++
+					}
+					if _, ok := s.zsets[k]; ok {
+						delete(s.zsets, k)
+						deleted++
+					}
+				}
+				s.mu.Unlock()
+				_, _ = fmt.Fprintf(w, ":%d\r\n", deleted)
+			}
+		case "ZCARD":
+			if len(args) < 2 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				n := len(s.zsets[args[1]])
+				s.mu.Unlock()
+				_, _ = fmt.Fprintf(w, ":%d\r\n", n)
+			}
+		case "ZREMRANGEBYSCORE":
+			if len(args) < 4 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				maxScore, _ := strconv.ParseInt(args[3], 10, 64)
+				s.mu.Lock()
+				var removed int
+				if zs := s.zsets[args[1]]; zs != nil {
+					for m, sc := range zs {
+						if sc <= maxScore {
+							delete(zs, m)
+							removed++
+						}
+					}
+				}
+				s.mu.Unlock()
+				_, _ = fmt.Fprintf(w, ":%d\r\n", removed)
+			}
+		case "MGET":
+			if len(args) < 2 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				_, _ = fmt.Fprintf(w, "*%d\r\n", len(args)-1)
+				for _, k := range args[1:] {
+					val, ok := s.kv[k]
+					if !ok {
+						_, _ = w.WriteString("$-1\r\n")
+					} else {
+						_, _ = fmt.Fprintf(w, "$%d\r\n%s\r\n", len(val), val)
+					}
+				}
+				s.mu.Unlock()
+			}
+		case "EVALSHA":
+			_, _ = w.WriteString("-NOSCRIPT No matching script\r\n")
 		case "EVAL":
 			reply := s.handleEval(args[1:])
 			_, _ = w.WriteString(reply)
@@ -229,14 +324,229 @@ func (s *Server) handleEval(args []string) string {
 	defer s.mu.Unlock()
 
 	switch {
-	case strings.Contains(script, "INCR") && strings.Contains(script, "cur + 1 > limit"):
-		limit, _ := strconv.ParseInt(argv[0], 10, 64)
-		cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
-		if cur+1 > limit {
+	case strings.Contains(script, "AIGW_QUOTA_BACKFILL"):
+		amt, _ := strconv.ParseInt(argv[0], 10, 64)
+		if amt <= 0 {
 			return ":0\r\n"
 		}
-		s.kv[keys[0]] = strconv.FormatInt(cur+1, 10)
+		cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
+		s.kv[keys[0]] = strconv.FormatInt(cur+amt, 10)
 		return ":1\r\n"
+
+	case strings.Contains(script, "AIGW_GCRA_CHECK"):
+		now, _ := strconv.ParseFloat(argv[0], 64)
+		qpm, _ := strconv.ParseFloat(argv[1], 64)
+		burst, _ := strconv.ParseFloat(argv[2], 64)
+		isShadow, _ := strconv.Atoi(argv[3])
+		if qpm <= 0 || burst <= 0 {
+			return "*5\r\n:0\r\n:0\r\n:0\r\n:0\r\n:1000\r\n"
+		}
+		emission := 60000.0 / qpm
+		limitSpan := burst * emission
+		curTat, _ := strconv.ParseFloat(s.kv[keys[0]], 64)
+		baseTat := curTat
+		if baseTat < now {
+			baseTat = now
+		}
+		newTat := baseTat + emission
+		limitAt := now + limitSpan
+		if newTat > limitAt {
+			retryAfter := int64(math.Ceil(newTat - limitAt))
+			if retryAfter < 1 {
+				retryAfter = 1
+			}
+			resetAfter := int64(math.Ceil(curTat - now))
+			if resetAfter < 0 {
+				resetAfter = 0
+			}
+			if isShadow == 1 {
+				return fmt.Sprintf("*5\r\n:1\r\n:1\r\n:0\r\n:%d\r\n:%d\r\n", resetAfter, retryAfter)
+			}
+			return fmt.Sprintf("*5\r\n:0\r\n:0\r\n:0\r\n:%d\r\n:%d\r\n", resetAfter, retryAfter)
+		}
+		s.kv[keys[0]] = strconv.FormatInt(int64(math.Ceil(newTat)), 10)
+		rem := int64(math.Floor((limitAt - newTat) / emission))
+		if rem < 0 {
+			rem = 0
+		}
+		resetAfter := int64(math.Ceil(newTat - now))
+		if resetAfter < 0 {
+			resetAfter = 0
+		}
+		return fmt.Sprintf("*5\r\n:1\r\n:0\r\n:%d\r\n:%d\r\n:0\r\n", rem, resetAfter)
+
+	case strings.Contains(script, "AIGW_GCRA_ROLLBACK"):
+		now, _ := strconv.ParseFloat(argv[0], 64)
+		qpm, _ := strconv.ParseFloat(argv[1], 64)
+		if qpm <= 0 {
+			return ":0\r\n"
+		}
+		curTat, _ := strconv.ParseFloat(s.kv[keys[0]], 64)
+		if curTat <= now {
+			return ":0\r\n"
+		}
+		emission := 60000.0 / qpm
+		newTat := curTat - emission
+		if newTat < now {
+			newTat = now
+		}
+		s.kv[keys[0]] = strconv.FormatInt(int64(math.Ceil(newTat)), 10)
+		return ":1\r\n"
+
+	case strings.Contains(script, "AIGW_CONC_MULTI"):
+		nowMs, _ := strconv.ParseInt(argv[0], 10, 64)
+		expMs, _ := strconv.ParseInt(argv[1], 10, 64)
+		token := argv[2]
+		n, _ := strconv.Atoi(argv[4])
+		zs := s.zsets[keys[0]]
+		if zs == nil {
+			zs = make(map[string]int64)
+			s.zsets[keys[0]] = zs
+		}
+		for m, score := range zs {
+			if score <= nowMs {
+				delete(zs, m)
+			}
+		}
+		cur := int64(len(zs))
+		var breachedIdx int64
+		var shadowMask int64
+		for i := 0; i < n; i++ {
+			lim, _ := strconv.ParseInt(argv[5+i*2], 10, 64)
+			isSh, _ := strconv.Atoi(argv[6+i*2])
+			if cur >= lim {
+				if isSh == 1 {
+					shadowMask += 1 << uint(i)
+				} else if breachedIdx == 0 {
+					breachedIdx = int64(i + 1)
+				}
+			}
+		}
+		if breachedIdx > 0 {
+			return fmt.Sprintf("*4\r\n:0\r\n:%d\r\n:%d\r\n:%d\r\n", cur, breachedIdx, shadowMask)
+		}
+		zs[token] = expMs
+		return fmt.Sprintf("*4\r\n:1\r\n:%d\r\n:0\r\n:%d\r\n", cur+1, shadowMask)
+
+	case strings.Contains(script, "AIGW_CONC_RENEW"):
+		token := argv[0]
+		newExpMs, _ := strconv.ParseInt(argv[1], 10, 64)
+		zs := s.zsets[keys[0]]
+		if zs == nil {
+			return ":0\r\n"
+		}
+		if _, ok := zs[token]; !ok {
+			return ":0\r\n"
+		}
+		zs[token] = newExpMs
+		return ":1\r\n"
+
+	case strings.Contains(script, "AIGW_TPM_MULTI"):
+		h := s.hashes[keys[1]]
+		if h != nil && h["state"] != "" {
+			cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
+			return fmt.Sprintf("*4\r\n:1\r\n:%d\r\n:0\r\n:0\r\n", cur)
+		}
+		est, _ := strconv.ParseInt(argv[0], 10, 64)
+		if est < 0 {
+			return "*4\r\n:0\r\n:0\r\n:1\r\n:0\r\n"
+		}
+		cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
+		n, _ := strconv.Atoi(argv[3])
+		var breachedIdx int64
+		var shadowMask int64
+		for i := 0; i < n; i++ {
+			lim, _ := strconv.ParseInt(argv[4+i*2], 10, 64)
+			isSh, _ := strconv.Atoi(argv[5+i*2])
+			if cur+est > lim {
+				if isSh == 1 {
+					shadowMask += 1 << uint(i)
+				} else if breachedIdx == 0 {
+					breachedIdx = int64(i + 1)
+				}
+			}
+		}
+		if breachedIdx > 0 {
+			return fmt.Sprintf("*4\r\n:0\r\n:%d\r\n:%d\r\n:%d\r\n", cur, breachedIdx, shadowMask)
+		}
+		next := cur + est
+		s.kv[keys[0]] = strconv.FormatInt(next, 10)
+		s.hashes[keys[1]] = map[string]string{
+			"state":     "RESERVED",
+			"estimated": strconv.FormatInt(est, 10),
+		}
+		return fmt.Sprintf("*4\r\n:1\r\n:%d\r\n:0\r\n:%d\r\n", next, shadowMask)
+
+	case strings.Contains(script, "AIGW_QUOTA_MULTI"):
+		cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
+		n, _ := strconv.Atoi(argv[3])
+		h := s.hashes[keys[1]]
+		if h != nil && h["state"] != "" {
+			prevEst, _ := strconv.ParseInt(h["estimated"], 10, 64)
+			sb := int64(0)
+			for i := 0; i < n; i++ {
+				soft, _ := strconv.ParseInt(argv[5+i*4], 10, 64)
+				if soft > 0 && cur >= soft {
+					sb = 1
+				}
+			}
+			return fmt.Sprintf("*6\r\n:1\r\n:%d\r\n:%d\r\n:0\r\n:0\r\n:%d\r\n", prevEst, sb, cur)
+		}
+		est, _ := strconv.ParseInt(argv[0], 10, 64)
+		if est < 0 {
+			return fmt.Sprintf("*6\r\n:0\r\n:0\r\n:0\r\n:1\r\n:0\r\n:%d\r\n", cur)
+		}
+		minEnforceHard := int64(-1)
+		minEnforceHardIdx := int64(0)
+		maxResBreachIdx := int64(0)
+		for i := 0; i < n; i++ {
+			hard, _ := strconv.ParseInt(argv[4+i*4], 10, 64)
+			maxRes, _ := strconv.ParseInt(argv[6+i*4], 10, 64)
+			isSh, _ := strconv.Atoi(argv[7+i*4])
+			if isSh == 0 {
+				if est > maxRes && maxResBreachIdx == 0 {
+					maxResBreachIdx = int64(i + 1)
+				}
+				if minEnforceHard < 0 || hard < minEnforceHard {
+					minEnforceHard = hard
+					minEnforceHardIdx = int64(i + 1)
+				}
+			}
+		}
+		if maxResBreachIdx > 0 {
+			return fmt.Sprintf("*6\r\n:0\r\n:0\r\n:0\r\n:%d\r\n:0\r\n:%d\r\n", maxResBreachIdx, cur)
+		}
+		reserveAmt := est
+		if minEnforceHard >= 0 {
+			if cur >= minEnforceHard {
+				return fmt.Sprintf("*6\r\n:0\r\n:0\r\n:0\r\n:%d\r\n:0\r\n:%d\r\n", minEnforceHardIdx, cur)
+			}
+			remaining := minEnforceHard - cur
+			if remaining < reserveAmt {
+				reserveAmt = remaining
+			}
+		}
+		var shadowMask int64
+		var softBreached int64
+		nextTotal := cur + reserveAmt
+		for i := 0; i < n; i++ {
+			hard, _ := strconv.ParseInt(argv[4+i*4], 10, 64)
+			soft, _ := strconv.ParseInt(argv[5+i*4], 10, 64)
+			isSh, _ := strconv.Atoi(argv[7+i*4])
+			if soft > 0 && nextTotal >= soft {
+				softBreached = 1
+			}
+			if isSh == 1 && nextTotal > hard {
+				shadowMask += 1 << uint(i)
+			}
+		}
+		mainCur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
+		s.kv[keys[0]] = strconv.FormatInt(mainCur+reserveAmt, 10)
+		s.hashes[keys[1]] = map[string]string{
+			"state":     "RESERVED",
+			"estimated": strconv.FormatInt(reserveAmt, 10),
+		}
+		return fmt.Sprintf("*6\r\n:1\r\n:%d\r\n:%d\r\n:0\r\n:%d\r\n:%d\r\n", reserveAmt, softBreached, shadowMask, nextTotal)
 
 	case strings.Contains(script, "ZREMRANGEBYSCORE"):
 		nowMs, _ := strconv.ParseInt(argv[0], 10, 64)
@@ -269,57 +579,6 @@ func (s *Server) handleEval(args []string) string {
 			return ":1\r\n"
 		}
 		return ":0\r\n"
-
-	case strings.Contains(script, "local est = tonumber(ARGV[2])") && strings.Contains(script, "cur + est > limit"):
-		h := s.hashes[keys[1]]
-		if h != nil && h["state"] != "" {
-			return ":1\r\n"
-		}
-		limit, _ := strconv.ParseInt(argv[0], 10, 64)
-		est, _ := strconv.ParseInt(argv[1], 10, 64)
-		cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
-		if cur+est > limit {
-			return ":0\r\n"
-		}
-		s.kv[keys[0]] = strconv.FormatInt(cur+est, 10)
-		s.hashes[keys[1]] = map[string]string{
-			"state":     "RESERVED",
-			"estimated": strconv.FormatInt(est, 10),
-		}
-		return ":1\r\n"
-
-	case strings.Contains(script, "maxRes") && strings.Contains(script, "cur + est > hard"):
-		hard, _ := strconv.ParseInt(argv[0], 10, 64)
-		soft, _ := strconv.ParseInt(argv[1], 10, 64)
-		maxRes, _ := strconv.ParseInt(argv[2], 10, 64)
-		est, _ := strconv.ParseInt(argv[3], 10, 64)
-		h := s.hashes[keys[1]]
-		if h != nil && h["state"] != "" {
-			cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
-			sb := int64(0)
-			if soft > 0 && cur >= soft {
-				sb = 1
-			}
-			return fmt.Sprintf("*2\r\n:1\r\n:%d\r\n", sb)
-		}
-		if est > maxRes {
-			return "*2\r\n:0\r\n:0\r\n"
-		}
-		cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
-		if cur+est > hard {
-			return "*2\r\n:0\r\n:0\r\n"
-		}
-		next := cur + est
-		s.kv[keys[0]] = strconv.FormatInt(next, 10)
-		s.hashes[keys[1]] = map[string]string{
-			"state":     "RESERVED",
-			"estimated": strconv.FormatInt(est, 10),
-		}
-		sb := int64(0)
-		if soft > 0 && next >= soft {
-			sb = 1
-		}
-		return fmt.Sprintf("*2\r\n:1\r\n:%d\r\n", sb)
 
 	case strings.Contains(script, "'SETTLED'"):
 		h := s.hashes[keys[1]]

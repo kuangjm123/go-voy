@@ -41,7 +41,6 @@ func TestRedisMultiReplicaQuotaAndLease(t *testing.T) {
 	limit := uint32(3)
 	rl := &aigw.RateLimitPolicy{
 		Name:        "ratelimit/it-" + suffix,
-		Scope:       aigw.ScopeTeam,
 		Concurrency: &limit,
 		FailureMode: aigw.FailClosed,
 		Backend:     aigw.BackendRedis,
@@ -55,14 +54,21 @@ func TestRedisMultiReplicaQuotaAndLease(t *testing.T) {
 		eng := replicas[i%len(replicas)]
 		go func() {
 			defer wg.Done()
-			lease, allowed, err := eng.AcquireConcurrency(ctx, rl, "team-it", 5*time.Second)
+			res, err := eng.AcquireStage2(ctx, policy.Stage2Request{
+				Concurrency: []policy.ConcurrencyBucketRequest{{
+					Layer: policy.LayerTeam, Subject: "team-it-" + suffix, TTL: 5 * time.Second,
+					Policies: []*aigw.RateLimitPolicy{rl},
+				}},
+			})
 			if err != nil {
-				t.Errorf("AcquireConcurrency: %v", err)
+				t.Errorf("AcquireStage2: %v", err)
 				return
 			}
-			if allowed {
+			if res.Allowed {
 				admitted.Add(1)
-				leases <- lease
+				for _, l := range res.ConcLeases {
+					leases <- l
+				}
 			}
 		}()
 	}
@@ -73,18 +79,25 @@ func TestRedisMultiReplicaQuotaAndLease(t *testing.T) {
 		t.Fatalf("expected exactly %d concurrent leases across 3 replicas, got %d", limit, admitted.Load())
 	}
 
+	var toRelease []*policy.ConcurrencyLease
 	for l := range leases {
-		if err := replicas[0].ReleaseConcurrency(ctx, l); err != nil {
-			t.Fatalf("ReleaseConcurrency: %v", err)
-		}
+		toRelease = append(toRelease, l)
+	}
+	if err := replicas[0].FinalizeBatch(ctx, toRelease, nil, nil, policy.QuotaReleased, 0, 0); err != nil {
+		t.Fatalf("FinalizeBatch release: %v", err)
 	}
 
 	// After releasing all leases, a new lease must succeed immediately.
-	lease, allowed, err := replicas[1].AcquireConcurrency(ctx, rl, "team-it", 5*time.Second)
-	if err != nil || !allowed {
-		t.Fatalf("expected lease after full release, allowed=%v err=%v", allowed, err)
+	res, err := replicas[1].AcquireStage2(ctx, policy.Stage2Request{
+		Concurrency: []policy.ConcurrencyBucketRequest{{
+			Layer: policy.LayerTeam, Subject: "team-it-" + suffix, TTL: 5 * time.Second,
+			Policies: []*aigw.RateLimitPolicy{rl},
+		}},
+	})
+	if err != nil || !res.Allowed {
+		t.Fatalf("expected lease after full release, res=%+v err=%v", res, err)
 	}
-	_ = replicas[2].ReleaseConcurrency(ctx, lease)
+	_ = replicas[2].FinalizeBatch(ctx, res.ConcLeases, nil, nil, policy.QuotaReleased, 0, 0)
 
 	// Quota hard-limit atomicity across replicas.
 	quotaPol := &aigw.QuotaPolicy{
@@ -92,7 +105,7 @@ func TestRedisMultiReplicaQuotaAndLease(t *testing.T) {
 		Unit:           aigw.UnitTokens,
 		Period:         aigw.PeriodDaily,
 		Timezone:       "UTC",
-		HardLimit:      100,
+		HardLimit:      80,
 		MaxReservation: 50,
 		FailureMode:    aigw.FailClosed,
 	}
@@ -104,18 +117,25 @@ func TestRedisMultiReplicaQuotaAndLease(t *testing.T) {
 		idx := i
 		go func() {
 			defer wg.Done()
-			_, ok, err := eng.ReserveQuota(ctx, quotaPol, "team-q", fmt.Sprintf("res-%s-%d", suffix, idx), 40, now)
+			r, err := eng.AcquireStage2(ctx, policy.Stage2Request{
+				Quotas: []policy.QuotaLedgerRequest{{
+					Layer: policy.LayerTeam, StableID: "team-q-" + suffix,
+					ReservationID: fmt.Sprintf("res-%s-%d", suffix, idx),
+					Unit: aigw.UnitTokens, Period: aigw.PeriodDaily, Timezone: "UTC",
+					Estimated: 40, Now: now, Policies: []*aigw.QuotaPolicy{quotaPol},
+				}},
+			})
 			if err != nil {
-				t.Errorf("ReserveQuota: %v", err)
+				t.Errorf("AcquireStage2 quota: %v", err)
 				return
 			}
-			if ok {
+			if r.Allowed {
 				qAllowed.Add(1)
 			}
 		}()
 	}
 	wg.Wait()
 	if qAllowed.Load() != 2 {
-		t.Fatalf("expected exactly 2 quota reservations of 40 against limit 100, got %d", qAllowed.Load())
+		t.Fatalf("expected exactly 2 quota reservations of 40 against limit 80, got %d", qAllowed.Load())
 	}
 }

@@ -82,12 +82,20 @@ func (m *Metrics) RecordAuthFailure(reason string) {
 	m.scope.Counter("auth_failure_total." + sanitizeLabel(reason)).Inc()
 }
 
-// RecordRateLimited increments aigw.rate_limited_total.<scope>.
-func (m *Metrics) RecordRateLimited(scope RateLimitScope) {
+// RecordRateLimitedLayer increments aigw.rate_limited_total.<layer>.
+func (m *Metrics) RecordRateLimitedLayer(layer string) {
 	if m == nil {
 		return
 	}
-	m.scope.Counter("rate_limited_total." + sanitizeLabel(scope.String())).Inc()
+	m.scope.Counter("rate_limited_total." + sanitizeLabel(layer)).Inc()
+}
+
+// RecordShadowBreach increments aigw.policy_shadow_breach_total.<policy>.
+func (m *Metrics) RecordShadowBreach(policyName string) {
+	if m == nil {
+		return
+	}
+	m.scope.Counter("policy_shadow_breach_total." + sanitizeLabel(policyName)).Inc()
 }
 
 // RecordQuotaRejected increments aigw.quota_rejected_total.

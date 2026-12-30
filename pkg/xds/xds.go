@@ -23,6 +23,8 @@ const (
 func SecretKey(name string) string         { return "secret/" + name }
 func ClusterKey(name string) string        { return "cluster/" + name }
 func EndpointKey(clusterName string) string { return "endpoint/" + clusterName }
+func TeamKey(teamID string) string           { return ensurePrefix("team/", teamID) }
+func PricingCatalogKey(name string) string { return ensurePrefix("pricing/", name) }
 func TeamMemberKey(teamID, memberID string) string {
 	return "tm/" + teamID + "/" + memberID
 }

@@ -87,6 +87,8 @@ type Resource struct {
 	//   secret/<name>
 	//   cluster/<name>
 	//   endpoint/<cluster_name>
+	//   team/<team_id>
+	//   pricing/default
 	//   tm/<team_id>/<member_id>
 	//   ratelimit/<name>
 	//   quota/<name>
@@ -111,6 +113,8 @@ type Resource struct {
 	//	*Resource_VirtualKey
 	//	*Resource_Route
 	//	*Resource_Listener
+	//	*Resource_TeamConfig
+	//	*Resource_PricingCatalog
 	Kind          isResource_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -268,6 +272,24 @@ func (x *Resource) GetListener() *ListenerResource {
 	return nil
 }
 
+func (x *Resource) GetTeamConfig() *TeamConfig {
+	if x != nil {
+		if x, ok := x.Kind.(*Resource_TeamConfig); ok {
+			return x.TeamConfig
+		}
+	}
+	return nil
+}
+
+func (x *Resource) GetPricingCatalog() *PricingCatalog {
+	if x != nil {
+		if x, ok := x.Kind.(*Resource_PricingCatalog); ok {
+			return x.PricingCatalog
+		}
+	}
+	return nil
+}
+
 type isResource_Kind interface {
 	isResource_Kind()
 }
@@ -320,6 +342,14 @@ type Resource_Listener struct {
 	Listener *ListenerResource `protobuf:"bytes,13,opt,name=listener,proto3,oneof"`
 }
 
+type Resource_TeamConfig struct {
+	TeamConfig *TeamConfig `protobuf:"bytes,14,opt,name=team_config,json=teamConfig,proto3,oneof"`
+}
+
+type Resource_PricingCatalog struct {
+	PricingCatalog *PricingCatalog `protobuf:"bytes,15,opt,name=pricing_catalog,json=pricingCatalog,proto3,oneof"`
+}
+
 func (*Resource_Secret) isResource_Kind() {}
 
 func (*Resource_Cluster) isResource_Kind() {}
@@ -343,6 +373,10 @@ func (*Resource_VirtualKey) isResource_Kind() {}
 func (*Resource_Route) isResource_Kind() {}
 
 func (*Resource_Listener) isResource_Kind() {}
+
+func (*Resource_TeamConfig) isResource_Kind() {}
+
+func (*Resource_PricingCatalog) isResource_Kind() {}
 
 // SecretResource 承载受控下发的敏感凭证（仅下发给 NodeGrant 授权且引用的节点）。
 type SecretResource struct {
@@ -1249,7 +1283,7 @@ var File_aigw_v1_resource_proto protoreflect.FileDescriptor
 
 const file_aigw_v1_resource_proto_rawDesc = "" +
 	"\n" +
-	"\x16aigw/v1/resource.proto\x12\rgovoy.aigw.v1\x1a\x14aigw/v1/config.proto\x1a\x1egoogle/protobuf/duration.proto\"\xb6\x06\n" +
+	"\x16aigw/v1/resource.proto\x12\rgovoy.aigw.v1\x1a\x14aigw/v1/config.proto\x1a\x1egoogle/protobuf/duration.proto\"\xbe\a\n" +
 	"\bResource\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x127\n" +
 	"\x06secret\x18\x02 \x01(\v2\x1d.govoy.aigw.v1.SecretResourceH\x00R\x06secret\x12:\n" +
@@ -1267,7 +1301,10 @@ const file_aigw_v1_resource_proto_rawDesc = "" +
 	"\vvirtual_key\x18\v \x01(\v2\x1f.govoy.aigw.v1.VirtualKeyConfigH\x00R\n" +
 	"virtualKey\x124\n" +
 	"\x05route\x18\f \x01(\v2\x1c.govoy.aigw.v1.RouteResourceH\x00R\x05route\x12=\n" +
-	"\blistener\x18\r \x01(\v2\x1f.govoy.aigw.v1.ListenerResourceH\x00R\blistenerB\x06\n" +
+	"\blistener\x18\r \x01(\v2\x1f.govoy.aigw.v1.ListenerResourceH\x00R\blistener\x12<\n" +
+	"\vteam_config\x18\x0e \x01(\v2\x19.govoy.aigw.v1.TeamConfigH\x00R\n" +
+	"teamConfig\x12H\n" +
+	"\x0fpricing_catalog\x18\x0f \x01(\v2\x1d.govoy.aigw.v1.PricingCatalogH\x00R\x0epricingCatalogB\x06\n" +
 	"\x04kind\"\xd2\x02\n" +
 	"\x0eSecretResource\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x126\n" +
@@ -1412,9 +1449,11 @@ var file_aigw_v1_resource_proto_goTypes = []any{
 	(*FallbackPolicy)(nil),        // 18: govoy.aigw.v1.FallbackPolicy
 	(*RouteGroupConfig)(nil),      // 19: govoy.aigw.v1.RouteGroupConfig
 	(*VirtualKeyConfig)(nil),      // 20: govoy.aigw.v1.VirtualKeyConfig
-	(*durationpb.Duration)(nil),   // 21: google.protobuf.Duration
-	(*ProviderClusterConfig)(nil), // 22: govoy.aigw.v1.ProviderClusterConfig
-	(*AiRouteConfig)(nil),         // 23: govoy.aigw.v1.AiRouteConfig
+	(*TeamConfig)(nil),            // 21: govoy.aigw.v1.TeamConfig
+	(*PricingCatalog)(nil),        // 22: govoy.aigw.v1.PricingCatalog
+	(*durationpb.Duration)(nil),   // 23: google.protobuf.Duration
+	(*ProviderClusterConfig)(nil), // 24: govoy.aigw.v1.ProviderClusterConfig
+	(*AiRouteConfig)(nil),         // 25: govoy.aigw.v1.AiRouteConfig
 }
 var file_aigw_v1_resource_proto_depIdxs = []int32{
 	2,  // 0: govoy.aigw.v1.Resource.secret:type_name -> govoy.aigw.v1.SecretResource
@@ -1429,27 +1468,29 @@ var file_aigw_v1_resource_proto_depIdxs = []int32{
 	20, // 9: govoy.aigw.v1.Resource.virtual_key:type_name -> govoy.aigw.v1.VirtualKeyConfig
 	9,  // 10: govoy.aigw.v1.Resource.route:type_name -> govoy.aigw.v1.RouteResource
 	10, // 11: govoy.aigw.v1.Resource.listener:type_name -> govoy.aigw.v1.ListenerResource
-	0,  // 12: govoy.aigw.v1.SecretResource.kind:type_name -> govoy.aigw.v1.SecretResource.Kind
-	11, // 13: govoy.aigw.v1.SocketEndpoint.metadata:type_name -> govoy.aigw.v1.SocketEndpoint.MetadataEntry
-	21, // 14: govoy.aigw.v1.ClusterResource.connect_timeout:type_name -> google.protobuf.Duration
-	22, // 15: govoy.aigw.v1.ClusterResource.provider:type_name -> govoy.aigw.v1.ProviderClusterConfig
-	3,  // 16: govoy.aigw.v1.ClusterResource.static_endpoints:type_name -> govoy.aigw.v1.SocketEndpoint
-	3,  // 17: govoy.aigw.v1.EndpointResource.endpoints:type_name -> govoy.aigw.v1.SocketEndpoint
-	6,  // 18: govoy.aigw.v1.RouteMatch.headers:type_name -> govoy.aigw.v1.HeaderMatcher
-	21, // 19: govoy.aigw.v1.RouteRetryPolicy.per_try_timeout:type_name -> google.protobuf.Duration
-	7,  // 20: govoy.aigw.v1.RouteResource.match:type_name -> govoy.aigw.v1.RouteMatch
-	21, // 21: govoy.aigw.v1.RouteResource.timeout:type_name -> google.protobuf.Duration
-	8,  // 22: govoy.aigw.v1.RouteResource.retry_policy:type_name -> govoy.aigw.v1.RouteRetryPolicy
-	12, // 23: govoy.aigw.v1.RouteResource.request_headers_to_add:type_name -> govoy.aigw.v1.RouteResource.RequestHeadersToAddEntry
-	13, // 24: govoy.aigw.v1.RouteResource.response_headers_to_add:type_name -> govoy.aigw.v1.RouteResource.ResponseHeadersToAddEntry
-	23, // 25: govoy.aigw.v1.RouteResource.ai:type_name -> govoy.aigw.v1.AiRouteConfig
-	21, // 26: govoy.aigw.v1.ListenerResource.request_timeout:type_name -> google.protobuf.Duration
-	21, // 27: govoy.aigw.v1.ListenerResource.idle_timeout:type_name -> google.protobuf.Duration
-	28, // [28:28] is the sub-list for method output_type
-	28, // [28:28] is the sub-list for method input_type
-	28, // [28:28] is the sub-list for extension type_name
-	28, // [28:28] is the sub-list for extension extendee
-	0,  // [0:28] is the sub-list for field type_name
+	21, // 12: govoy.aigw.v1.Resource.team_config:type_name -> govoy.aigw.v1.TeamConfig
+	22, // 13: govoy.aigw.v1.Resource.pricing_catalog:type_name -> govoy.aigw.v1.PricingCatalog
+	0,  // 14: govoy.aigw.v1.SecretResource.kind:type_name -> govoy.aigw.v1.SecretResource.Kind
+	11, // 15: govoy.aigw.v1.SocketEndpoint.metadata:type_name -> govoy.aigw.v1.SocketEndpoint.MetadataEntry
+	23, // 16: govoy.aigw.v1.ClusterResource.connect_timeout:type_name -> google.protobuf.Duration
+	24, // 17: govoy.aigw.v1.ClusterResource.provider:type_name -> govoy.aigw.v1.ProviderClusterConfig
+	3,  // 18: govoy.aigw.v1.ClusterResource.static_endpoints:type_name -> govoy.aigw.v1.SocketEndpoint
+	3,  // 19: govoy.aigw.v1.EndpointResource.endpoints:type_name -> govoy.aigw.v1.SocketEndpoint
+	6,  // 20: govoy.aigw.v1.RouteMatch.headers:type_name -> govoy.aigw.v1.HeaderMatcher
+	23, // 21: govoy.aigw.v1.RouteRetryPolicy.per_try_timeout:type_name -> google.protobuf.Duration
+	7,  // 22: govoy.aigw.v1.RouteResource.match:type_name -> govoy.aigw.v1.RouteMatch
+	23, // 23: govoy.aigw.v1.RouteResource.timeout:type_name -> google.protobuf.Duration
+	8,  // 24: govoy.aigw.v1.RouteResource.retry_policy:type_name -> govoy.aigw.v1.RouteRetryPolicy
+	12, // 25: govoy.aigw.v1.RouteResource.request_headers_to_add:type_name -> govoy.aigw.v1.RouteResource.RequestHeadersToAddEntry
+	13, // 26: govoy.aigw.v1.RouteResource.response_headers_to_add:type_name -> govoy.aigw.v1.RouteResource.ResponseHeadersToAddEntry
+	25, // 27: govoy.aigw.v1.RouteResource.ai:type_name -> govoy.aigw.v1.AiRouteConfig
+	23, // 28: govoy.aigw.v1.ListenerResource.request_timeout:type_name -> google.protobuf.Duration
+	23, // 29: govoy.aigw.v1.ListenerResource.idle_timeout:type_name -> google.protobuf.Duration
+	30, // [30:30] is the sub-list for method output_type
+	30, // [30:30] is the sub-list for method input_type
+	30, // [30:30] is the sub-list for extension type_name
+	30, // [30:30] is the sub-list for extension extendee
+	0,  // [0:30] is the sub-list for field type_name
 }
 
 func init() { file_aigw_v1_resource_proto_init() }
@@ -1471,6 +1512,8 @@ func file_aigw_v1_resource_proto_init() {
 		(*Resource_VirtualKey)(nil),
 		(*Resource_Route)(nil),
 		(*Resource_Listener)(nil),
+		(*Resource_TeamConfig)(nil),
+		(*Resource_PricingCatalog)(nil),
 	}
 	file_aigw_v1_resource_proto_msgTypes[5].OneofWrappers = []any{}
 	file_aigw_v1_resource_proto_msgTypes[9].OneofWrappers = []any{}

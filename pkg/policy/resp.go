@@ -109,6 +109,145 @@ func (c *respClient) Eval(ctx context.Context, script string, keys []string, arg
 	return val, err
 }
 
+// evalCmd describes one Lua script invocation inside a pipelined batch.
+type evalCmd struct {
+	script string
+	keys   []string
+	args   []string
+}
+
+// evalReply holds the value or error for one command in EvalPipeline.
+type evalReply struct {
+	val any
+	err error
+}
+
+// EvalPipeline executes multiple Lua scripts in a single Redis round-trip via
+// pipelining, automatically retrying any NOSCRIPT replies with full EVAL.
+func (c *respClient) EvalPipeline(ctx context.Context, cmds []evalCmd) ([]evalReply, error) {
+	if len(cmds) == 0 {
+		return nil, nil
+	}
+	rawCmds := make([][]string, len(cmds))
+	for i, ec := range cmds {
+		sum := sha1.Sum([]byte(ec.script))
+		sha := hex.EncodeToString(sum[:])
+		cmd := make([]string, 0, 3+len(ec.keys)+len(ec.args))
+		cmd = append(cmd, "EVALSHA", sha, strconv.Itoa(len(ec.keys)))
+		cmd = append(cmd, ec.keys...)
+		cmd = append(cmd, ec.args...)
+		rawCmds[i] = cmd
+	}
+
+	replies, err := c.doPipeline(ctx, rawCmds)
+	if err != nil {
+		return nil, err
+	}
+
+	// Retry any NOSCRIPT / unknown command EVALSHA items in a single fallback pipeline.
+	var retryIdx []int
+	var retryCmds [][]string
+	for i, rep := range replies {
+		if rep.err != nil && (strings.Contains(rep.err.Error(), "NOSCRIPT") || strings.Contains(rep.err.Error(), "unknown command")) {
+			ec := cmds[i]
+			cmd := make([]string, 0, 3+len(ec.keys)+len(ec.args))
+			cmd = append(cmd, "EVAL", ec.script, strconv.Itoa(len(ec.keys)))
+			cmd = append(cmd, ec.keys...)
+			cmd = append(cmd, ec.args...)
+			retryIdx = append(retryIdx, i)
+			retryCmds = append(retryCmds, cmd)
+		}
+	}
+	if len(retryCmds) > 0 {
+		retryReplies, err := c.doPipeline(ctx, retryCmds)
+		if err != nil {
+			return nil, err
+		}
+		for j, idx := range retryIdx {
+			replies[idx] = retryReplies[j]
+		}
+	}
+	return replies, nil
+}
+
+func (c *respClient) doPipeline(ctx context.Context, cmds [][]string) ([]evalReply, error) {
+	rc, err := c.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	reusable := false
+	done := make(chan struct{})
+	watcherDone := make(chan struct{})
+	defer func() {
+		close(done)
+		<-watcherDone
+		if !reusable {
+			_ = rc.conn.Close()
+			return
+		}
+		_ = rc.conn.SetDeadline(time.Time{})
+		c.release(rc)
+	}()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = rc.conn.SetDeadline(deadline)
+	}
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			_ = rc.conn.SetDeadline(time.Now())
+		case <-done:
+		}
+	}()
+
+	for _, args := range cmds {
+		if err := writeRESPCommandNoFlush(rc.w, args...); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+	}
+	if err := rc.w.Flush(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+
+	out := make([]evalReply, len(cmds))
+	for i := range cmds {
+		val, err := readRESPValue(rc.r)
+		if err != nil {
+			if strings.HasPrefix(err.Error(), "redis: ") {
+				// Redis protocol-level error (e.g. NOSCRIPT); stream stays aligned.
+				out[i] = evalReply{err: err}
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		out[i] = evalReply{val: val}
+	}
+	reusable = true
+	return out, nil
+}
+
+func writeRESPCommandNoFlush(w *bufio.Writer, args ...string) error {
+	if _, err := fmt.Fprintf(w, "*%d\r\n", len(args)); err != nil {
+		return err
+	}
+	for _, a := range args {
+		if _, err := fmt.Fprintf(w, "$%d\r\n%s\r\n", len(a), a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *respClient) do(ctx context.Context, args ...string) (any, error) {
 	rc, err := c.acquire(ctx)
 	if err != nil {

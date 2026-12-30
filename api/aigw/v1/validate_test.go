@@ -37,10 +37,9 @@ func TestValidExamplesPassValidation(t *testing.T) {
 		{
 			name: "ai_route_config",
 			msg: &aigwv1.AiRouteConfig{
-				ProviderPool:    "pool/openai_primary",
-				FallbackPolicy:  "fallback/openai_to_selfhosted",
-				RateLimitPolicy: "ratelimit/team_standard",
-				QuotaPolicy:     "quota/team_monthly",
+				ProviderPool:      "pool/openai_primary",
+				FallbackPolicy:    "fallback/openai_to_selfhosted",
+				RateLimitPolicies: []string{"ratelimit/team_standard"},
 				ModelRoutes: []*aigwv1.ModelRoute{
 					{Model: "gpt-4o", ProviderPool: "pool/openai_primary"},
 					{Model: "*", ProviderPool: "pool/selfhosted"},
@@ -122,7 +121,7 @@ func TestInvalidExamplesRejected(t *testing.T) {
 			},
 		},
 		{
-			name: "virtual_key/bad_quota_ref",
+			name: "virtual_key/bad_ratelimit_ref",
 			msg: &aigwv1.VirtualKeyConfig{
 				Name:     "vk/vk_0123456789abcdef",
 				KeyId:    "vk_0123456789abcdef",
@@ -134,8 +133,8 @@ func TestInvalidExamplesRejected(t *testing.T) {
 					SecretName: "aigw/vkey-hmac",
 					Digest:     hmacDigest(),
 				},
-				Status:      aigwv1.Status_STATUS_ACTIVE,
-				QuotaPolicy: "wrong_prefix/team_monthly",
+				Status:            aigwv1.Status_STATUS_ACTIVE,
+				RateLimitPolicies: []string{"wrong_prefix/team_standard"},
 			},
 		},
 
@@ -212,7 +211,6 @@ func TestInvalidExamplesRejected(t *testing.T) {
 			name: "rate_limit_policy/unspecified_failure_mode",
 			msg: &aigwv1.RateLimitPolicy{
 				Name:        "ratelimit/no_fail_mode",
-				Scope:       aigwv1.RateLimitPolicy_SCOPE_KEY,
 				Qpm:         proto.Uint64(60),
 				Backend:     aigwv1.RateLimitPolicy_BACKEND_REDIS,
 				FailureMode: aigwv1.FailureMode_FAILURE_MODE_UNSPECIFIED,
@@ -222,7 +220,6 @@ func TestInvalidExamplesRejected(t *testing.T) {
 			name: "rate_limit_policy/zero_qpm",
 			msg: &aigwv1.RateLimitPolicy{
 				Name:        "ratelimit/zero_qpm",
-				Scope:       aigwv1.RateLimitPolicy_SCOPE_KEY,
 				Qpm:         proto.Uint64(0),
 				Backend:     aigwv1.RateLimitPolicy_BACKEND_REDIS,
 				FailureMode: aigwv1.FailureMode_FAIL_CLOSED,
@@ -232,7 +229,6 @@ func TestInvalidExamplesRejected(t *testing.T) {
 			name: "rate_limit_policy/tpm_without_estimation",
 			msg: &aigwv1.RateLimitPolicy{
 				Name:        "ratelimit/no_est",
-				Scope:       aigwv1.RateLimitPolicy_SCOPE_TEAM,
 				Tpm:         proto.Uint64(10000),
 				Backend:     aigwv1.RateLimitPolicy_BACKEND_REDIS,
 				FailureMode: aigwv1.FailureMode_FAIL_CLOSED,

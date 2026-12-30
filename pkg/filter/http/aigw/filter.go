@@ -6,6 +6,7 @@ package aigwfilter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	nethttp "net/http"
 	"strconv"
@@ -18,7 +19,6 @@ import (
 	"go-voy/pkg/aigw"
 	"go-voy/pkg/aigw/codec"
 	"go-voy/pkg/bundle"
-	"go-voy/pkg/config"
 	"go-voy/pkg/guardrails"
 	voyhttp "go-voy/pkg/http"
 	"go-voy/pkg/policy"
@@ -50,9 +50,13 @@ type Dependencies struct {
 	Security        *aigw.SecurityPolicy
 	Guardrails      *guardrails.Chain
 	Cache           *aigw.ResponseCache
-	Adaptive        *aigw.AdaptiveTracker
-	RouteEngine     *rgruntime.Engine
-	RequireAuth     bool
+	Adaptive               *aigw.AdaptiveTracker
+	Supply                 *aigw.SupplyController
+	Overload               *aigw.NodeOverloadGuard
+	RouteEngine            *rgruntime.Engine
+	RequireAuth            bool
+	RequireTeamConfig      bool
+	CustomSubjectExtractor func(req *voyhttp.Request) string
 }
 
 // NewFactory creates the go_voy.filters.http.aigw HTTP filter factory.
@@ -93,6 +97,14 @@ type filter struct {
 	concLeases       []*policy.ConcurrencyLease
 	tpmRes           []*policy.TPMReservation
 	quotaRes         []*policy.QuotaReservation
+	vkGCRAResults    []*policy.GCRAResult
+	routeGCRAResults []*policy.GCRAResult
+	concTTL          time.Duration
+	lastConcRenew    time.Time
+	renewInFlight    atomic.Bool
+	finalized        atomic.Bool
+	releaseOverload  func()
+	pricingResolver  *aigw.RuntimePricing
 	reserveEmitted   bool
 	reservedMicros   int64
 	reservedCurr     string
@@ -136,6 +148,18 @@ func (f *filter) resolveProvider(b *bundle.RuntimeBundle) *router.Provider {
 func (f *filter) DecodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, endStream bool) voyhttp.FilterHeadersStatus {
 	f.startedAt = time.Now()
 	f.requestUUID = aigw.NewUUIDv4()
+
+	// 0. Pure node-local overload protection (zero Redis dependency).
+	if f.deps.Overload != nil {
+		rel, ok, _ := f.deps.Overload.TryAdmit()
+		if !ok {
+			hdrs := voyhttp.HeaderMap{}
+			hdrs.Set("Retry-After", "1")
+			f.sendAIError(ctx, 503, "gateway node overloaded", "server_error", "service_overloaded", hdrs)
+			return voyhttp.StopIterationHeaders
+		}
+		f.releaseOverload = rel
+	}
 	if ctx.Request != nil {
 		f.apiPath = ctx.Request.Path
 		f.downstreamProto = codec.DetectDownstreamProtocol(f.apiPath, func(k string) string {
@@ -295,6 +319,77 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		return voyhttp.StopIterationData
 	}
 
+	// Lock-free read from the SAME per-request immutable RuntimeBundle captured
+	// at DecodeHeaders so auth, teams, pricing, rate-limits, quotas, RouteGroup,
+	// pools, and fallback policies all come from one coherent Generation.
+	snap := b.AIGW
+	snapGen := snap.Generation
+	f.configGen = snapGen
+	f.pricingResolver = snap.PricingResolver
+	if f.pricingResolver == nil {
+		f.pricingResolver = aigw.DefaultRuntimePricing()
+	}
+
+	now := time.Now()
+	cp, missingPol, teamAuthErr := f.collectAllPolicies(snap, aiRoute, meta.Model)
+	if teamAuthErr != nil {
+		f.deps.Metrics.RecordAuthFailure(teamAuthErr.Reason)
+		f.sendAIError(ctx, teamAuthErr.StatusCode, teamAuthErr.Message, "permission_error", teamAuthErr.Code, nil)
+		f.finalize()
+		return voyhttp.StopIterationData
+	}
+	// Fail-Closed: never bypass rate-limit or quota enforcement if TeamConfig
+	// or a referenced policy is missing.
+	if missingPol != "" {
+		f.sendAIError(ctx, 503, fmt.Sprintf("referenced policy %q is unavailable", missingPol), "server_error", "policy_unavailable", nil)
+		f.finalize()
+		return voyhttp.StopIterationData
+	}
+
+	// Early model & route validation before Stage 1 / Semantic Cache so unknown
+	// or unroutable models are rejected before hitting Redis or Embedder.
+	var (
+		primaryPool string
+		fb          *aigw.FallbackPolicy
+		plan        []aigw.AttemptCandidate
+		rgCtx       *aigw.RouteGroupContext
+		planErr     error
+		rgPrepared  *preparedRouteGroup
+	)
+	rgPrepared = f.prepareRouteGroup(snap, meta.Model)
+	if rgPrepared == nil {
+		primaryPool = aigw.ResolveRoutePool(aiRoute, meta.Model)
+		if aiRoute.FallbackPolicy != "" {
+			fb, _ = snap.Fallbacks.Get(aiRoute.FallbackPolicy)
+		}
+		plan, planErr = aigw.BuildAttemptPlan(snap, f.deps.Selector, f.deps.Cooldown, aiRoute, meta.Model, primaryPool, fb)
+		if planErr != nil {
+			f.sendAIError(ctx, 503, planErr.Error(), "server_error", "no_upstream", nil)
+			f.finalize()
+			return voyhttp.StopIterationData
+		}
+		if meta.Stream {
+			streamPlan := make([]aigw.AttemptCandidate, 0, len(plan))
+			for _, cand := range plan {
+				if cand.SupportsStreaming {
+					streamPlan = append(streamPlan, cand)
+				}
+			}
+			if len(streamPlan) == 0 {
+				f.sendAIError(ctx, 400, "streaming is not supported by the selected provider", "invalid_request_error", "streaming_not_supported", nil)
+				f.finalize()
+				return voyhttp.StopIterationData
+			}
+			plan = streamPlan
+		}
+	}
+
+	// Stage 1 (Before Cache & Guardrails): Cheap VK / Route GCRA token-bucket QPM
+	// to protect semantic cache Embedder and downstream resources.
+	if !f.runStage1GCRA(ctx, cp) {
+		return voyhttp.StopIterationData
+	}
+
 	// Preserve raw body before PII redaction so cache keys remain distinct per user input.
 	if f.deps.Cache != nil && !meta.Stream {
 		f.cacheReqBody = append([]byte(nil), ctx.Request.Body...)
@@ -310,11 +405,13 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		f.guardState = guardrails.NewRequestState(teamID, meta.Model, vkID)
 		gRes, gErr := f.deps.Guardrails.CheckPrompt(ctx.RequestContext(), ctx.Request.Body, f.guardState)
 		if gErr != nil {
+			f.rollbackRouteGCRA()
 			f.sendAIError(ctx, 503, "guardrail inspection failed: "+gErr.Error(), "server_error", "guardrail_error", nil)
 			f.finalize()
 			return voyhttp.StopIterationData
 		}
 		if gRes.Action == guardrails.ActionBlock {
+			f.rollbackRouteGCRA()
 			reason := gRes.Reason
 			if reason == "" {
 				reason = "request blocked by guardrail policy"
@@ -331,6 +428,7 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 	}
 
 	// M10.3: Two-tier Exact + Semantic Response Cache lookup (tenant & protocol isolated, non-streaming, no PII)
+	// Cache hit returns 200 immediately without entering Stage 2 (no Concurrency/TPM/Quota deduction).
 	hasPII := f.guardState != nil && len(f.guardState.PlaceholderToRaw) > 0
 	if f.deps.Cache != nil && !meta.Stream && !hasPII && !strings.Contains(strings.ToLower(ctx.Request.Headers.Get("Cache-Control")), "no-cache") {
 		var teamID string
@@ -339,10 +437,10 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		}
 		if hit, ok := f.deps.Cache.Lookup(ctx.RequestContext(), teamID, string(f.downstreamProto), meta.Model, f.cacheReqBody); ok {
 			f.responseCode = nethttp.StatusOK
-			extra := voyhttp.HeaderMap{
+			extra := mergeHeaders(voyhttp.HeaderMap{
 				"X-AIGW-Cache":      []string{"HIT"},
 				"X-AIGW-Cache-Tier": []string{string(hit.Tier)},
-			}
+			}, f.vkRateLimitHeaders())
 			ctx.SendLocalReplyWithHeaders(nethttp.StatusOK, "application/json", hit.Response, extra)
 			if ctx.StreamInfo != nil {
 				ctx.StreamInfo.ResponseCode = nethttp.StatusOK
@@ -354,54 +452,12 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 
 	prefixHash := aigw.ExtractPromptPrefixHash(ctx.Request.Body, 512)
 
-	var (
-		primaryPool string
-		fb          *aigw.FallbackPolicy
-		plan        []aigw.AttemptCandidate
-		rgCtx       *aigw.RouteGroupContext
-		rlPolicies  []*aigw.RateLimitPolicy
-		qPolicies   []*aigw.QuotaPolicy
-		missingPol  string
-		planErr     error
-		rgPrepared  *preparedRouteGroup
-		snapGen     uint64
-	)
-
-	// Lock-free read from the SAME per-request immutable RuntimeBundle captured
-	// at DecodeHeaders so auth, rate-limits, quotas, RouteGroup, pools, and
-	// fallback policies all come from one coherent Generation.
-	snap := b.AIGW
-	snapGen = snap.Generation
-	if f.deps.Policy != nil {
-		rlPolicies, missingPol = f.collectRateLimits(snap, aiRoute)
-		if missingPol == "" {
-			qPolicies, missingPol = f.collectQuotas(snap, aiRoute)
-		}
-	}
-	if missingPol == "" {
-		rgPrepared = f.prepareRouteGroup(snap, meta.Model)
-		if rgPrepared == nil {
-			primaryPool = aigw.ResolveRoutePool(aiRoute, meta.Model)
-			if aiRoute.FallbackPolicy != "" {
-				fb, _ = snap.Fallbacks.Get(aiRoute.FallbackPolicy)
-			}
-			plan, planErr = aigw.BuildAttemptPlan(snap, f.deps.Selector, f.deps.Cooldown, aiRoute, meta.Model, primaryPool, fb)
-		}
-	}
-	f.configGen = snapGen
-
-	// Fail-Closed: never bypass rate-limit or quota enforcement if a referenced
-	// policy is missing (e.g. rejected during Delta single-resource isolation).
-	if missingPol != "" {
-		f.sendAIError(ctx, 503, fmt.Sprintf("referenced policy %q is unavailable", missingPol), "server_error", "policy_unavailable", nil)
-		f.finalize()
-		return voyhttp.StopIterationData
-	}
-
 	if rgPrepared != nil {
 		rgPlan, rgContext, rgStatus, rgErrMsg, rgErrCode := f.executeRouteGroupPlan(ctx, rgPrepared, meta.Model, meta.Stream, prefixHash)
 		if rgStatus != 0 {
+			f.rollbackRouteGCRA()
 			f.sendAIError(ctx, rgStatus, rgErrMsg, "invalid_request_error", rgErrCode, nil)
+			f.finalize()
 			return voyhttp.StopIterationData
 		}
 		plan = rgPlan
@@ -409,24 +465,24 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 		if len(plan) > 0 {
 			primaryPool = plan[0].Pool
 		}
-	} else {
-		if planErr != nil {
-			f.sendAIError(ctx, 503, planErr.Error(), "server_error", "no_upstream", nil)
-			return voyhttp.StopIterationData
-		}
+	}
 
-		if meta.Stream {
-			streamPlan := make([]aigw.AttemptCandidate, 0, len(plan))
-			for _, cand := range plan {
-				if cand.SupportsStreaming {
-					streamPlan = append(streamPlan, cand)
-				}
-			}
-			if len(streamPlan) == 0 {
-				f.sendAIError(ctx, 400, "streaming is not supported by the selected provider", "invalid_request_error", "streaming_not_supported", nil)
-				return voyhttp.StopIterationData
-			}
-			plan = streamPlan
+	// Pre-Stage-2: Local Priority Load Shedding + Saturated Single-Team Share pre-check.
+	// Runs BEFORE Stage 2 Redis Pipeline so overloaded pools reject directly with 503
+	// without hitting Redis, rolling back only shared Route GCRA buckets (never VK).
+	effPriority := resolveEffectivePriority(cp.team, f.vk)
+	var teamIDForSupply string
+	if f.identity != nil {
+		teamIDForSupply = f.identity.TeamID
+	} else if f.vk != nil {
+		teamIDForSupply = f.vk.TeamID
+	}
+	if f.deps.Supply != nil && len(plan) > 0 {
+		if shed, _, retryAfter := f.deps.Supply.ShouldShedPreStage2(plan, teamIDForSupply, effPriority); shed {
+			f.rollbackRouteGCRA()
+			f.sendAIError(ctx, 503, "upstream pool overloaded", "server_error", "service_overloaded", retryAfterHeader(retryAfter))
+			f.finalize()
+			return voyhttp.StopIterationData
 		}
 	}
 
@@ -435,139 +491,142 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 	var estTokens int64
 	var softBreached bool
 
+	// Stage 2 (After Cache Miss): Pipelined Concurrency + TPM + Quota acquisition
+	// with unified compensation rollback on any ENFORCE rejection.
 	if f.deps.Policy != nil {
-		primaryProvider := plan[0].Provider
-
-		// 1. QPM & Concurrency checks
-		for _, pol := range rlPolicies {
-			scopeKey := f.scopeKeyFor(pol.Scope, meta.Model, primaryProvider)
-			if pol.QPM != nil {
-				allowed, retryAfter, err := f.deps.Policy.CheckQPM(ctx.RequestContext(), pol, scopeKey)
-				if err != nil {
-					f.sendAIError(ctx, 503, "policy backend unavailable", "server_error", "policy_backend_unavailable", nil)
-					f.finalize()
-					return voyhttp.StopIterationData
-				}
-				if !allowed {
-					f.deps.Metrics.RecordRateLimited(pol.Scope)
-					f.sendAIError(ctx, 429, "QPM rate limit exceeded", "rate_limit_error", "rate_limit_exceeded", retryAfterHeader(retryAfter))
-					f.finalize()
-					return voyhttp.StopIterationData
-				}
-			}
-			if pol.Concurrency != nil {
-				lease, allowed, err := f.deps.Policy.AcquireConcurrency(ctx.RequestContext(), pol, scopeKey, 60*time.Second)
-				if err != nil {
-					f.sendAIError(ctx, 503, "policy backend unavailable", "server_error", "policy_backend_unavailable", nil)
-					f.finalize()
-					return voyhttp.StopIterationData
-				}
-				if !allowed {
-					f.deps.Metrics.RecordRateLimited(pol.Scope)
-					f.sendAIError(ctx, 429, "concurrency limit exceeded", "rate_limit_error", "concurrency_exceeded", nil)
-					f.finalize()
-					return voyhttp.StopIterationData
-				}
-				if lease != nil {
-					f.concLeases = append(f.concLeases, lease)
-				}
-			}
+		primaryProvider := ""
+		if len(plan) > 0 {
+			primaryProvider = plan[0].Provider
 		}
 
-		// 2. TPM reservation (cache token estimate per strategy to avoid repeated JSON decoding)
+		// Cache token estimates per strategy to avoid repeated JSON decoding.
 		estByStrategy := make(map[aigw.TokenEstimationStrategy]int64, 2)
+		var estPrompt, estComp int64
+		var splitComputed bool
+		ensureSplit := func() {
+			if !splitComputed {
+				estPrompt, estComp = aigw.EstimateRequestTokenSplit(ctx.Request.Body, aigw.EstimationCharsDiv4, 0)
+				splitComputed = true
+			}
+		}
 		estimateFor := func(strat aigw.TokenEstimationStrategy) int64 {
 			if v, ok := estByStrategy[strat]; ok {
 				return v
 			}
-			v := aigw.EstimateRequestTokens(ctx.Request.Body, strat, 0)
+			var v int64
+			if strat == aigw.EstimationCharsDiv4 {
+				ensureSplit()
+				v = estPrompt + estComp
+			} else {
+				v = aigw.EstimateRequestTokens(ctx.Request.Body, strat, 0)
+			}
 			estByStrategy[strat] = v
 			return v
 		}
-		for _, pol := range rlPolicies {
-			if pol.TPM == nil {
-				continue
+
+		hasMicrosQuota := false
+		for _, q := range cp.stage2Quota {
+			if q.pol.Unit == aigw.UnitMicros {
+				hasMicrosQuota = true
+				break
 			}
-			scopeKey := f.scopeKeyFor(pol.Scope, meta.Model, primaryProvider)
-			est := estimateFor(pol.Estimation)
-			if est > estTokens {
-				estTokens = est
-			}
-			res, allowed, retryAfter, err := f.deps.Policy.ReserveTPM(ctx.RequestContext(), pol, scopeKey, resID+":"+pol.Name, est)
-			if err != nil {
-				f.sendAIError(ctx, 503, "policy backend unavailable", "server_error", "policy_backend_unavailable", nil)
+		}
+		var estMicros int64
+		var skipMicrosQuota bool
+		if len(cp.stage2Quota) > 0 || len(cp.stage2TPM) > 0 {
+			estTokens = estimateFor(aigw.EstimationCharsDiv4)
+		}
+		if hasMicrosQuota {
+			ensureSplit()
+			m, priced, priceErr := f.pricingResolver.EstimateMicros(primaryProvider, meta.Model, estPrompt, estComp, now)
+			if errors.Is(priceErr, aigw.ErrUnpricedModel) {
+				f.rollbackRouteGCRA()
+				f.sendAIError(ctx, 400, fmt.Sprintf("model %q is not priced in pricing catalog", meta.Model), "invalid_request_error", "unpriced_model", nil)
 				f.finalize()
 				return voyhttp.StopIterationData
 			}
-			if !allowed {
-				f.deps.Metrics.RecordRateLimited(pol.Scope)
-				f.sendAIError(ctx, 429, "TPM rate limit exceeded", "rate_limit_error", "tpm_limit_exceeded", retryAfterHeader(retryAfter))
-				f.finalize()
-				return voyhttp.StopIterationData
-			}
-			if res != nil {
-				f.tpmRes = append(f.tpmRes, res)
+			estMicros = m
+			if !priced && f.pricingResolver.UnpricedPolicy() == aigw.UnpricedTokenOnly {
+				skipMicrosQuota = true
 			}
 		}
 
-		// 3. Quota reservation
-		now := time.Now()
-		for _, pol := range qPolicies {
-			if estTokens == 0 {
-				estTokens = estimateFor(aigw.EstimationCharsDiv4)
-			}
-			estAmount := aigw.EstimateQuotaAmount(pol.Unit, estTokens)
-			scopeKey := "global"
-			if f.identity != nil && f.identity.TeamID != "" {
-				scopeKey = f.identity.TeamID
-			}
-			qRes, allowed, err := f.deps.Policy.ReserveQuota(ctx.RequestContext(), pol, scopeKey, resID+":"+pol.Name, estAmount, now)
+		concTTL := f.computeConcurrencyTTL()
+		f.concTTL = concTTL
+		stage2Req := f.buildStage2Request(cp, resID, concTTL, estTokens, estMicros, skipMicrosQuota, estimateFor, now)
+		if len(stage2Req.Concurrency) > 0 || len(stage2Req.TPM) > 0 || len(stage2Req.Quotas) > 0 {
+			s2Res, err := f.deps.Policy.AcquireStage2(ctx.RequestContext(), stage2Req)
 			if err != nil {
+				f.rollbackRouteGCRA()
 				f.sendAIError(ctx, 503, "policy backend unavailable", "server_error", "policy_backend_unavailable", nil)
 				f.finalize()
 				return voyhttp.StopIterationData
 			}
-			if !allowed {
-				f.deps.Metrics.RecordQuotaRejected()
-				f.sendAIError(ctx, 429, "quota exceeded", "insufficient_quota", "quota_exceeded", nil)
+			for _, sb := range s2Res.ShadowBreaches {
+				f.deps.Metrics.RecordShadowBreach(sb)
+			}
+			if !s2Res.Allowed {
+				// Stage 2 reservations were already rolled back inside AcquireStage2.
+				// Roll back shared Route GCRA buckets, but NEVER VK GCRA buckets.
+				f.rollbackRouteGCRA()
+				switch s2Res.RejectedKind {
+				case "quota":
+					f.deps.Metrics.RecordQuotaRejected()
+					// Per Section 6.2: insufficient_quota MUST NOT return Retry-After or misleading VK QPM headers.
+					f.sendAIError(ctx, 429, "quota exceeded", "insufficient_quota", "insufficient_quota", nil)
+				case "tpm":
+					f.deps.Metrics.RecordRateLimitedLayer(string(s2Res.RejectedLayer))
+					hdrs := mergeHeaders(retryAfterHeader(s2Res.RetryAfter), f.vkRateLimitHeaders())
+					f.sendAIError(ctx, 429, "TPM rate limit exceeded", "rate_limit_error", "tpm_limit_exceeded", hdrs)
+				default:
+					f.deps.Metrics.RecordRateLimitedLayer(string(s2Res.RejectedLayer))
+					hdrs := mergeHeaders(retryAfterHeader(s2Res.RetryAfter), f.vkRateLimitHeaders())
+					f.sendAIError(ctx, 429, "concurrency limit exceeded", "rate_limit_error", "concurrency_exceeded", hdrs)
+				}
 				f.finalize()
 				return voyhttp.StopIterationData
 			}
-			if qRes != nil {
-				if qRes.SoftBreached {
-					softBreached = true
-					f.deps.Metrics.RecordQuotaSoftLimit()
+			f.concLeases = append(f.concLeases, s2Res.ConcLeases...)
+			f.tpmRes = append(f.tpmRes, s2Res.TPMReservations...)
+			f.quotaRes = append(f.quotaRes, s2Res.QuotaReservations...)
+			if len(f.concLeases) > 0 {
+				f.lastConcRenew = time.Now()
+			}
+			if s2Res.SoftBreached {
+				softBreached = true
+				f.deps.Metrics.RecordQuotaSoftLimit()
+			}
+			for _, qRes := range s2Res.QuotaReservations {
+				if qRes == nil || f.reserveEmitted {
+					continue
 				}
-				f.quotaRes = append(f.quotaRes, qRes)
-				if !f.reserveEmitted {
-					f.reserveEmitted = true
-					f.reservedCurr = qRes.Currency
+				f.reserveEmitted = true
+				f.reservedCurr = qRes.Currency
+				if qRes.Unit == aigw.UnitMicros {
+					f.reservedMicros = qRes.Estimated
+				}
+				if f.deps.BillingReporter != nil {
+					var estPtr *int64
 					if qRes.Unit == aigw.UnitMicros {
-						f.reservedMicros = qRes.Estimated
+						v := qRes.Estimated
+						estPtr = &v
 					}
-					if f.deps.BillingReporter != nil {
-						var estPtr *int64
-						if qRes.Unit == aigw.UnitMicros {
-							v := qRes.Estimated
-							estPtr = &v
-						}
-						_ = f.deps.BillingReporter.PublishBilling(aigw.BuildBillingEvent(aigw.BillingEventInput{
-							RequestUUID:           f.requestUUID,
-							RequestID:             f.requestID,
-							ReservationID:         resID,
-							Identity:              f.identity,
-							EventType:             aigwv1.BillingEventType_BILLING_RESERVE,
-							Currency:              qRes.Currency,
-							EstimatedAmountMicros: estPtr,
-							Usage: aigw.Usage{
-								TotalTokens:    estTokens,
-								Source:         aigw.TokenUsageEstimated,
-								PricingVersion: "m4-local-estimate",
-							},
-							ConfigGeneration: snapGen,
-							NodeID:           f.deps.NodeID,
-						}))
-					}
+					_ = f.deps.BillingReporter.PublishBilling(aigw.BuildBillingEvent(aigw.BillingEventInput{
+						RequestUUID:           f.requestUUID,
+						RequestID:             f.requestID,
+						ReservationID:         resID,
+						Identity:              f.identity,
+						EventType:             aigwv1.BillingEventType_BILLING_RESERVE,
+						Currency:              qRes.Currency,
+						EstimatedAmountMicros: estPtr,
+						Usage: aigw.Usage{
+							TotalTokens:    estTokens,
+							Source:         aigw.TokenUsageEstimated,
+							PricingVersion: f.pricingResolver.Version(),
+						},
+						ConfigGeneration: snapGen,
+						NodeID:           f.deps.NodeID,
+					}))
 				}
 			}
 		}
@@ -650,6 +709,10 @@ func (f *filter) DecodeData(ctx *voyhttp.StreamContext, _ []byte, endStream bool
 			creds:          capturedCreds,
 			cooldown:       f.deps.Cooldown,
 			metrics:        f.deps.Metrics,
+			supply:         f.deps.Supply,
+			teamID:         teamIDForSupply,
+			priority:       effPriority,
+			estTokens:      estTokens,
 		},
 	}
 	f.aiCtx = aiCtx
@@ -674,6 +737,9 @@ func (f *filter) EncodeHeaders(ctx *voyhttp.StreamContext, _ voyhttp.HeaderMap, 
 		upstreamProto := f.aiCtx.UpstreamProtocol
 		if upstreamProto == "" {
 			upstreamProto = f.downstreamProto
+		}
+		if ctx.Response.StatusCode >= 200 && ctx.Response.StatusCode < 300 {
+			applyVKRateLimitHeaders(ctx.Response.Headers, f.vkRateLimitHeaders())
 		}
 		if ctx.Response.BodyStream != nil {
 			f.streaming = true
@@ -802,6 +868,9 @@ func (f *filter) TransformEncodeData(ctx *voyhttp.StreamContext, data []byte, en
 	if len(data) > 0 && f.sseParser != nil {
 		f.sseParser.Feed(data)
 	}
+	if !endStream {
+		f.maybeRenewConcurrency()
+	}
 	out := data
 	var err error
 	if f.streamAdapter != nil {
@@ -902,12 +971,17 @@ func (f *filter) OnDestroy() {
 			f.deps.Metrics.ActiveRequests.Dec()
 		}
 	}
+	if f.releaseOverload != nil {
+		f.releaseOverload()
+		f.releaseOverload = nil
+	}
 }
 
 // finalize settles or releases all leases and reservations and emits terminal
 // UsageReport and BillingEvent exactly once, using a fresh background context.
 func (f *filter) finalize() {
 	f.finOnce.Do(func() {
+		f.finalized.Store(true)
 		// M10.3: Feed per-attempt EWMA latency & error stats into AdaptiveTracker
 		if f.deps.Adaptive != nil && f.aiCtx != nil {
 			for _, a := range f.aiCtx.Attempts {
@@ -923,50 +997,57 @@ func (f *filter) finalize() {
 		finCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 
-		// 1. Determine settlement state
-		state := policy.QuotaReleased
-		var actualTokens int64
-		if f.aiCtx != nil && len(f.aiCtx.Attempts) > 0 {
-			switch f.aiCtx.Usage.Source {
-			case aigw.TokenUsageUpstream, aigw.TokenUsageEstimated:
-				state = policy.QuotaSettled
-				actualTokens = f.aiCtx.Usage.TotalTokens
-			default:
-				for _, a := range f.aiCtx.Attempts {
-					if a.Billable {
-						state = policy.QuotaUnknown
-						break
-					}
-				}
-			}
-			f.aiCtx.FinalizeState = string(state)
+		rp := f.pricingResolver
+		if rp == nil {
+			rp = aigw.DefaultRuntimePricing()
 		}
 
-		// 2. Release concurrency leases & settle/release TPM/Quota in policy engine
+		// 1. Determine settlement state & compute exact ServedModel cost in micros
+		state := policy.QuotaReleased
+		var actualTokens int64
+		var actualMicros int64
+		var servedProvider, servedModel string
+		if f.aiCtx != nil {
+			if len(f.aiCtx.Plan) > 0 {
+				idx := len(f.aiCtx.Attempts) - 1
+				if idx < 0 {
+					idx = 0
+				}
+				if idx < len(f.aiCtx.Plan) {
+					servedProvider = f.aiCtx.Plan[idx].Provider
+					servedModel = f.aiCtx.Plan[idx].UpstreamModel
+				}
+			}
+			if f.aiCtx.Usage.ServedModel != "" {
+				servedModel = f.aiCtx.Usage.ServedModel
+			}
+			f.aiCtx.Usage.PricingVersion = rp.Version()
+			if len(f.aiCtx.Attempts) > 0 {
+				switch f.aiCtx.Usage.Source {
+				case aigw.TokenUsageUpstream, aigw.TokenUsageEstimated:
+					state = policy.QuotaSettled
+					actualTokens = f.aiCtx.Usage.TotalTokens
+					actualMicros, _ = rp.SettleMicros(servedProvider, f.reqModel, servedModel, f.aiCtx.Usage, time.Now())
+				default:
+					for _, a := range f.aiCtx.Attempts {
+						if a.Billable {
+							state = policy.QuotaUnknown
+							break
+						}
+					}
+				}
+				f.aiCtx.FinalizeState = string(state)
+			}
+		}
+
+		// Roll back shared Route GCRA buckets if upstream was never reached or all targets exhausted without a billable attempt.
+		if state == policy.QuotaReleased && f.responseCode >= 500 && len(f.routeGCRAResults) > 0 {
+			f.rollbackRouteGCRA()
+		}
+
+		// 2. Release concurrency leases & settle/release TPM/Quota in a single pipelined RTT
 		if f.deps.Policy != nil && (len(f.concLeases) > 0 || len(f.tpmRes) > 0 || len(f.quotaRes) > 0) {
-			for _, lease := range f.concLeases {
-				_ = f.deps.Policy.ReleaseConcurrency(finCtx, lease)
-			}
-			for _, res := range f.tpmRes {
-				switch state {
-				case policy.QuotaSettled:
-					_ = f.deps.Policy.SettleTPM(finCtx, res, actualTokens)
-				case policy.QuotaReleased:
-					_ = f.deps.Policy.ReleaseTPM(finCtx, res)
-				case policy.QuotaUnknown:
-				}
-			}
-			for _, res := range f.quotaRes {
-				switch state {
-				case policy.QuotaSettled:
-					actualAmount := aigw.EstimateQuotaAmount(res.Unit, actualTokens)
-					_ = f.deps.Policy.SettleQuota(finCtx, res, actualAmount)
-				case policy.QuotaReleased:
-					_ = f.deps.Policy.ReleaseQuota(finCtx, res)
-				case policy.QuotaUnknown:
-					_ = f.deps.Policy.MarkQuotaUnknown(finCtx, res)
-				}
-			}
+			_ = f.deps.Policy.FinalizeBatch(finCtx, f.concLeases, f.tpmRes, f.quotaRes, state, actualTokens, actualMicros)
 		}
 
 		// 3. Emit terminal BillingEvent if a RESERVE was emitted
@@ -998,19 +1079,11 @@ func (f *filter) finalize() {
 				usage = f.aiCtx.Usage
 				attempts = f.aiCtx.Attempts
 				idemKey = f.aiCtx.IdempotencyKey
-				if len(f.aiCtx.Plan) > 0 {
-					idx := len(f.aiCtx.Attempts) - 1
-					if idx < 0 {
-						idx = 0
-					}
-					if idx < len(f.aiCtx.Plan) {
-						billingUpstreamModel = f.aiCtx.Plan[idx].UpstreamModel
-					}
-				}
+				billingUpstreamModel = servedModel
 			}
 			var actualPtr *int64
 			if evType == aigwv1.BillingEventType_BILLING_SETTLE && f.reservedCurr != "" {
-				v := aigw.EstimateQuotaAmount(aigw.UnitMicros, actualTokens)
+				v := actualMicros
 				actualPtr = &v
 			}
 			_ = f.deps.BillingReporter.PublishBilling(aigw.BuildBillingEvent(aigw.BillingEventInput{
@@ -1090,80 +1163,6 @@ func (f *filter) finalize() {
 	})
 }
 
-func (f *filter) collectRateLimits(snap *aigw.RuntimeSnapshot, aiRoute *config.AIRouteConfig) ([]*aigw.RateLimitPolicy, string) {
-	var names []string
-	if f.vk != nil && f.vk.RateLimitPolicy != "" {
-		names = append(names, f.vk.RateLimitPolicy)
-	}
-	if aiRoute != nil && aiRoute.RateLimitPolicy != "" {
-		names = append(names, aiRoute.RateLimitPolicy)
-	}
-	seen := make(map[string]struct{}, len(names))
-	out := make([]*aigw.RateLimitPolicy, 0, len(names))
-	for _, name := range names {
-		if _, ok := seen[name]; ok {
-			continue
-		}
-		seen[name] = struct{}{}
-		pol, ok := snap.RateLimits.Get(name)
-		if !ok || pol == nil {
-			return nil, name
-		}
-		out = append(out, pol)
-	}
-	return out, ""
-}
-
-func (f *filter) collectQuotas(snap *aigw.RuntimeSnapshot, aiRoute *config.AIRouteConfig) ([]*aigw.QuotaPolicy, string) {
-	var names []string
-	if f.vk != nil && f.vk.QuotaPolicy != "" {
-		names = append(names, f.vk.QuotaPolicy)
-	}
-	if aiRoute != nil && aiRoute.QuotaPolicy != "" {
-		names = append(names, aiRoute.QuotaPolicy)
-	}
-	seen := make(map[string]struct{}, len(names))
-	out := make([]*aigw.QuotaPolicy, 0, len(names))
-	for _, name := range names {
-		if _, ok := seen[name]; ok {
-			continue
-		}
-		seen[name] = struct{}{}
-		pol, ok := snap.Quotas.Get(name)
-		if !ok || pol == nil {
-			return nil, name
-		}
-		out = append(out, pol)
-	}
-	return out, ""
-}
-
-func (f *filter) scopeKeyFor(scope aigw.RateLimitScope, model, provider string) string {
-	switch scope {
-	case aigw.ScopeKey:
-		if f.identity != nil && f.identity.VirtualKeyID != "" {
-			return f.identity.VirtualKeyID
-		}
-	case aigw.ScopeMember:
-		if f.identity != nil && f.identity.MemberID != "" {
-			return f.identity.MemberID
-		}
-	case aigw.ScopeTeam:
-		if f.identity != nil && f.identity.TeamID != "" {
-			return f.identity.TeamID
-		}
-	case aigw.ScopeModel:
-		if model != "" {
-			return model
-		}
-	case aigw.ScopeProvider:
-		if provider != "" {
-			return provider
-		}
-	}
-	return "default"
-}
-
 func retryAfterHeader(d time.Duration) voyhttp.HeaderMap {
 	if d <= 0 {
 		return nil
@@ -1172,7 +1171,9 @@ func retryAfterHeader(d time.Duration) voyhttp.HeaderMap {
 	if secs < 1 {
 		secs = 1
 	}
-	return voyhttp.HeaderMap{"Retry-After": []string{strconv.Itoa(secs)}}
+	h := make(voyhttp.HeaderMap)
+	h.Set("Retry-After", strconv.Itoa(secs))
+	return h
 }
 
 func (f *filter) sendAIError(ctx *voyhttp.StreamContext, status int, msg, errType, code string, extra voyhttp.HeaderMap) {
@@ -1215,6 +1216,17 @@ type attemptExecutor struct {
 	creds          staticCredLookup
 	cooldown       *aigw.CooldownTracker
 	metrics        *aigw.Metrics
+	supply         *aigw.SupplyController
+	teamID         string
+	priority       aigw.TrafficPriority
+	estTokens      int64
+}
+
+func (e *attemptExecutor) AcquireSupplyAttempt(cand aigw.AttemptCandidate) (func(statusCode int, actualTokens int64, latency time.Duration, err error), bool, string) {
+	if e.supply == nil {
+		return func(int, int64, time.Duration, error) {}, true, ""
+	}
+	return e.supply.AcquireAttempt(cand, e.teamID, e.priority, e.estTokens)
 }
 
 func (e *attemptExecutor) BuildRequest(cand aigw.AttemptCandidate, attempt int, idempotencyKey string, hostAuthority string) (*nethttp.Request, error) {

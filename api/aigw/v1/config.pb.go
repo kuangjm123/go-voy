@@ -418,6 +418,109 @@ func (CooldownScope) EnumDescriptor() ([]byte, []int) {
 	return file_aigw_v1_config_proto_rawDescGZIP(), []int{6}
 }
 
+// EnforcementMode controls whether a policy blocks traffic or only observes.
+type EnforcementMode int32
+
+const (
+	EnforcementMode_ENFORCEMENT_MODE_UNSPECIFIED EnforcementMode = 0 // defaults to ENFORCEMENT_ENFORCE
+	EnforcementMode_ENFORCEMENT_ENFORCE          EnforcementMode = 1
+	EnforcementMode_ENFORCEMENT_SHADOW           EnforcementMode = 2
+)
+
+// Enum value maps for EnforcementMode.
+var (
+	EnforcementMode_name = map[int32]string{
+		0: "ENFORCEMENT_MODE_UNSPECIFIED",
+		1: "ENFORCEMENT_ENFORCE",
+		2: "ENFORCEMENT_SHADOW",
+	}
+	EnforcementMode_value = map[string]int32{
+		"ENFORCEMENT_MODE_UNSPECIFIED": 0,
+		"ENFORCEMENT_ENFORCE":          1,
+		"ENFORCEMENT_SHADOW":           2,
+	}
+)
+
+func (x EnforcementMode) Enum() *EnforcementMode {
+	p := new(EnforcementMode)
+	*p = x
+	return p
+}
+
+func (x EnforcementMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (EnforcementMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_aigw_v1_config_proto_enumTypes[7].Descriptor()
+}
+
+func (EnforcementMode) Type() protoreflect.EnumType {
+	return &file_aigw_v1_config_proto_enumTypes[7]
+}
+
+func (x EnforcementMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use EnforcementMode.Descriptor instead.
+func (EnforcementMode) EnumDescriptor() ([]byte, []int) {
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{7}
+}
+
+// TrafficPriority defines traffic class for priority load shedding.
+type TrafficPriority int32
+
+const (
+	TrafficPriority_PRIORITY_UNSPECIFIED TrafficPriority = 0 // defaults to PRIORITY_P1_NORMAL
+	TrafficPriority_PRIORITY_P0_CRITICAL TrafficPriority = 1 // platform admin only; bounded by P0 capacity cap
+	TrafficPriority_PRIORITY_P1_NORMAL   TrafficPriority = 2
+	TrafficPriority_PRIORITY_P2_BATCH    TrafficPriority = 3
+)
+
+// Enum value maps for TrafficPriority.
+var (
+	TrafficPriority_name = map[int32]string{
+		0: "PRIORITY_UNSPECIFIED",
+		1: "PRIORITY_P0_CRITICAL",
+		2: "PRIORITY_P1_NORMAL",
+		3: "PRIORITY_P2_BATCH",
+	}
+	TrafficPriority_value = map[string]int32{
+		"PRIORITY_UNSPECIFIED": 0,
+		"PRIORITY_P0_CRITICAL": 1,
+		"PRIORITY_P1_NORMAL":   2,
+		"PRIORITY_P2_BATCH":    3,
+	}
+)
+
+func (x TrafficPriority) Enum() *TrafficPriority {
+	p := new(TrafficPriority)
+	*p = x
+	return p
+}
+
+func (x TrafficPriority) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TrafficPriority) Descriptor() protoreflect.EnumDescriptor {
+	return file_aigw_v1_config_proto_enumTypes[8].Descriptor()
+}
+
+func (TrafficPriority) Type() protoreflect.EnumType {
+	return &file_aigw_v1_config_proto_enumTypes[8]
+}
+
+func (x TrafficPriority) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TrafficPriority.Descriptor instead.
+func (TrafficPriority) EnumDescriptor() ([]byte, []int) {
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{8}
+}
+
 // ApiStyle 选择 provider 的请求/响应 adapter。adapter 负责 URL 布局、
 // 认证头名和 usage 解析；这里不配置任何 per-provider 代码。
 type ApiStyle int32
@@ -467,11 +570,11 @@ func (x ApiStyle) String() string {
 }
 
 func (ApiStyle) Descriptor() protoreflect.EnumDescriptor {
-	return file_aigw_v1_config_proto_enumTypes[7].Descriptor()
+	return file_aigw_v1_config_proto_enumTypes[9].Descriptor()
 }
 
 func (ApiStyle) Type() protoreflect.EnumType {
-	return &file_aigw_v1_config_proto_enumTypes[7]
+	return &file_aigw_v1_config_proto_enumTypes[9]
 }
 
 func (x ApiStyle) Number() protoreflect.EnumNumber {
@@ -480,7 +583,7 @@ func (x ApiStyle) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ApiStyle.Descriptor instead.
 func (ApiStyle) EnumDescriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{7}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{9}
 }
 
 type VirtualKeyVerifier_Algorithm int32
@@ -513,11 +616,11 @@ func (x VirtualKeyVerifier_Algorithm) String() string {
 }
 
 func (VirtualKeyVerifier_Algorithm) Descriptor() protoreflect.EnumDescriptor {
-	return file_aigw_v1_config_proto_enumTypes[8].Descriptor()
+	return file_aigw_v1_config_proto_enumTypes[10].Descriptor()
 }
 
 func (VirtualKeyVerifier_Algorithm) Type() protoreflect.EnumType {
-	return &file_aigw_v1_config_proto_enumTypes[8]
+	return &file_aigw_v1_config_proto_enumTypes[10]
 }
 
 func (x VirtualKeyVerifier_Algorithm) Number() protoreflect.EnumNumber {
@@ -526,67 +629,7 @@ func (x VirtualKeyVerifier_Algorithm) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use VirtualKeyVerifier_Algorithm.Descriptor instead.
 func (VirtualKeyVerifier_Algorithm) EnumDescriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{1, 0}
-}
-
-// 计数器以什么为键。身份本身来自请求上下文（virtual key、成员、团队、
-// 模型或 provider）。
-type RateLimitPolicy_Scope int32
-
-const (
-	RateLimitPolicy_SCOPE_UNSPECIFIED RateLimitPolicy_Scope = 0
-	RateLimitPolicy_SCOPE_KEY         RateLimitPolicy_Scope = 1
-	RateLimitPolicy_SCOPE_MEMBER      RateLimitPolicy_Scope = 2
-	RateLimitPolicy_SCOPE_TEAM        RateLimitPolicy_Scope = 3
-	RateLimitPolicy_SCOPE_MODEL       RateLimitPolicy_Scope = 4
-	RateLimitPolicy_SCOPE_PROVIDER    RateLimitPolicy_Scope = 5
-)
-
-// Enum value maps for RateLimitPolicy_Scope.
-var (
-	RateLimitPolicy_Scope_name = map[int32]string{
-		0: "SCOPE_UNSPECIFIED",
-		1: "SCOPE_KEY",
-		2: "SCOPE_MEMBER",
-		3: "SCOPE_TEAM",
-		4: "SCOPE_MODEL",
-		5: "SCOPE_PROVIDER",
-	}
-	RateLimitPolicy_Scope_value = map[string]int32{
-		"SCOPE_UNSPECIFIED": 0,
-		"SCOPE_KEY":         1,
-		"SCOPE_MEMBER":      2,
-		"SCOPE_TEAM":        3,
-		"SCOPE_MODEL":       4,
-		"SCOPE_PROVIDER":    5,
-	}
-)
-
-func (x RateLimitPolicy_Scope) Enum() *RateLimitPolicy_Scope {
-	p := new(RateLimitPolicy_Scope)
-	*p = x
-	return p
-}
-
-func (x RateLimitPolicy_Scope) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (RateLimitPolicy_Scope) Descriptor() protoreflect.EnumDescriptor {
-	return file_aigw_v1_config_proto_enumTypes[9].Descriptor()
-}
-
-func (RateLimitPolicy_Scope) Type() protoreflect.EnumType {
-	return &file_aigw_v1_config_proto_enumTypes[9]
-}
-
-func (x RateLimitPolicy_Scope) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use RateLimitPolicy_Scope.Descriptor instead.
-func (RateLimitPolicy_Scope) EnumDescriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{8, 0}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{4, 0}
 }
 
 // 计数器所在的后端。LOCAL 是单进程限流器，不得对外宣称为全局限流。
@@ -623,11 +666,11 @@ func (x RateLimitPolicy_Backend) String() string {
 }
 
 func (RateLimitPolicy_Backend) Descriptor() protoreflect.EnumDescriptor {
-	return file_aigw_v1_config_proto_enumTypes[10].Descriptor()
+	return file_aigw_v1_config_proto_enumTypes[11].Descriptor()
 }
 
 func (RateLimitPolicy_Backend) Type() protoreflect.EnumType {
-	return &file_aigw_v1_config_proto_enumTypes[10]
+	return &file_aigw_v1_config_proto_enumTypes[11]
 }
 
 func (x RateLimitPolicy_Backend) Number() protoreflect.EnumNumber {
@@ -636,7 +679,7 @@ func (x RateLimitPolicy_Backend) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RateLimitPolicy_Backend.Descriptor instead.
 func (RateLimitPolicy_Backend) EnumDescriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{8, 1}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{11, 0}
 }
 
 type QuotaPolicy_Period int32
@@ -672,11 +715,11 @@ func (x QuotaPolicy_Period) String() string {
 }
 
 func (QuotaPolicy_Period) Descriptor() protoreflect.EnumDescriptor {
-	return file_aigw_v1_config_proto_enumTypes[11].Descriptor()
+	return file_aigw_v1_config_proto_enumTypes[12].Descriptor()
 }
 
 func (QuotaPolicy_Period) Type() protoreflect.EnumType {
-	return &file_aigw_v1_config_proto_enumTypes[11]
+	return &file_aigw_v1_config_proto_enumTypes[12]
 }
 
 func (x QuotaPolicy_Period) Number() protoreflect.EnumNumber {
@@ -685,7 +728,7 @@ func (x QuotaPolicy_Period) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QuotaPolicy_Period.Descriptor instead.
 func (QuotaPolicy_Period) EnumDescriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{9, 0}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{12, 0}
 }
 
 type QuotaPolicy_Unit int32
@@ -723,11 +766,11 @@ func (x QuotaPolicy_Unit) String() string {
 }
 
 func (QuotaPolicy_Unit) Descriptor() protoreflect.EnumDescriptor {
-	return file_aigw_v1_config_proto_enumTypes[12].Descriptor()
+	return file_aigw_v1_config_proto_enumTypes[13].Descriptor()
 }
 
 func (QuotaPolicy_Unit) Type() protoreflect.EnumType {
-	return &file_aigw_v1_config_proto_enumTypes[12]
+	return &file_aigw_v1_config_proto_enumTypes[13]
 }
 
 func (x QuotaPolicy_Unit) Number() protoreflect.EnumNumber {
@@ -736,7 +779,255 @@ func (x QuotaPolicy_Unit) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QuotaPolicy_Unit.Descriptor instead.
 func (QuotaPolicy_Unit) EnumDescriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{9, 1}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{12, 1}
+}
+
+// ModelMatch narrows a rate-limit policy to specific models or per-model buckets.
+// Valid combinations:
+//  1. models non-empty && per_model=false (single model may omit bucket_name;
+//     multiple models require bucket_name and share one bucket)
+//  2. models empty && per_model=true (each normalized logical model gets its own bucket)
+//  3. both empty (no model dimension)
+//
+// Invalid: models non-empty && per_model=true.
+type ModelMatch struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Models        []string               `protobuf:"bytes,1,rep,name=models,proto3" json:"models,omitempty"`
+	BucketName    string                 `protobuf:"bytes,2,opt,name=bucket_name,json=bucketName,proto3" json:"bucket_name,omitempty"`
+	PerModel      bool                   `protobuf:"varint,3,opt,name=per_model,json=perModel,proto3" json:"per_model,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ModelMatch) Reset() {
+	*x = ModelMatch{}
+	mi := &file_aigw_v1_config_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ModelMatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ModelMatch) ProtoMessage() {}
+
+func (x *ModelMatch) ProtoReflect() protoreflect.Message {
+	mi := &file_aigw_v1_config_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ModelMatch.ProtoReflect.Descriptor instead.
+func (*ModelMatch) Descriptor() ([]byte, []int) {
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *ModelMatch) GetModels() []string {
+	if x != nil {
+		return x.Models
+	}
+	return nil
+}
+
+func (x *ModelMatch) GetBucketName() string {
+	if x != nil {
+		return x.BucketName
+	}
+	return ""
+}
+
+func (x *ModelMatch) GetPerModel() bool {
+	if x != nil {
+		return x.PerModel
+	}
+	return false
+}
+
+// PricingCatalog is the xDS root resource carrying the active model pricing
+// catalog and unpriced-model policy ("pricing/default").
+type PricingCatalog struct {
+	state                     protoimpl.MessageState `protogen:"open.v1"`
+	Name                      string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	PricingVersion            string                 `protobuf:"bytes,2,opt,name=pricing_version,json=pricingVersion,proto3" json:"pricing_version,omitempty"`
+	BaseCurrency              string                 `protobuf:"bytes,3,opt,name=base_currency,json=baseCurrency,proto3" json:"base_currency,omitempty"`                        // e.g. "USD"
+	UnpricedModelPolicy       string                 `protobuf:"bytes,4,opt,name=unpriced_model_policy,json=unpricedModelPolicy,proto3" json:"unpriced_model_policy,omitempty"` // DEFAULT_RATE | TOKEN_ONLY | REJECT
+	DefaultInputMicrosPer_1M  int64                  `protobuf:"varint,5,opt,name=default_input_micros_per_1m,json=defaultInputMicrosPer1m,proto3" json:"default_input_micros_per_1m,omitempty"`
+	DefaultOutputMicrosPer_1M int64                  `protobuf:"varint,6,opt,name=default_output_micros_per_1m,json=defaultOutputMicrosPer1m,proto3" json:"default_output_micros_per_1m,omitempty"`
+	CatalogJson               []byte                 `protobuf:"bytes,7,opt,name=catalog_json,json=catalogJson,proto3" json:"catalog_json,omitempty"` // normalized overrides + model rates JSON
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
+}
+
+func (x *PricingCatalog) Reset() {
+	*x = PricingCatalog{}
+	mi := &file_aigw_v1_config_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PricingCatalog) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PricingCatalog) ProtoMessage() {}
+
+func (x *PricingCatalog) ProtoReflect() protoreflect.Message {
+	mi := &file_aigw_v1_config_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PricingCatalog.ProtoReflect.Descriptor instead.
+func (*PricingCatalog) Descriptor() ([]byte, []int) {
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *PricingCatalog) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *PricingCatalog) GetPricingVersion() string {
+	if x != nil {
+		return x.PricingVersion
+	}
+	return ""
+}
+
+func (x *PricingCatalog) GetBaseCurrency() string {
+	if x != nil {
+		return x.BaseCurrency
+	}
+	return ""
+}
+
+func (x *PricingCatalog) GetUnpricedModelPolicy() string {
+	if x != nil {
+		return x.UnpricedModelPolicy
+	}
+	return ""
+}
+
+func (x *PricingCatalog) GetDefaultInputMicrosPer_1M() int64 {
+	if x != nil {
+		return x.DefaultInputMicrosPer_1M
+	}
+	return 0
+}
+
+func (x *PricingCatalog) GetDefaultOutputMicrosPer_1M() int64 {
+	if x != nil {
+		return x.DefaultOutputMicrosPer_1M
+	}
+	return 0
+}
+
+func (x *PricingCatalog) GetCatalogJson() []byte {
+	if x != nil {
+		return x.CatalogJson
+	}
+	return nil
+}
+
+// TeamConfig is the xDS root resource for team-level priority and policies.
+// Resource name: "team/<team_id>".
+type TeamConfig struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Name              string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	TeamId            string                 `protobuf:"bytes,2,opt,name=team_id,json=teamId,proto3" json:"team_id,omitempty"`
+	Status            Status                 `protobuf:"varint,3,opt,name=status,proto3,enum=govoy.aigw.v1.Status" json:"status,omitempty"`
+	Priority          TrafficPriority        `protobuf:"varint,4,opt,name=priority,proto3,enum=govoy.aigw.v1.TrafficPriority" json:"priority,omitempty"`
+	RateLimitPolicies []string               `protobuf:"bytes,5,rep,name=rate_limit_policies,json=rateLimitPolicies,proto3" json:"rate_limit_policies,omitempty"`
+	QuotaPolicies     []string               `protobuf:"bytes,6,rep,name=quota_policies,json=quotaPolicies,proto3" json:"quota_policies,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *TeamConfig) Reset() {
+	*x = TeamConfig{}
+	mi := &file_aigw_v1_config_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TeamConfig) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TeamConfig) ProtoMessage() {}
+
+func (x *TeamConfig) ProtoReflect() protoreflect.Message {
+	mi := &file_aigw_v1_config_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TeamConfig.ProtoReflect.Descriptor instead.
+func (*TeamConfig) Descriptor() ([]byte, []int) {
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *TeamConfig) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *TeamConfig) GetTeamId() string {
+	if x != nil {
+		return x.TeamId
+	}
+	return ""
+}
+
+func (x *TeamConfig) GetStatus() Status {
+	if x != nil {
+		return x.Status
+	}
+	return Status_STATUS_UNSPECIFIED
+}
+
+func (x *TeamConfig) GetPriority() TrafficPriority {
+	if x != nil {
+		return x.Priority
+	}
+	return TrafficPriority_PRIORITY_UNSPECIFIED
+}
+
+func (x *TeamConfig) GetRateLimitPolicies() []string {
+	if x != nil {
+		return x.RateLimitPolicies
+	}
+	return nil
+}
+
+func (x *TeamConfig) GetQuotaPolicies() []string {
+	if x != nil {
+		return x.QuotaPolicies
+	}
+	return nil
 }
 
 // TeamMemberConfig 把一个稳定成员 ID 绑定到一个稳定团队 ID。
@@ -749,16 +1040,22 @@ type TeamMemberConfig struct {
 	// 稳定团队标识，不用显示名。
 	TeamId string `protobuf:"bytes,2,opt,name=team_id,json=teamId,proto3" json:"team_id,omitempty"`
 	// 稳定成员标识，不用邮箱或显示名。
-	MemberId      string `protobuf:"bytes,3,opt,name=member_id,json=memberId,proto3" json:"member_id,omitempty"`
-	Role          Role   `protobuf:"varint,4,opt,name=role,proto3,enum=govoy.aigw.v1.Role" json:"role,omitempty"`
-	Status        Status `protobuf:"varint,5,opt,name=status,proto3,enum=govoy.aigw.v1.Status" json:"status,omitempty"`
+	MemberId string `protobuf:"bytes,3,opt,name=member_id,json=memberId,proto3" json:"member_id,omitempty"`
+	Role     Role   `protobuf:"varint,4,opt,name=role,proto3,enum=govoy.aigw.v1.Role" json:"role,omitempty"`
+	Status   Status `protobuf:"varint,5,opt,name=status,proto3,enum=govoy.aigw.v1.Status" json:"status,omitempty"`
+	// 稳定用户标识，一旦非空不可变。
+	UserId string `protobuf:"bytes,6,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	// 成员级限流策略列表（校验器仅允许 concurrency）。
+	RateLimitPolicies []string `protobuf:"bytes,7,rep,name=rate_limit_policies,json=rateLimitPolicies,proto3" json:"rate_limit_policies,omitempty"`
+	// 成员级配额策略列表。
+	QuotaPolicies []string `protobuf:"bytes,8,rep,name=quota_policies,json=quotaPolicies,proto3" json:"quota_policies,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TeamMemberConfig) Reset() {
 	*x = TeamMemberConfig{}
-	mi := &file_aigw_v1_config_proto_msgTypes[0]
+	mi := &file_aigw_v1_config_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -770,7 +1067,7 @@ func (x *TeamMemberConfig) String() string {
 func (*TeamMemberConfig) ProtoMessage() {}
 
 func (x *TeamMemberConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[0]
+	mi := &file_aigw_v1_config_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -783,7 +1080,7 @@ func (x *TeamMemberConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TeamMemberConfig.ProtoReflect.Descriptor instead.
 func (*TeamMemberConfig) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{0}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *TeamMemberConfig) GetName() string {
@@ -821,6 +1118,27 @@ func (x *TeamMemberConfig) GetStatus() Status {
 	return Status_STATUS_UNSPECIFIED
 }
 
+func (x *TeamMemberConfig) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *TeamMemberConfig) GetRateLimitPolicies() []string {
+	if x != nil {
+		return x.RateLimitPolicies
+	}
+	return nil
+}
+
+func (x *TeamMemberConfig) GetQuotaPolicies() []string {
+	if x != nil {
+		return x.QuotaPolicies
+	}
+	return nil
+}
+
 // VirtualKeyVerifier 保存一个 VirtualKey 的不可逆校验器。
 //
 // Token 格式（已冻结）："<key_id>.<secret>"，其中 key_id 匹配
@@ -848,7 +1166,7 @@ type VirtualKeyVerifier struct {
 
 func (x *VirtualKeyVerifier) Reset() {
 	*x = VirtualKeyVerifier{}
-	mi := &file_aigw_v1_config_proto_msgTypes[1]
+	mi := &file_aigw_v1_config_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -860,7 +1178,7 @@ func (x *VirtualKeyVerifier) String() string {
 func (*VirtualKeyVerifier) ProtoMessage() {}
 
 func (x *VirtualKeyVerifier) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[1]
+	mi := &file_aigw_v1_config_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -873,7 +1191,7 @@ func (x *VirtualKeyVerifier) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VirtualKeyVerifier.ProtoReflect.Descriptor instead.
 func (*VirtualKeyVerifier) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{1}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *VirtualKeyVerifier) GetAlgorithm() VirtualKeyVerifier_Algorithm {
@@ -924,17 +1242,17 @@ type VirtualKeyConfig struct {
 	// 路由名的显式白名单（RDS 的 route `name`，不是路径）。
 	// 单个条目 "*" 表示允许所有路由；空列表意味着拒绝所有路由。
 	AllowedRoutes []string `protobuf:"bytes,8,rep,name=allowed_routes,json=allowedRoutes,proto3" json:"allowed_routes,omitempty"`
-	// 引用 "ratelimit/<name>"。为空表示不限流。
-	RateLimitPolicy string `protobuf:"bytes,9,opt,name=rate_limit_policy,json=rateLimitPolicy,proto3" json:"rate_limit_policy,omitempty"`
-	// 引用 "quota/<name>"。为空表示不设额度。
-	QuotaPolicy   string `protobuf:"bytes,10,opt,name=quota_policy,json=quotaPolicy,proto3" json:"quota_policy,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// VirtualKey 级限流策略列表（允许 qpm/burst、concurrency；带 model_match 允许 tpm）。
+	RateLimitPolicies []string `protobuf:"bytes,11,rep,name=rate_limit_policies,json=rateLimitPolicies,proto3" json:"rate_limit_policies,omitempty"`
+	// 可选优先级覆盖，不得高于所属 Team 优先级。
+	PriorityOverride TrafficPriority `protobuf:"varint,12,opt,name=priority_override,json=priorityOverride,proto3,enum=govoy.aigw.v1.TrafficPriority" json:"priority_override,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *VirtualKeyConfig) Reset() {
 	*x = VirtualKeyConfig{}
-	mi := &file_aigw_v1_config_proto_msgTypes[2]
+	mi := &file_aigw_v1_config_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -946,7 +1264,7 @@ func (x *VirtualKeyConfig) String() string {
 func (*VirtualKeyConfig) ProtoMessage() {}
 
 func (x *VirtualKeyConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[2]
+	mi := &file_aigw_v1_config_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -959,7 +1277,7 @@ func (x *VirtualKeyConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VirtualKeyConfig.ProtoReflect.Descriptor instead.
 func (*VirtualKeyConfig) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{2}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *VirtualKeyConfig) GetName() string {
@@ -1018,18 +1336,18 @@ func (x *VirtualKeyConfig) GetAllowedRoutes() []string {
 	return nil
 }
 
-func (x *VirtualKeyConfig) GetRateLimitPolicy() string {
+func (x *VirtualKeyConfig) GetRateLimitPolicies() []string {
 	if x != nil {
-		return x.RateLimitPolicy
+		return x.RateLimitPolicies
 	}
-	return ""
+	return nil
 }
 
-func (x *VirtualKeyConfig) GetQuotaPolicy() string {
+func (x *VirtualKeyConfig) GetPriorityOverride() TrafficPriority {
 	if x != nil {
-		return x.QuotaPolicy
+		return x.PriorityOverride
 	}
-	return ""
+	return TrafficPriority_PRIORITY_UNSPECIFIED
 }
 
 // ModelMapping 为一个 provider target 重命名请求模型，例如
@@ -1048,7 +1366,7 @@ type ModelMapping struct {
 
 func (x *ModelMapping) Reset() {
 	*x = ModelMapping{}
-	mi := &file_aigw_v1_config_proto_msgTypes[3]
+	mi := &file_aigw_v1_config_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1060,7 +1378,7 @@ func (x *ModelMapping) String() string {
 func (*ModelMapping) ProtoMessage() {}
 
 func (x *ModelMapping) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[3]
+	mi := &file_aigw_v1_config_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1073,7 +1391,7 @@ func (x *ModelMapping) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelMapping.ProtoReflect.Descriptor instead.
 func (*ModelMapping) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{3}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ModelMapping) GetRequestedModel() string {
@@ -1117,7 +1435,7 @@ type ProviderTarget struct {
 
 func (x *ProviderTarget) Reset() {
 	*x = ProviderTarget{}
-	mi := &file_aigw_v1_config_proto_msgTypes[4]
+	mi := &file_aigw_v1_config_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1129,7 +1447,7 @@ func (x *ProviderTarget) String() string {
 func (*ProviderTarget) ProtoMessage() {}
 
 func (x *ProviderTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[4]
+	mi := &file_aigw_v1_config_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1142,7 +1460,7 @@ func (x *ProviderTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProviderTarget.ProtoReflect.Descriptor instead.
 func (*ProviderTarget) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{4}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ProviderTarget) GetName() string {
@@ -1203,7 +1521,7 @@ type Cooldown struct {
 
 func (x *Cooldown) Reset() {
 	*x = Cooldown{}
-	mi := &file_aigw_v1_config_proto_msgTypes[5]
+	mi := &file_aigw_v1_config_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1215,7 +1533,7 @@ func (x *Cooldown) String() string {
 func (*Cooldown) ProtoMessage() {}
 
 func (x *Cooldown) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[5]
+	mi := &file_aigw_v1_config_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1228,7 +1546,7 @@ func (x *Cooldown) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Cooldown.ProtoReflect.Descriptor instead.
 func (*Cooldown) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{5}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *Cooldown) GetDuration() *durationpb.Duration {
@@ -1270,7 +1588,7 @@ type ProviderPool struct {
 
 func (x *ProviderPool) Reset() {
 	*x = ProviderPool{}
-	mi := &file_aigw_v1_config_proto_msgTypes[6]
+	mi := &file_aigw_v1_config_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1282,7 +1600,7 @@ func (x *ProviderPool) String() string {
 func (*ProviderPool) ProtoMessage() {}
 
 func (x *ProviderPool) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[6]
+	mi := &file_aigw_v1_config_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1295,7 +1613,7 @@ func (x *ProviderPool) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProviderPool.ProtoReflect.Descriptor instead.
 func (*ProviderPool) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{6}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ProviderPool) GetName() string {
@@ -1375,7 +1693,7 @@ type FallbackPolicy struct {
 
 func (x *FallbackPolicy) Reset() {
 	*x = FallbackPolicy{}
-	mi := &file_aigw_v1_config_proto_msgTypes[7]
+	mi := &file_aigw_v1_config_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1387,7 +1705,7 @@ func (x *FallbackPolicy) String() string {
 func (*FallbackPolicy) ProtoMessage() {}
 
 func (x *FallbackPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[7]
+	mi := &file_aigw_v1_config_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1400,7 +1718,7 @@ func (x *FallbackPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FallbackPolicy.ProtoReflect.Descriptor instead.
 func (*FallbackPolicy) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{7}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *FallbackPolicy) GetName() string {
@@ -1473,15 +1791,13 @@ func (x *FallbackPolicy) GetRetriableStatusCodes() []uint32 {
 	return nil
 }
 
-// RateLimitPolicy 限制短窗口流量。窗口是对齐 Unix epoch（UTC）的固定
-// 60 秒桶，所有副本因此无需携带时区就能对窗口边界达成一致。
+// RateLimitPolicy 是去 scope 的纯参数限流模板，主维度由挂载实体隐式决定。
 //
 // 资源名："ratelimit/<name>"。
 type RateLimitPolicy struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// xDS 资源名；必须是 "ratelimit/<name>"。
-	Name  string                `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Scope RateLimitPolicy_Scope `protobuf:"varint,2,opt,name=scope,proto3,enum=govoy.aigw.v1.RateLimitPolicy_Scope" json:"scope,omitempty"`
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// 每分钟请求数。未设置表示不限 QPM；填 0 会被校验拒绝。
 	Qpm *uint64 `protobuf:"varint,3,opt,name=qpm,proto3,oneof" json:"qpm,omitempty"`
 	// 每分钟 token 数。未设置表示不限 TPM；填 0 会被校验拒绝。
@@ -1494,15 +1810,21 @@ type RateLimitPolicy struct {
 	// 请求。
 	OperationTimeout *durationpb.Duration `protobuf:"bytes,7,opt,name=operation_timeout,json=operationTimeout,proto3" json:"operation_timeout,omitempty"`
 	// TPM 预留时 prompt token 的估算方式。
-	Estimation    TokenEstimationStrategy `protobuf:"varint,8,opt,name=estimation,proto3,enum=govoy.aigw.v1.TokenEstimationStrategy" json:"estimation,omitempty"`
-	Backend       RateLimitPolicy_Backend `protobuf:"varint,9,opt,name=backend,proto3,enum=govoy.aigw.v1.RateLimitPolicy_Backend" json:"backend,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Estimation TokenEstimationStrategy `protobuf:"varint,8,opt,name=estimation,proto3,enum=govoy.aigw.v1.TokenEstimationStrategy" json:"estimation,omitempty"`
+	Backend    RateLimitPolicy_Backend `protobuf:"varint,9,opt,name=backend,proto3,enum=govoy.aigw.v1.RateLimitPolicy_Backend" json:"backend,omitempty"`
+	// GCRA 令牌桶突发容量；未设置时默认 max(1, ceil(qpm/6))。
+	Burst *uint64 `protobuf:"varint,10,opt,name=burst,proto3,oneof" json:"burst,omitempty"`
+	// 可选模型细分维度。
+	ModelMatch *ModelMatch `protobuf:"bytes,11,opt,name=model_match,json=modelMatch,proto3" json:"model_match,omitempty"`
+	// 执行模式：ENFORCE（默认）或 SHADOW。
+	EnforcementMode EnforcementMode `protobuf:"varint,12,opt,name=enforcement_mode,json=enforcementMode,proto3,enum=govoy.aigw.v1.EnforcementMode" json:"enforcement_mode,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *RateLimitPolicy) Reset() {
 	*x = RateLimitPolicy{}
-	mi := &file_aigw_v1_config_proto_msgTypes[8]
+	mi := &file_aigw_v1_config_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1514,7 +1836,7 @@ func (x *RateLimitPolicy) String() string {
 func (*RateLimitPolicy) ProtoMessage() {}
 
 func (x *RateLimitPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[8]
+	mi := &file_aigw_v1_config_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1527,7 +1849,7 @@ func (x *RateLimitPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RateLimitPolicy.ProtoReflect.Descriptor instead.
 func (*RateLimitPolicy) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{8}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *RateLimitPolicy) GetName() string {
@@ -1535,13 +1857,6 @@ func (x *RateLimitPolicy) GetName() string {
 		return x.Name
 	}
 	return ""
-}
-
-func (x *RateLimitPolicy) GetScope() RateLimitPolicy_Scope {
-	if x != nil {
-		return x.Scope
-	}
-	return RateLimitPolicy_SCOPE_UNSPECIFIED
 }
 
 func (x *RateLimitPolicy) GetQpm() uint64 {
@@ -1593,6 +1908,27 @@ func (x *RateLimitPolicy) GetBackend() RateLimitPolicy_Backend {
 	return RateLimitPolicy_BACKEND_UNSPECIFIED
 }
 
+func (x *RateLimitPolicy) GetBurst() uint64 {
+	if x != nil && x.Burst != nil {
+		return *x.Burst
+	}
+	return 0
+}
+
+func (x *RateLimitPolicy) GetModelMatch() *ModelMatch {
+	if x != nil {
+		return x.ModelMatch
+	}
+	return nil
+}
+
+func (x *RateLimitPolicy) GetEnforcementMode() EnforcementMode {
+	if x != nil {
+		return x.EnforcementMode
+	}
+	return EnforcementMode_ENFORCEMENT_MODE_UNSPECIFIED
+}
+
 // QuotaPolicy 限制长窗口用量，按 token 或按金额计。
 //
 // 周期边界跟随 `timezone`（IANA 名）。请求归属到其 reservation 创建时
@@ -1617,14 +1953,20 @@ type QuotaPolicy struct {
 	// 单个请求最大可预留的量。必须 > 0 且 <= hard_limit。
 	MaxReservation uint64 `protobuf:"varint,8,opt,name=max_reservation,json=maxReservation,proto3" json:"max_reservation,omitempty"`
 	// 额度后端故障时的行为。必填，不允许 UNSPECIFIED。
-	FailureMode   FailureMode `protobuf:"varint,9,opt,name=failure_mode,json=failureMode,proto3,enum=govoy.aigw.v1.FailureMode" json:"failure_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	FailureMode FailureMode `protobuf:"varint,9,opt,name=failure_mode,json=failureMode,proto3,enum=govoy.aigw.v1.FailureMode" json:"failure_mode,omitempty"`
+	// 执行模式：ENFORCE（默认）或 SHADOW。
+	EnforcementMode EnforcementMode `protobuf:"varint,10,opt,name=enforcement_mode,json=enforcementMode,proto3,enum=govoy.aigw.v1.EnforcementMode" json:"enforcement_mode,omitempty"`
+	// Redis 故障时是否允许按节点数折算的有界本地透支。
+	AllowBoundedOverdraftOnFailure bool `protobuf:"varint,11,opt,name=allow_bounded_overdraft_on_failure,json=allowBoundedOverdraftOnFailure,proto3" json:"allow_bounded_overdraft_on_failure,omitempty"`
+	// 整个集群的透支总预算，单节点按 active_nodes 动态折算。
+	TotalOverdraftBudget *uint64 `protobuf:"varint,12,opt,name=total_overdraft_budget,json=totalOverdraftBudget,proto3,oneof" json:"total_overdraft_budget,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *QuotaPolicy) Reset() {
 	*x = QuotaPolicy{}
-	mi := &file_aigw_v1_config_proto_msgTypes[9]
+	mi := &file_aigw_v1_config_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1636,7 +1978,7 @@ func (x *QuotaPolicy) String() string {
 func (*QuotaPolicy) ProtoMessage() {}
 
 func (x *QuotaPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[9]
+	mi := &file_aigw_v1_config_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1649,7 +1991,7 @@ func (x *QuotaPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuotaPolicy.ProtoReflect.Descriptor instead.
 func (*QuotaPolicy) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{9}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *QuotaPolicy) GetName() string {
@@ -1715,6 +2057,27 @@ func (x *QuotaPolicy) GetFailureMode() FailureMode {
 	return FailureMode_FAILURE_MODE_UNSPECIFIED
 }
 
+func (x *QuotaPolicy) GetEnforcementMode() EnforcementMode {
+	if x != nil {
+		return x.EnforcementMode
+	}
+	return EnforcementMode_ENFORCEMENT_MODE_UNSPECIFIED
+}
+
+func (x *QuotaPolicy) GetAllowBoundedOverdraftOnFailure() bool {
+	if x != nil {
+		return x.AllowBoundedOverdraftOnFailure
+	}
+	return false
+}
+
+func (x *QuotaPolicy) GetTotalOverdraftBudget() uint64 {
+	if x != nil && x.TotalOverdraftBudget != nil {
+		return *x.TotalOverdraftBudget
+	}
+	return 0
+}
+
 // ProviderClusterConfig 附加在标准 CDS Cluster 的
 //
 //	metadata.filter_metadata["go_voy.aigw"]
@@ -1741,7 +2104,7 @@ type ProviderClusterConfig struct {
 
 func (x *ProviderClusterConfig) Reset() {
 	*x = ProviderClusterConfig{}
-	mi := &file_aigw_v1_config_proto_msgTypes[10]
+	mi := &file_aigw_v1_config_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1753,7 +2116,7 @@ func (x *ProviderClusterConfig) String() string {
 func (*ProviderClusterConfig) ProtoMessage() {}
 
 func (x *ProviderClusterConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[10]
+	mi := &file_aigw_v1_config_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1766,7 +2129,7 @@ func (x *ProviderClusterConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProviderClusterConfig.ProtoReflect.Descriptor instead.
 func (*ProviderClusterConfig) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{10}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ProviderClusterConfig) GetProvider() string {
@@ -1810,7 +2173,7 @@ type ModelRoute struct {
 
 func (x *ModelRoute) Reset() {
 	*x = ModelRoute{}
-	mi := &file_aigw_v1_config_proto_msgTypes[11]
+	mi := &file_aigw_v1_config_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1822,7 +2185,7 @@ func (x *ModelRoute) String() string {
 func (*ModelRoute) ProtoMessage() {}
 
 func (x *ModelRoute) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[11]
+	mi := &file_aigw_v1_config_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1835,7 +2198,7 @@ func (x *ModelRoute) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelRoute.ProtoReflect.Descriptor instead.
 func (*ModelRoute) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{11}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ModelRoute) GetModel() string {
@@ -1866,10 +2229,6 @@ type AiRouteConfig struct {
 	ProviderPool string `protobuf:"bytes,1,opt,name=provider_pool,json=providerPool,proto3" json:"provider_pool,omitempty"`
 	// 引用 "fallback/<name>"。为空表示不做跨 provider 回退。
 	FallbackPolicy string `protobuf:"bytes,2,opt,name=fallback_policy,json=fallbackPolicy,proto3" json:"fallback_policy,omitempty"`
-	// 引用 "ratelimit/<name>"。为空表示不限流。
-	RateLimitPolicy string `protobuf:"bytes,3,opt,name=rate_limit_policy,json=rateLimitPolicy,proto3" json:"rate_limit_policy,omitempty"`
-	// 引用 "quota/<name>"。为空表示不设额度。
-	QuotaPolicy string `protobuf:"bytes,4,opt,name=quota_policy,json=quotaPolicy,proto3" json:"quota_policy,omitempty"`
 	// 按模型的 pool 覆盖，在 body 解析完之后才求值。
 	ModelRoutes []*ModelRoute `protobuf:"bytes,5,rep,name=model_routes,json=modelRoutes,proto3" json:"model_routes,omitempty"`
 	// target 的 ModelMapping 与本路由都没有映射请求模型时使用的默认上游
@@ -1878,13 +2237,15 @@ type AiRouteConfig struct {
 	// 是否接受 stream:true。v1 只支持非流式；为 false 时数据面必须显式
 	// 拒绝该请求。
 	AllowStreaming bool `protobuf:"varint,7,opt,name=allow_streaming,json=allowStreaming,proto3" json:"allow_streaming,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Route 级限流策略列表（校验器仅允许 qpm/burst、concurrency）。
+	RateLimitPolicies []string `protobuf:"bytes,8,rep,name=rate_limit_policies,json=rateLimitPolicies,proto3" json:"rate_limit_policies,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *AiRouteConfig) Reset() {
 	*x = AiRouteConfig{}
-	mi := &file_aigw_v1_config_proto_msgTypes[12]
+	mi := &file_aigw_v1_config_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1896,7 +2257,7 @@ func (x *AiRouteConfig) String() string {
 func (*AiRouteConfig) ProtoMessage() {}
 
 func (x *AiRouteConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[12]
+	mi := &file_aigw_v1_config_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1909,7 +2270,7 @@ func (x *AiRouteConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AiRouteConfig.ProtoReflect.Descriptor instead.
 func (*AiRouteConfig) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{12}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *AiRouteConfig) GetProviderPool() string {
@@ -1922,20 +2283,6 @@ func (x *AiRouteConfig) GetProviderPool() string {
 func (x *AiRouteConfig) GetFallbackPolicy() string {
 	if x != nil {
 		return x.FallbackPolicy
-	}
-	return ""
-}
-
-func (x *AiRouteConfig) GetRateLimitPolicy() string {
-	if x != nil {
-		return x.RateLimitPolicy
-	}
-	return ""
-}
-
-func (x *AiRouteConfig) GetQuotaPolicy() string {
-	if x != nil {
-		return x.QuotaPolicy
 	}
 	return ""
 }
@@ -1959,6 +2306,13 @@ func (x *AiRouteConfig) GetAllowStreaming() bool {
 		return x.AllowStreaming
 	}
 	return false
+}
+
+func (x *AiRouteConfig) GetRateLimitPolicies() []string {
+	if x != nil {
+		return x.RateLimitPolicies
+	}
+	return nil
 }
 
 // RouteGroupConfig 是高阶智能路由组 xDS 根资源，由控制面经 ADS SotW
@@ -1985,7 +2339,7 @@ type RouteGroupConfig struct {
 
 func (x *RouteGroupConfig) Reset() {
 	*x = RouteGroupConfig{}
-	mi := &file_aigw_v1_config_proto_msgTypes[13]
+	mi := &file_aigw_v1_config_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1997,7 +2351,7 @@ func (x *RouteGroupConfig) String() string {
 func (*RouteGroupConfig) ProtoMessage() {}
 
 func (x *RouteGroupConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_aigw_v1_config_proto_msgTypes[13]
+	mi := &file_aigw_v1_config_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2010,7 +2364,7 @@ func (x *RouteGroupConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteGroupConfig.ProtoReflect.Descriptor instead.
 func (*RouteGroupConfig) Descriptor() ([]byte, []int) {
-	return file_aigw_v1_config_proto_rawDescGZIP(), []int{13}
+	return file_aigw_v1_config_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *RouteGroupConfig) GetName() string {
@@ -2052,13 +2406,38 @@ var File_aigw_v1_config_proto protoreflect.FileDescriptor
 
 const file_aigw_v1_config_proto_rawDesc = "" +
 	"\n" +
-	"\x14aigw/v1/config.proto\x12\rgovoy.aigw.v1\x1a\x1egoogle/protobuf/duration.proto\"\xb4\x01\n" +
+	"\x14aigw/v1/config.proto\x12\rgovoy.aigw.v1\x1a\x1egoogle/protobuf/duration.proto\"b\n" +
+	"\n" +
+	"ModelMatch\x12\x16\n" +
+	"\x06models\x18\x01 \x03(\tR\x06models\x12\x1f\n" +
+	"\vbucket_name\x18\x02 \x01(\tR\n" +
+	"bucketName\x12\x1b\n" +
+	"\tper_model\x18\x03 \x01(\bR\bperModel\"\xc7\x02\n" +
+	"\x0ePricingCatalog\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12'\n" +
+	"\x0fpricing_version\x18\x02 \x01(\tR\x0epricingVersion\x12#\n" +
+	"\rbase_currency\x18\x03 \x01(\tR\fbaseCurrency\x122\n" +
+	"\x15unpriced_model_policy\x18\x04 \x01(\tR\x13unpricedModelPolicy\x12<\n" +
+	"\x1bdefault_input_micros_per_1m\x18\x05 \x01(\x03R\x17defaultInputMicrosPer1m\x12>\n" +
+	"\x1cdefault_output_micros_per_1m\x18\x06 \x01(\x03R\x18defaultOutputMicrosPer1m\x12!\n" +
+	"\fcatalog_json\x18\a \x01(\fR\vcatalogJson\"\xfb\x01\n" +
+	"\n" +
+	"TeamConfig\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x17\n" +
+	"\ateam_id\x18\x02 \x01(\tR\x06teamId\x12-\n" +
+	"\x06status\x18\x03 \x01(\x0e2\x15.govoy.aigw.v1.StatusR\x06status\x12:\n" +
+	"\bpriority\x18\x04 \x01(\x0e2\x1e.govoy.aigw.v1.TrafficPriorityR\bpriority\x12.\n" +
+	"\x13rate_limit_policies\x18\x05 \x03(\tR\x11rateLimitPolicies\x12%\n" +
+	"\x0equota_policies\x18\x06 \x03(\tR\rquotaPolicies\"\xa4\x02\n" +
 	"\x10TeamMemberConfig\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x17\n" +
 	"\ateam_id\x18\x02 \x01(\tR\x06teamId\x12\x1b\n" +
 	"\tmember_id\x18\x03 \x01(\tR\bmemberId\x12'\n" +
 	"\x04role\x18\x04 \x01(\x0e2\x13.govoy.aigw.v1.RoleR\x04role\x12-\n" +
-	"\x06status\x18\x05 \x01(\x0e2\x15.govoy.aigw.v1.StatusR\x06status\"\xf5\x01\n" +
+	"\x06status\x18\x05 \x01(\x0e2\x15.govoy.aigw.v1.StatusR\x06status\x12\x17\n" +
+	"\auser_id\x18\x06 \x01(\tR\x06userId\x12.\n" +
+	"\x13rate_limit_policies\x18\a \x03(\tR\x11rateLimitPolicies\x12%\n" +
+	"\x0equota_policies\x18\b \x03(\tR\rquotaPolicies\"\xf5\x01\n" +
 	"\x12VirtualKeyVerifier\x12I\n" +
 	"\talgorithm\x18\x01 \x01(\x0e2+.govoy.aigw.v1.VirtualKeyVerifier.AlgorithmR\talgorithm\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\rR\aversion\x12\x1f\n" +
@@ -2067,7 +2446,7 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\x06digest\x18\x04 \x01(\fR\x06digest\"A\n" +
 	"\tAlgorithm\x12\x19\n" +
 	"\x15ALGORITHM_UNSPECIFIED\x10\x00\x12\x19\n" +
-	"\x15ALGORITHM_HMAC_SHA256\x10\x01\"\xfe\x02\n" +
+	"\x15ALGORITHM_HMAC_SHA256\x10\x01\"\xd9\x03\n" +
 	"\x10VirtualKeyConfig\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x15\n" +
 	"\x06key_id\x18\x02 \x01(\tR\x05keyId\x12=\n" +
@@ -2076,10 +2455,11 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\tmember_id\x18\x05 \x01(\tR\bmemberId\x12-\n" +
 	"\x06status\x18\x06 \x01(\x0e2\x15.govoy.aigw.v1.StatusR\x06status\x12%\n" +
 	"\x0eallowed_models\x18\a \x03(\tR\rallowedModels\x12%\n" +
-	"\x0eallowed_routes\x18\b \x03(\tR\rallowedRoutes\x12*\n" +
-	"\x11rate_limit_policy\x18\t \x01(\tR\x0frateLimitPolicy\x12!\n" +
-	"\fquota_policy\x18\n" +
-	" \x01(\tR\vquotaPolicy\"^\n" +
+	"\x0eallowed_routes\x18\b \x03(\tR\rallowedRoutes\x12.\n" +
+	"\x13rate_limit_policies\x18\v \x03(\tR\x11rateLimitPolicies\x12K\n" +
+	"\x11priority_override\x18\f \x01(\x0e2\x1e.govoy.aigw.v1.TrafficPriorityR\x10priorityOverrideJ\x04\b\t\x10\n" +
+	"J\x04\b\n" +
+	"\x10\vR\x11rate_limit_policyR\fquota_policy\"^\n" +
 	"\fModelMapping\x12'\n" +
 	"\x0frequested_model\x18\x01 \x01(\tR\x0erequestedModel\x12%\n" +
 	"\x0eupstream_model\x18\x02 \x01(\tR\rupstreamModel\"\xd2\x01\n" +
@@ -2111,10 +2491,9 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\x0fmax_retry_after\x18\b \x01(\v2\x19.google.protobuf.DurationR\rmaxRetryAfter\x12;\n" +
 	"\x1aallow_retry_non_idempotent\x18\t \x01(\bR\x17allowRetryNonIdempotent\x124\n" +
 	"\x16retriable_status_codes\x18\n" +
-	" \x03(\rR\x14retriableStatusCodes\"\xa7\x05\n" +
+	" \x03(\rR\x14retriableStatusCodes\"\xae\x05\n" +
 	"\x0fRateLimitPolicy\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12:\n" +
-	"\x05scope\x18\x02 \x01(\x0e2$.govoy.aigw.v1.RateLimitPolicy.ScopeR\x05scope\x12\x15\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x15\n" +
 	"\x03qpm\x18\x03 \x01(\x04H\x00R\x03qpm\x88\x01\x01\x12\x15\n" +
 	"\x03tpm\x18\x04 \x01(\x04H\x01R\x03tpm\x88\x01\x01\x12%\n" +
 	"\vconcurrency\x18\x05 \x01(\rH\x02R\vconcurrency\x88\x01\x01\x12=\n" +
@@ -2123,22 +2502,20 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\n" +
 	"estimation\x18\b \x01(\x0e2&.govoy.aigw.v1.TokenEstimationStrategyR\n" +
 	"estimation\x12@\n" +
-	"\abackend\x18\t \x01(\x0e2&.govoy.aigw.v1.RateLimitPolicy.BackendR\abackend\"t\n" +
-	"\x05Scope\x12\x15\n" +
-	"\x11SCOPE_UNSPECIFIED\x10\x00\x12\r\n" +
-	"\tSCOPE_KEY\x10\x01\x12\x10\n" +
-	"\fSCOPE_MEMBER\x10\x02\x12\x0e\n" +
-	"\n" +
-	"SCOPE_TEAM\x10\x03\x12\x0f\n" +
-	"\vSCOPE_MODEL\x10\x04\x12\x12\n" +
-	"\x0eSCOPE_PROVIDER\x10\x05\"H\n" +
+	"\abackend\x18\t \x01(\x0e2&.govoy.aigw.v1.RateLimitPolicy.BackendR\abackend\x12\x19\n" +
+	"\x05burst\x18\n" +
+	" \x01(\x04H\x03R\x05burst\x88\x01\x01\x12:\n" +
+	"\vmodel_match\x18\v \x01(\v2\x19.govoy.aigw.v1.ModelMatchR\n" +
+	"modelMatch\x12I\n" +
+	"\x10enforcement_mode\x18\f \x01(\x0e2\x1e.govoy.aigw.v1.EnforcementModeR\x0fenforcementMode\"H\n" +
 	"\aBackend\x12\x17\n" +
 	"\x13BACKEND_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rBACKEND_REDIS\x10\x01\x12\x11\n" +
 	"\rBACKEND_LOCAL\x10\x02B\x06\n" +
 	"\x04_qpmB\x06\n" +
 	"\x04_tpmB\x0e\n" +
-	"\f_concurrency\"\x8b\x04\n" +
+	"\f_concurrencyB\b\n" +
+	"\x06_burstJ\x04\b\x02\x10\x03R\x05scope\"\xf8\x05\n" +
 	"\vQuotaPolicy\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x129\n" +
 	"\x06period\x18\x02 \x01(\x0e2!.govoy.aigw.v1.QuotaPolicy.PeriodR\x06period\x12\x1a\n" +
@@ -2150,7 +2527,11 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\n" +
 	"soft_limit\x18\a \x01(\x04H\x00R\tsoftLimit\x88\x01\x01\x12'\n" +
 	"\x0fmax_reservation\x18\b \x01(\x04R\x0emaxReservation\x12=\n" +
-	"\ffailure_mode\x18\t \x01(\x0e2\x1a.govoy.aigw.v1.FailureModeR\vfailureMode\"F\n" +
+	"\ffailure_mode\x18\t \x01(\x0e2\x1a.govoy.aigw.v1.FailureModeR\vfailureMode\x12I\n" +
+	"\x10enforcement_mode\x18\n" +
+	" \x01(\x0e2\x1e.govoy.aigw.v1.EnforcementModeR\x0fenforcementMode\x12J\n" +
+	"\"allow_bounded_overdraft_on_failure\x18\v \x01(\bR\x1eallowBoundedOverdraftOnFailure\x129\n" +
+	"\x16total_overdraft_budget\x18\f \x01(\x04H\x01R\x14totalOverdraftBudget\x88\x01\x01\"F\n" +
 	"\x06Period\x12\x16\n" +
 	"\x12PERIOD_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fPERIOD_DAILY\x10\x01\x12\x12\n" +
@@ -2159,7 +2540,8 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\x10UNIT_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vUNIT_TOKENS\x10\x01\x12\x0f\n" +
 	"\vUNIT_MICROS\x10\x02B\r\n" +
-	"\v_soft_limit\"\xb3\x01\n" +
+	"\v_soft_limitB\x19\n" +
+	"\x17_total_overdraft_budget\"\xb3\x01\n" +
 	"\x15ProviderClusterConfig\x12\x1a\n" +
 	"\bprovider\x18\x01 \x01(\tR\bprovider\x12\x19\n" +
 	"\bbase_url\x18\x02 \x01(\tR\abaseUrl\x124\n" +
@@ -2168,15 +2550,14 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\n" +
 	"ModelRoute\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12#\n" +
-	"\rprovider_pool\x18\x02 \x01(\tR\fproviderPool\"\xba\x02\n" +
+	"\rprovider_pool\x18\x02 \x01(\tR\fproviderPool\"\xc8\x02\n" +
 	"\rAiRouteConfig\x12#\n" +
 	"\rprovider_pool\x18\x01 \x01(\tR\fproviderPool\x12'\n" +
-	"\x0ffallback_policy\x18\x02 \x01(\tR\x0efallbackPolicy\x12*\n" +
-	"\x11rate_limit_policy\x18\x03 \x01(\tR\x0frateLimitPolicy\x12!\n" +
-	"\fquota_policy\x18\x04 \x01(\tR\vquotaPolicy\x12<\n" +
+	"\x0ffallback_policy\x18\x02 \x01(\tR\x0efallbackPolicy\x12<\n" +
 	"\fmodel_routes\x18\x05 \x03(\v2\x19.govoy.aigw.v1.ModelRouteR\vmodelRoutes\x12%\n" +
 	"\x0eupstream_model\x18\x06 \x01(\tR\rupstreamModel\x12'\n" +
-	"\x0fallow_streaming\x18\a \x01(\bR\x0eallowStreaming\"\x86\x01\n" +
+	"\x0fallow_streaming\x18\a \x01(\bR\x0eallowStreaming\x12.\n" +
+	"\x13rate_limit_policies\x18\b \x03(\tR\x11rateLimitPoliciesJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x11rate_limit_policyR\fquota_policy\"\x86\x01\n" +
 	"\x10RouteGroupConfig\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x17\n" +
@@ -2220,7 +2601,16 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\x1cCOOLDOWN_PROVIDER_CREDENTIAL\x10\x01\x12\x15\n" +
 	"\x11COOLDOWN_PROVIDER\x10\x02\x12\x17\n" +
 	"\x13COOLDOWN_CREDENTIAL\x10\x03\x12\x12\n" +
-	"\x0eCOOLDOWN_MODEL\x10\x04*\xba\x01\n" +
+	"\x0eCOOLDOWN_MODEL\x10\x04*d\n" +
+	"\x0fEnforcementMode\x12 \n" +
+	"\x1cENFORCEMENT_MODE_UNSPECIFIED\x10\x00\x12\x17\n" +
+	"\x13ENFORCEMENT_ENFORCE\x10\x01\x12\x16\n" +
+	"\x12ENFORCEMENT_SHADOW\x10\x02*t\n" +
+	"\x0fTrafficPriority\x12\x18\n" +
+	"\x14PRIORITY_UNSPECIFIED\x10\x00\x12\x18\n" +
+	"\x14PRIORITY_P0_CRITICAL\x10\x01\x12\x16\n" +
+	"\x12PRIORITY_P1_NORMAL\x10\x02\x12\x15\n" +
+	"\x11PRIORITY_P2_BATCH\x10\x03*\xba\x01\n" +
 	"\bApiStyle\x12\x19\n" +
 	"\x15API_STYLE_UNSPECIFIED\x10\x00\x12%\n" +
 	"!API_STYLE_OPENAI_CHAT_COMPLETIONS\x10\x01\x12\x1e\n" +
@@ -2241,8 +2631,8 @@ func file_aigw_v1_config_proto_rawDescGZIP() []byte {
 	return file_aigw_v1_config_proto_rawDescData
 }
 
-var file_aigw_v1_config_proto_enumTypes = make([]protoimpl.EnumInfo, 13)
-var file_aigw_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_aigw_v1_config_proto_enumTypes = make([]protoimpl.EnumInfo, 14)
+var file_aigw_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_aigw_v1_config_proto_goTypes = []any{
 	(Status)(0),                       // 0: govoy.aigw.v1.Status
 	(Role)(0),                         // 1: govoy.aigw.v1.Role
@@ -2251,59 +2641,68 @@ var file_aigw_v1_config_proto_goTypes = []any{
 	(TokenEstimationStrategy)(0),      // 4: govoy.aigw.v1.TokenEstimationStrategy
 	(TargetSelectionPolicy)(0),        // 5: govoy.aigw.v1.TargetSelectionPolicy
 	(CooldownScope)(0),                // 6: govoy.aigw.v1.CooldownScope
-	(ApiStyle)(0),                     // 7: govoy.aigw.v1.ApiStyle
-	(VirtualKeyVerifier_Algorithm)(0), // 8: govoy.aigw.v1.VirtualKeyVerifier.Algorithm
-	(RateLimitPolicy_Scope)(0),        // 9: govoy.aigw.v1.RateLimitPolicy.Scope
-	(RateLimitPolicy_Backend)(0),      // 10: govoy.aigw.v1.RateLimitPolicy.Backend
-	(QuotaPolicy_Period)(0),           // 11: govoy.aigw.v1.QuotaPolicy.Period
-	(QuotaPolicy_Unit)(0),             // 12: govoy.aigw.v1.QuotaPolicy.Unit
-	(*TeamMemberConfig)(nil),          // 13: govoy.aigw.v1.TeamMemberConfig
-	(*VirtualKeyVerifier)(nil),        // 14: govoy.aigw.v1.VirtualKeyVerifier
-	(*VirtualKeyConfig)(nil),          // 15: govoy.aigw.v1.VirtualKeyConfig
-	(*ModelMapping)(nil),              // 16: govoy.aigw.v1.ModelMapping
-	(*ProviderTarget)(nil),            // 17: govoy.aigw.v1.ProviderTarget
-	(*Cooldown)(nil),                  // 18: govoy.aigw.v1.Cooldown
-	(*ProviderPool)(nil),              // 19: govoy.aigw.v1.ProviderPool
-	(*FallbackPolicy)(nil),            // 20: govoy.aigw.v1.FallbackPolicy
-	(*RateLimitPolicy)(nil),           // 21: govoy.aigw.v1.RateLimitPolicy
-	(*QuotaPolicy)(nil),               // 22: govoy.aigw.v1.QuotaPolicy
-	(*ProviderClusterConfig)(nil),     // 23: govoy.aigw.v1.ProviderClusterConfig
-	(*ModelRoute)(nil),                // 24: govoy.aigw.v1.ModelRoute
-	(*AiRouteConfig)(nil),             // 25: govoy.aigw.v1.AiRouteConfig
-	(*RouteGroupConfig)(nil),          // 26: govoy.aigw.v1.RouteGroupConfig
-	(*durationpb.Duration)(nil),       // 27: google.protobuf.Duration
+	(EnforcementMode)(0),              // 7: govoy.aigw.v1.EnforcementMode
+	(TrafficPriority)(0),              // 8: govoy.aigw.v1.TrafficPriority
+	(ApiStyle)(0),                     // 9: govoy.aigw.v1.ApiStyle
+	(VirtualKeyVerifier_Algorithm)(0), // 10: govoy.aigw.v1.VirtualKeyVerifier.Algorithm
+	(RateLimitPolicy_Backend)(0),      // 11: govoy.aigw.v1.RateLimitPolicy.Backend
+	(QuotaPolicy_Period)(0),           // 12: govoy.aigw.v1.QuotaPolicy.Period
+	(QuotaPolicy_Unit)(0),             // 13: govoy.aigw.v1.QuotaPolicy.Unit
+	(*ModelMatch)(nil),                // 14: govoy.aigw.v1.ModelMatch
+	(*PricingCatalog)(nil),            // 15: govoy.aigw.v1.PricingCatalog
+	(*TeamConfig)(nil),                // 16: govoy.aigw.v1.TeamConfig
+	(*TeamMemberConfig)(nil),          // 17: govoy.aigw.v1.TeamMemberConfig
+	(*VirtualKeyVerifier)(nil),        // 18: govoy.aigw.v1.VirtualKeyVerifier
+	(*VirtualKeyConfig)(nil),          // 19: govoy.aigw.v1.VirtualKeyConfig
+	(*ModelMapping)(nil),              // 20: govoy.aigw.v1.ModelMapping
+	(*ProviderTarget)(nil),            // 21: govoy.aigw.v1.ProviderTarget
+	(*Cooldown)(nil),                  // 22: govoy.aigw.v1.Cooldown
+	(*ProviderPool)(nil),              // 23: govoy.aigw.v1.ProviderPool
+	(*FallbackPolicy)(nil),            // 24: govoy.aigw.v1.FallbackPolicy
+	(*RateLimitPolicy)(nil),           // 25: govoy.aigw.v1.RateLimitPolicy
+	(*QuotaPolicy)(nil),               // 26: govoy.aigw.v1.QuotaPolicy
+	(*ProviderClusterConfig)(nil),     // 27: govoy.aigw.v1.ProviderClusterConfig
+	(*ModelRoute)(nil),                // 28: govoy.aigw.v1.ModelRoute
+	(*AiRouteConfig)(nil),             // 29: govoy.aigw.v1.AiRouteConfig
+	(*RouteGroupConfig)(nil),          // 30: govoy.aigw.v1.RouteGroupConfig
+	(*durationpb.Duration)(nil),       // 31: google.protobuf.Duration
 }
 var file_aigw_v1_config_proto_depIdxs = []int32{
-	1,  // 0: govoy.aigw.v1.TeamMemberConfig.role:type_name -> govoy.aigw.v1.Role
-	0,  // 1: govoy.aigw.v1.TeamMemberConfig.status:type_name -> govoy.aigw.v1.Status
-	8,  // 2: govoy.aigw.v1.VirtualKeyVerifier.algorithm:type_name -> govoy.aigw.v1.VirtualKeyVerifier.Algorithm
-	14, // 3: govoy.aigw.v1.VirtualKeyConfig.verifier:type_name -> govoy.aigw.v1.VirtualKeyVerifier
-	0,  // 4: govoy.aigw.v1.VirtualKeyConfig.status:type_name -> govoy.aigw.v1.Status
-	16, // 5: govoy.aigw.v1.ProviderTarget.models:type_name -> govoy.aigw.v1.ModelMapping
-	27, // 6: govoy.aigw.v1.Cooldown.duration:type_name -> google.protobuf.Duration
-	6,  // 7: govoy.aigw.v1.Cooldown.scope:type_name -> govoy.aigw.v1.CooldownScope
-	17, // 8: govoy.aigw.v1.ProviderPool.targets:type_name -> govoy.aigw.v1.ProviderTarget
-	5,  // 9: govoy.aigw.v1.ProviderPool.selection:type_name -> govoy.aigw.v1.TargetSelectionPolicy
-	18, // 10: govoy.aigw.v1.ProviderPool.cooldown:type_name -> govoy.aigw.v1.Cooldown
-	3,  // 11: govoy.aigw.v1.FallbackPolicy.triggers:type_name -> govoy.aigw.v1.FallbackTrigger
-	27, // 12: govoy.aigw.v1.FallbackPolicy.total_timeout:type_name -> google.protobuf.Duration
-	27, // 13: govoy.aigw.v1.FallbackPolicy.per_try_timeout:type_name -> google.protobuf.Duration
-	27, // 14: govoy.aigw.v1.FallbackPolicy.max_retry_after:type_name -> google.protobuf.Duration
-	9,  // 15: govoy.aigw.v1.RateLimitPolicy.scope:type_name -> govoy.aigw.v1.RateLimitPolicy.Scope
-	2,  // 16: govoy.aigw.v1.RateLimitPolicy.failure_mode:type_name -> govoy.aigw.v1.FailureMode
-	27, // 17: govoy.aigw.v1.RateLimitPolicy.operation_timeout:type_name -> google.protobuf.Duration
-	4,  // 18: govoy.aigw.v1.RateLimitPolicy.estimation:type_name -> govoy.aigw.v1.TokenEstimationStrategy
-	10, // 19: govoy.aigw.v1.RateLimitPolicy.backend:type_name -> govoy.aigw.v1.RateLimitPolicy.Backend
-	11, // 20: govoy.aigw.v1.QuotaPolicy.period:type_name -> govoy.aigw.v1.QuotaPolicy.Period
-	12, // 21: govoy.aigw.v1.QuotaPolicy.unit:type_name -> govoy.aigw.v1.QuotaPolicy.Unit
-	2,  // 22: govoy.aigw.v1.QuotaPolicy.failure_mode:type_name -> govoy.aigw.v1.FailureMode
-	7,  // 23: govoy.aigw.v1.ProviderClusterConfig.api_style:type_name -> govoy.aigw.v1.ApiStyle
-	24, // 24: govoy.aigw.v1.AiRouteConfig.model_routes:type_name -> govoy.aigw.v1.ModelRoute
-	25, // [25:25] is the sub-list for method output_type
-	25, // [25:25] is the sub-list for method input_type
-	25, // [25:25] is the sub-list for extension type_name
-	25, // [25:25] is the sub-list for extension extendee
-	0,  // [0:25] is the sub-list for field type_name
+	0,  // 0: govoy.aigw.v1.TeamConfig.status:type_name -> govoy.aigw.v1.Status
+	8,  // 1: govoy.aigw.v1.TeamConfig.priority:type_name -> govoy.aigw.v1.TrafficPriority
+	1,  // 2: govoy.aigw.v1.TeamMemberConfig.role:type_name -> govoy.aigw.v1.Role
+	0,  // 3: govoy.aigw.v1.TeamMemberConfig.status:type_name -> govoy.aigw.v1.Status
+	10, // 4: govoy.aigw.v1.VirtualKeyVerifier.algorithm:type_name -> govoy.aigw.v1.VirtualKeyVerifier.Algorithm
+	18, // 5: govoy.aigw.v1.VirtualKeyConfig.verifier:type_name -> govoy.aigw.v1.VirtualKeyVerifier
+	0,  // 6: govoy.aigw.v1.VirtualKeyConfig.status:type_name -> govoy.aigw.v1.Status
+	8,  // 7: govoy.aigw.v1.VirtualKeyConfig.priority_override:type_name -> govoy.aigw.v1.TrafficPriority
+	20, // 8: govoy.aigw.v1.ProviderTarget.models:type_name -> govoy.aigw.v1.ModelMapping
+	31, // 9: govoy.aigw.v1.Cooldown.duration:type_name -> google.protobuf.Duration
+	6,  // 10: govoy.aigw.v1.Cooldown.scope:type_name -> govoy.aigw.v1.CooldownScope
+	21, // 11: govoy.aigw.v1.ProviderPool.targets:type_name -> govoy.aigw.v1.ProviderTarget
+	5,  // 12: govoy.aigw.v1.ProviderPool.selection:type_name -> govoy.aigw.v1.TargetSelectionPolicy
+	22, // 13: govoy.aigw.v1.ProviderPool.cooldown:type_name -> govoy.aigw.v1.Cooldown
+	3,  // 14: govoy.aigw.v1.FallbackPolicy.triggers:type_name -> govoy.aigw.v1.FallbackTrigger
+	31, // 15: govoy.aigw.v1.FallbackPolicy.total_timeout:type_name -> google.protobuf.Duration
+	31, // 16: govoy.aigw.v1.FallbackPolicy.per_try_timeout:type_name -> google.protobuf.Duration
+	31, // 17: govoy.aigw.v1.FallbackPolicy.max_retry_after:type_name -> google.protobuf.Duration
+	2,  // 18: govoy.aigw.v1.RateLimitPolicy.failure_mode:type_name -> govoy.aigw.v1.FailureMode
+	31, // 19: govoy.aigw.v1.RateLimitPolicy.operation_timeout:type_name -> google.protobuf.Duration
+	4,  // 20: govoy.aigw.v1.RateLimitPolicy.estimation:type_name -> govoy.aigw.v1.TokenEstimationStrategy
+	11, // 21: govoy.aigw.v1.RateLimitPolicy.backend:type_name -> govoy.aigw.v1.RateLimitPolicy.Backend
+	14, // 22: govoy.aigw.v1.RateLimitPolicy.model_match:type_name -> govoy.aigw.v1.ModelMatch
+	7,  // 23: govoy.aigw.v1.RateLimitPolicy.enforcement_mode:type_name -> govoy.aigw.v1.EnforcementMode
+	12, // 24: govoy.aigw.v1.QuotaPolicy.period:type_name -> govoy.aigw.v1.QuotaPolicy.Period
+	13, // 25: govoy.aigw.v1.QuotaPolicy.unit:type_name -> govoy.aigw.v1.QuotaPolicy.Unit
+	2,  // 26: govoy.aigw.v1.QuotaPolicy.failure_mode:type_name -> govoy.aigw.v1.FailureMode
+	7,  // 27: govoy.aigw.v1.QuotaPolicy.enforcement_mode:type_name -> govoy.aigw.v1.EnforcementMode
+	9,  // 28: govoy.aigw.v1.ProviderClusterConfig.api_style:type_name -> govoy.aigw.v1.ApiStyle
+	28, // 29: govoy.aigw.v1.AiRouteConfig.model_routes:type_name -> govoy.aigw.v1.ModelRoute
+	30, // [30:30] is the sub-list for method output_type
+	30, // [30:30] is the sub-list for method input_type
+	30, // [30:30] is the sub-list for extension type_name
+	30, // [30:30] is the sub-list for extension extendee
+	0,  // [0:30] is the sub-list for field type_name
 }
 
 func init() { file_aigw_v1_config_proto_init() }
@@ -2311,15 +2710,15 @@ func file_aigw_v1_config_proto_init() {
 	if File_aigw_v1_config_proto != nil {
 		return
 	}
-	file_aigw_v1_config_proto_msgTypes[8].OneofWrappers = []any{}
-	file_aigw_v1_config_proto_msgTypes[9].OneofWrappers = []any{}
+	file_aigw_v1_config_proto_msgTypes[11].OneofWrappers = []any{}
+	file_aigw_v1_config_proto_msgTypes[12].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_aigw_v1_config_proto_rawDesc), len(file_aigw_v1_config_proto_rawDesc)),
-			NumEnums:      13,
-			NumMessages:   14,
+			NumEnums:      14,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

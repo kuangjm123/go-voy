@@ -343,17 +343,20 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 	}
 
 	var (
-		lastErr      error
-		lastResp     *nethttp.Response
-		lastBody     []byte
-		lastHost     *upstream.Host
-		lastCluster  *upstream.Cluster
-		lastLatency  time.Duration
-		lastAPIStyle string
+		lastErr         error
+		lastResp        *nethttp.Response
+		lastBody        []byte
+		lastHost        *upstream.Host
+		lastCluster     *upstream.Cluster
+		lastLatency     time.Duration
+		lastAPIStyle    string
+		supplyExhausted bool
 	)
 	attempts := 0
 	start := time.Now()
 	f.stats.upstreamRqTotal.Inc()
+
+	supplyExec, _ := aiCtx.Executor.(aigw.SupplyAwareExecutor)
 
 	// Pre-resolve every planned cluster from the request's immutable config
 	// snapshot, then release the snapshot reference BEFORE entering upstream
@@ -375,8 +378,37 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 			f.stats.upstreamRqRetry.Inc()
 		}
 
+		// Supply-side per-attempt admission: if target is supply-limited,
+		// skip it and fail over to the next candidate Target (never 429).
+		var releaseSupply func(statusCode int, actualTokens int64, latency time.Duration, err error)
+		if supplyExec != nil {
+			var supplyOK bool
+			var supplyReason string
+			releaseSupply, supplyOK, supplyReason = supplyExec.AcquireSupplyAttempt(cand)
+			if !supplyOK {
+				supplyExhausted = true
+				aiCtx.Attempts = append(aiCtx.Attempts, aigw.AttemptRecord{
+					Attempt:      attempt,
+					Provider:     cand.Provider,
+					Cluster:      cand.Cluster,
+					Pool:         cand.Pool,
+					Target:       cand.Target,
+					CredentialID: cand.CredentialSecret,
+					Error:        supplyReason,
+				})
+				if i < len(aiCtx.Plan)-1 {
+					aiCtx.FallbackReason = supplyReason
+					aiCtx.Executor.RecordFallback(cand.Provider, aiCtx.Plan[i+1].Provider, supplyReason)
+				}
+				continue
+			}
+		}
+
 		cluster := planClusters[i]
 		if cluster == nil {
+			if releaseSupply != nil {
+				releaseSupply(0, 0, 0, fmt.Errorf("no cluster %s", cand.Cluster))
+			}
 			lastErr = fmt.Errorf("no cluster %s", cand.Cluster)
 			aiCtx.Attempts = append(aiCtx.Attempts, aigw.AttemptRecord{
 				Attempt:      attempt,
@@ -420,11 +452,16 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 					Billable:     true,
 				})
 				aiCtx.Executor.RecordAttemptResult(cand.Provider, resp.StatusCode, nil)
+				streamStatus := resp.StatusCode
+				streamLatency := latency
 				wrapped := &handoffReadCloser{
 					inner:   resp.Body,
 					release: releaseCluster,
 					cancel:  cancel,
 					onClose: func() {
+						if releaseSupply != nil {
+							releaseSupply(streamStatus, aiCtx.Usage.TotalTokens, streamLatency, nil)
+						}
 						f.stats.upstreamRqTime.Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 					},
 				}
@@ -442,6 +479,9 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 			host, resp, body, latency, err = f.runOneAIAttempt(baseCtx, perTry, cluster, cand, aiCtx, attempt)
 		}
 		if err != nil {
+			if releaseSupply != nil {
+				releaseSupply(0, 0, latency, err)
+			}
 			lastErr = err
 			isTimeout := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
 			isCanceled := errors.Is(reqCtx.Err(), context.Canceled) || errors.Is(err, context.Canceled)
@@ -474,6 +514,10 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 			aiCtx.FallbackReason = reason
 			aiCtx.Executor.RecordFallback(cand.Provider, next.Provider, reason)
 			continue
+		}
+
+		if releaseSupply != nil {
+			releaseSupply(resp.StatusCode, -1, latency, nil)
 		}
 
 		aiCtx.Attempts = append(aiCtx.Attempts, aigw.AttemptRecord{
@@ -538,6 +582,16 @@ func (f *filter) forwardAI(ctx *voyhttp.StreamContext, aiCtx *aigw.RequestContex
 	f.stats.upstreamRqError.Inc()
 	if ctx.StreamInfo != nil {
 		ctx.StreamInfo.Attempts = attempts
+	}
+	if supplyExhausted && lastErr == nil {
+		hdrs := voyhttp.HeaderMap{}
+		hdrs.Set("Retry-After", "1")
+		ctx.SendLocalReplyWithHeaders(503, "application/json", aigw.OpenAIErrorBody("all upstream provider targets are supply-limited", "server_error", "service_overloaded"), hdrs)
+		if ctx.StreamInfo != nil {
+			ctx.StreamInfo.ResponseCode = 503
+			ctx.StreamInfo.FailureReason = "service_overloaded"
+		}
+		return
 	}
 	code := 502
 	reason := "upstream connect error"

@@ -143,6 +143,57 @@ enum CooldownScope {
   COOLDOWN_MODEL = 4;
 }
 
+// EnforcementMode controls whether a policy blocks traffic or only observes.
+enum EnforcementMode {
+  ENFORCEMENT_MODE_UNSPECIFIED = 0; // defaults to ENFORCEMENT_ENFORCE
+  ENFORCEMENT_ENFORCE = 1;
+  ENFORCEMENT_SHADOW = 2;
+}
+
+// TrafficPriority defines traffic class for priority load shedding.
+enum TrafficPriority {
+  PRIORITY_UNSPECIFIED = 0; // defaults to PRIORITY_P1_NORMAL
+  PRIORITY_P0_CRITICAL = 1; // platform admin only; bounded by P0 capacity cap
+  PRIORITY_P1_NORMAL = 2;
+  PRIORITY_P2_BATCH = 3;
+}
+
+// ModelMatch narrows a rate-limit policy to specific models or per-model buckets.
+// Valid combinations:
+//   1. models non-empty && per_model=false (single model may omit bucket_name;
+//      multiple models require bucket_name and share one bucket)
+//   2. models empty && per_model=true (each normalized logical model gets its own bucket)
+//   3. both empty (no model dimension)
+// Invalid: models non-empty && per_model=true.
+message ModelMatch {
+  repeated string models = 1;
+  string bucket_name = 2;
+  bool per_model = 3;
+}
+
+// PricingCatalog is the xDS root resource carrying the active model pricing
+// catalog and unpriced-model policy ("pricing/default").
+message PricingCatalog {
+  string name = 1;
+  string pricing_version = 2;
+  string base_currency = 3;            // e.g. "USD"
+  string unpriced_model_policy = 4;    // DEFAULT_RATE | TOKEN_ONLY | REJECT
+  int64 default_input_micros_per_1m = 5;
+  int64 default_output_micros_per_1m = 6;
+  bytes catalog_json = 7;              // normalized overrides + model rates JSON
+}
+
+// TeamConfig is the xDS root resource for team-level priority and policies.
+// Resource name: "team/<team_id>".
+message TeamConfig {
+  string name = 1;
+  string team_id = 2;
+  Status status = 3;
+  TrafficPriority priority = 4;
+  repeated string rate_limit_policies = 5;
+  repeated string quota_policies = 6;
+}
+
 // ---------------------------------------------------------------------------
 // xDS 根资源：团队、成员与 VirtualKey
 // ---------------------------------------------------------------------------
@@ -163,6 +214,15 @@ message TeamMemberConfig {
   Role role = 4;
 
   Status status = 5;
+
+  // 稳定用户标识，一旦非空不可变。
+  string user_id = 6;
+
+  // 成员级限流策略列表（校验器仅允许 concurrency）。
+  repeated string rate_limit_policies = 7;
+
+  // 成员级配额策略列表。
+  repeated string quota_policies = 8;
 }
 
 // VirtualKeyVerifier 保存一个 VirtualKey 的不可逆校验器。
@@ -221,11 +281,14 @@ message VirtualKeyConfig {
   // 单个条目 "*" 表示允许所有路由；空列表意味着拒绝所有路由。
   repeated string allowed_routes = 8;
 
-  // 引用 "ratelimit/<name>"。为空表示不限流。
-  string rate_limit_policy = 9;
+  reserved 9, 10;
+  reserved "rate_limit_policy", "quota_policy";
 
-  // 引用 "quota/<name>"。为空表示不设额度。
-  string quota_policy = 10;
+  // VirtualKey 级限流策略列表（允许 qpm/burst、concurrency；带 model_match 允许 tpm）。
+  repeated string rate_limit_policies = 11;
+
+  // 可选优先级覆盖，不得高于所属 Team 优先级。
+  TrafficPriority priority_override = 12;
 }
 
 // ---------------------------------------------------------------------------
@@ -357,22 +420,10 @@ message FallbackPolicy {
 // xDS 根资源：限流与额度
 // ---------------------------------------------------------------------------
 
-// RateLimitPolicy 限制短窗口流量。窗口是对齐 Unix epoch（UTC）的固定
-// 60 秒桶，所有副本因此无需携带时区就能对窗口边界达成一致。
+// RateLimitPolicy 是去 scope 的纯参数限流模板，主维度由挂载实体隐式决定。
 //
 // 资源名："ratelimit/<name>"。
 message RateLimitPolicy {
-  // 计数器以什么为键。身份本身来自请求上下文（virtual key、成员、团队、
-  // 模型或 provider）。
-  enum Scope {
-    SCOPE_UNSPECIFIED = 0;
-    SCOPE_KEY = 1;
-    SCOPE_MEMBER = 2;
-    SCOPE_TEAM = 3;
-    SCOPE_MODEL = 4;
-    SCOPE_PROVIDER = 5;
-  }
-
   // 计数器所在的后端。LOCAL 是单进程限流器，不得对外宣称为全局限流。
   enum Backend {
     BACKEND_UNSPECIFIED = 0;
@@ -383,7 +434,8 @@ message RateLimitPolicy {
   // xDS 资源名；必须是 "ratelimit/<name>"。
   string name = 1;
 
-  Scope scope = 2;
+  reserved 2;
+  reserved "scope";
 
   // 每分钟请求数。未设置表示不限 QPM；填 0 会被校验拒绝。
   optional uint64 qpm = 3;
@@ -405,6 +457,15 @@ message RateLimitPolicy {
   TokenEstimationStrategy estimation = 8;
 
   Backend backend = 9;
+
+  // GCRA 令牌桶突发容量；未设置时默认 max(1, ceil(qpm/6))。
+  optional uint64 burst = 10;
+
+  // 可选模型细分维度。
+  ModelMatch model_match = 11;
+
+  // 执行模式：ENFORCE（默认）或 SHADOW。
+  EnforcementMode enforcement_mode = 12;
 }
 
 // QuotaPolicy 限制长窗口用量，按 token 或按金额计。
@@ -453,6 +514,15 @@ message QuotaPolicy {
 
   // 额度后端故障时的行为。必填，不允许 UNSPECIFIED。
   FailureMode failure_mode = 9;
+
+  // 执行模式：ENFORCE（默认）或 SHADOW。
+  EnforcementMode enforcement_mode = 10;
+
+  // Redis 故障时是否允许按节点数折算的有界本地透支。
+  bool allow_bounded_overdraft_on_failure = 11;
+
+  // 整个集群的透支总预算，单节点按 active_nodes 动态折算。
+  optional uint64 total_overdraft_budget = 12;
 }
 
 // ---------------------------------------------------------------------------
@@ -523,11 +593,8 @@ message AiRouteConfig {
   // 引用 "fallback/<name>"。为空表示不做跨 provider 回退。
   string fallback_policy = 2;
 
-  // 引用 "ratelimit/<name>"。为空表示不限流。
-  string rate_limit_policy = 3;
-
-  // 引用 "quota/<name>"。为空表示不设额度。
-  string quota_policy = 4;
+  reserved 3, 4;
+  reserved "rate_limit_policy", "quota_policy";
 
   // 按模型的 pool 覆盖，在 body 解析完之后才求值。
   repeated ModelRoute model_routes = 5;
@@ -539,6 +606,9 @@ message AiRouteConfig {
   // 是否接受 stream:true。v1 只支持非流式；为 false 时数据面必须显式
   // 拒绝该请求。
   bool allow_streaming = 7;
+
+  // Route 级限流策略列表（校验器仅允许 qpm/burst、concurrency）。
+  repeated string rate_limit_policies = 8;
 }
 
 // RouteGroupConfig 是高阶智能路由组 xDS 根资源，由控制面经 ADS SotW

@@ -49,6 +49,34 @@ type contractCase struct {
 func contractCases() []contractCase {
 	return []contractCase{
 		{
+			name:    "team_config",
+			typeURL: typeURLPrefix + "govoy.aigw.v1.TeamConfig",
+			msg: func() proto.Message {
+				return &aigwv1.TeamConfig{
+					Name:              "team/team_alpha",
+					TeamId:            "team_alpha",
+					Status:            aigwv1.Status_STATUS_ACTIVE,
+					Priority:          aigwv1.TrafficPriority_PRIORITY_P1_NORMAL,
+					RateLimitPolicies: []string{"ratelimit/team_standard"},
+					QuotaPolicies:     []string{"quota/team_monthly"},
+				}
+			},
+		},
+		{
+			name:    "pricing_catalog",
+			typeURL: typeURLPrefix + "govoy.aigw.v1.PricingCatalog",
+			msg: func() proto.Message {
+				return &aigwv1.PricingCatalog{
+					Name:                      "pricing/default",
+					PricingVersion:            "v1",
+					BaseCurrency:              "USD",
+					UnpricedModelPolicy:       "DEFAULT_RATE",
+					DefaultInputMicrosPer_1M:  10_000_000,
+					DefaultOutputMicrosPer_1M: 10_000_000,
+				}
+			},
+		},
+		{
 			name:    "team_member",
 			typeURL: typeURLPrefix + "govoy.aigw.v1.TeamMemberConfig",
 			msg: func() proto.Message {
@@ -58,6 +86,7 @@ func contractCases() []contractCase {
 					MemberId: "member_001",
 					Role:     aigwv1.Role_ROLE_MEMBER,
 					Status:   aigwv1.Status_STATUS_ACTIVE,
+					UserId:   "usr_001",
 				}
 			},
 		},
@@ -76,11 +105,10 @@ func contractCases() []contractCase {
 						SecretName: "aigw/vkey-hmac",
 						Digest:     hmacDigest(),
 					},
-					Status:          aigwv1.Status_STATUS_ACTIVE,
-					AllowedModels:   []string{"gpt-4o", "*"},
-					AllowedRoutes:   []string{"ai_chat"},
-					RateLimitPolicy: "ratelimit/team_standard",
-					QuotaPolicy:     "quota/team_monthly",
+					Status:            aigwv1.Status_STATUS_ACTIVE,
+					AllowedModels:     []string{"gpt-4o", "*"},
+					AllowedRoutes:     []string{"ai_chat"},
+					RateLimitPolicies: []string{"ratelimit/team_standard"},
 				}
 			},
 		},
@@ -146,14 +174,15 @@ func contractCases() []contractCase {
 			msg: func() proto.Message {
 				return &aigwv1.RateLimitPolicy{
 					Name:             "ratelimit/team_standard",
-					Scope:            aigwv1.RateLimitPolicy_SCOPE_TEAM,
 					Qpm:              proto.Uint64(600),
+					Burst:            proto.Uint64(100),
 					Tpm:              proto.Uint64(120000),
 					Concurrency:      proto.Uint32(32),
 					FailureMode:      aigwv1.FailureMode_FAIL_CLOSED,
 					OperationTimeout: durationpb.New(50 * time.Millisecond),
 					Estimation:       aigwv1.TokenEstimationStrategy_ESTIMATION_CHARS_DIV_4,
 					Backend:          aigwv1.RateLimitPolicy_BACKEND_REDIS,
+					EnforcementMode:  aigwv1.EnforcementMode_ENFORCEMENT_ENFORCE,
 				}
 			},
 		},
@@ -193,8 +222,8 @@ func hmacDigest() []byte {
 // breaking every control plane that already sends the old string.
 func TestRootResourceTypeURLs(t *testing.T) {
 	cases := contractCases()
-	if len(cases) != 6 {
-		t.Fatalf("expected the six M0 root resources, got %d", len(cases))
+	if len(cases) != 8 {
+		t.Fatalf("expected the eight root resources, got %d", len(cases))
 	}
 
 	seen := make(map[string]string, len(cases))

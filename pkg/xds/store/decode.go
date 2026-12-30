@@ -329,13 +329,12 @@ func decodeRouteResource(key string, pb *aigwv1.RouteResource) (*storedRoute, er
 			})
 		}
 		action.AI = &config.AIRouteConfig{
-			ProviderPool:    ai.GetProviderPool(),
-			FallbackPolicy:  ai.GetFallbackPolicy(),
-			RateLimitPolicy: ai.GetRateLimitPolicy(),
-			QuotaPolicy:     ai.GetQuotaPolicy(),
-			ModelRoutes:     mrs,
-			UpstreamModel:   ai.GetUpstreamModel(),
-			AllowStreaming:  ai.GetAllowStreaming(),
+			ProviderPool:      ai.GetProviderPool(),
+			FallbackPolicy:    ai.GetFallbackPolicy(),
+			RateLimitPolicies: append([]string(nil), ai.GetRateLimitPolicies()...),
+			ModelRoutes:       mrs,
+			UpstreamModel:     ai.GetUpstreamModel(),
+			AllowStreaming:    ai.GetAllowStreaming(),
 		}
 	}
 
@@ -566,6 +565,74 @@ func decodeFallbackPolicy(pb *aigwv1.FallbackPolicy, sec *aigw.SecurityPolicy) (
 	return out, nil
 }
 
+func decodePriority(p aigwv1.TrafficPriority) aigw.TrafficPriority {
+	switch p {
+	case aigwv1.TrafficPriority_PRIORITY_P0_CRITICAL:
+		return aigw.PriorityP0Critical
+	case aigwv1.TrafficPriority_PRIORITY_P2_BATCH:
+		return aigw.PriorityP2Batch
+	case aigwv1.TrafficPriority_PRIORITY_P1_NORMAL:
+		return aigw.PriorityP1Normal
+	default:
+		return 0
+	}
+}
+
+func decodeEnforcementMode(m aigwv1.EnforcementMode) aigw.EnforcementMode {
+	if m == aigwv1.EnforcementMode_ENFORCEMENT_SHADOW {
+		return aigw.EnforcementShadow
+	}
+	return aigw.EnforcementEnforce
+}
+
+func decodeTeamConfig(pb *aigwv1.TeamConfig) (*aigw.Team, error) {
+	if pb == nil {
+		return nil, fmt.Errorf("team_config: nil message")
+	}
+	if err := aigwv1.ValidateTeamConfig(pb); err != nil {
+		return nil, err
+	}
+	st := aigw.StatusActive
+	if pb.GetStatus() == aigwv1.Status_STATUS_DISABLED {
+		st = aigw.StatusDisabled
+	}
+	prio := decodePriority(pb.GetPriority())
+	if prio == 0 {
+		prio = aigw.PriorityP1Normal
+	}
+	return &aigw.Team{
+		Name:              pb.GetName(),
+		TeamID:            pb.GetTeamId(),
+		Status:            st,
+		Priority:          prio,
+		RateLimitPolicies: append([]string(nil), pb.GetRateLimitPolicies()...),
+		QuotaPolicies:     append([]string(nil), pb.GetQuotaPolicies()...),
+	}, nil
+}
+
+func decodePricingCatalog(pb *aigwv1.PricingCatalog) (*aigw.PricingCatalog, *aigw.RuntimePricing, error) {
+	if pb == nil {
+		return nil, nil, fmt.Errorf("pricing_catalog: nil message")
+	}
+	if err := aigwv1.ValidatePricingCatalog(pb); err != nil {
+		return nil, nil, err
+	}
+	cat := &aigw.PricingCatalog{
+		Name:                     pb.GetName(),
+		PricingVersion:           pb.GetPricingVersion(),
+		BaseCurrency:             pb.GetBaseCurrency(),
+		UnpricedModelPolicy:      aigw.UnpricedModelPolicy(pb.GetUnpricedModelPolicy()),
+		DefaultInputMicrosPer1M:  pb.GetDefaultInputMicrosPer_1M(),
+		DefaultOutputMicrosPer1M: pb.GetDefaultOutputMicrosPer_1M(),
+		CatalogJSON:              append([]byte(nil), pb.GetCatalogJson()...),
+	}
+	rp, err := aigw.NewRuntimePricing(cat)
+	if err != nil {
+		return nil, nil, fmt.Errorf("pricing_catalog %q: %w", pb.GetName(), err)
+	}
+	return cat, rp, nil
+}
+
 func decodeTeamMember(pb *aigwv1.TeamMemberConfig) (*aigw.TeamMember, error) {
 	if pb == nil {
 		return nil, fmt.Errorf("team_member: nil message")
@@ -589,11 +656,14 @@ func decodeTeamMember(pb *aigwv1.TeamMemberConfig) (*aigw.TeamMember, error) {
 		st = aigw.StatusDisabled
 	}
 	return &aigw.TeamMember{
-		Name:     pb.GetName(),
-		TeamID:   pb.GetTeamId(),
-		MemberID: pb.GetMemberId(),
-		Role:     role,
-		Status:   st,
+		Name:              pb.GetName(),
+		TeamID:            pb.GetTeamId(),
+		MemberID:          pb.GetMemberId(),
+		UserID:            pb.GetUserId(),
+		Role:              role,
+		Status:            st,
+		RateLimitPolicies: append([]string(nil), pb.GetRateLimitPolicies()...),
+		QuotaPolicies:     append([]string(nil), pb.GetQuotaPolicies()...),
 	}, nil
 }
 
@@ -619,10 +689,10 @@ func decodeVirtualKey(pb *aigwv1.VirtualKeyConfig) (*aigw.VirtualKey, error) {
 			SecretName: pb.GetVerifier().GetSecretName(),
 			Digest:     append([]byte(nil), pb.GetVerifier().GetDigest()...),
 		},
-		AllowedModels:   append([]string(nil), pb.GetAllowedModels()...),
-		AllowedRoutes:   append([]string(nil), pb.GetAllowedRoutes()...),
-		RateLimitPolicy: pb.GetRateLimitPolicy(),
-		QuotaPolicy:     pb.GetQuotaPolicy(),
+		AllowedModels:     append([]string(nil), pb.GetAllowedModels()...),
+		AllowedRoutes:     append([]string(nil), pb.GetAllowedRoutes()...),
+		RateLimitPolicies: append([]string(nil), pb.GetRateLimitPolicies()...),
+		PriorityOverride:  decodePriority(pb.GetPriorityOverride()),
 	}, nil
 }
 
@@ -632,17 +702,6 @@ func decodeRateLimit(pb *aigwv1.RateLimitPolicy) (*aigw.RateLimitPolicy, error) 
 	}
 	if err := aigwv1.ValidateRateLimitPolicy(pb); err != nil {
 		return nil, err
-	}
-	scope := aigw.ScopeKey
-	switch pb.GetScope() {
-	case aigwv1.RateLimitPolicy_SCOPE_MEMBER:
-		scope = aigw.ScopeMember
-	case aigwv1.RateLimitPolicy_SCOPE_TEAM:
-		scope = aigw.ScopeTeam
-	case aigwv1.RateLimitPolicy_SCOPE_MODEL:
-		scope = aigw.ScopeModel
-	case aigwv1.RateLimitPolicy_SCOPE_PROVIDER:
-		scope = aigw.ScopeProvider
 	}
 	fm := aigw.FailClosed
 	if pb.GetFailureMode() == aigwv1.FailureMode_FAIL_OPEN {
@@ -660,15 +719,19 @@ func decodeRateLimit(pb *aigwv1.RateLimitPolicy) (*aigw.RateLimitPolicy, error) 
 		backend = aigw.BackendLocal
 	}
 	out := &aigw.RateLimitPolicy{
-		Name:        pb.GetName(),
-		Scope:       scope,
-		FailureMode: fm,
-		Estimation:  est,
-		Backend:     backend,
+		Name:            pb.GetName(),
+		FailureMode:     fm,
+		Estimation:      est,
+		Backend:         backend,
+		EnforcementMode: decodeEnforcementMode(pb.GetEnforcementMode()),
 	}
 	if pb.Qpm != nil {
 		v := *pb.Qpm
 		out.QPM = &v
+	}
+	if pb.Burst != nil {
+		v := *pb.Burst
+		out.Burst = &v
 	}
 	if pb.Tpm != nil {
 		v := *pb.Tpm
@@ -680,6 +743,13 @@ func decodeRateLimit(pb *aigwv1.RateLimitPolicy) (*aigw.RateLimitPolicy, error) 
 	}
 	if pb.GetOperationTimeout() != nil {
 		out.OperationTimeout = pb.GetOperationTimeout().AsDuration()
+	}
+	if mm := pb.GetModelMatch(); mm != nil && (len(mm.GetModels()) > 0 || mm.GetPerModel()) {
+		out.ModelMatch = &aigw.ModelMatch{
+			Models:     append([]string(nil), mm.GetModels()...),
+			BucketName: mm.GetBucketName(),
+			PerModel:   mm.GetPerModel(),
+		}
 	}
 	return out, nil
 }
@@ -708,18 +778,24 @@ func decodeQuota(pb *aigwv1.QuotaPolicy) (*aigw.QuotaPolicy, error) {
 		fm = aigw.FailOpen
 	}
 	out := &aigw.QuotaPolicy{
-		Name:           pb.GetName(),
-		Period:         period,
-		Timezone:       tz,
-		Unit:           unit,
-		Currency:       pb.GetCurrency(),
-		HardLimit:      pb.GetHardLimit(),
-		MaxReservation: pb.GetMaxReservation(),
-		FailureMode:    fm,
+		Name:                           pb.GetName(),
+		Period:                         period,
+		Timezone:                       tz,
+		Unit:                           unit,
+		Currency:                       pb.GetCurrency(),
+		HardLimit:                      pb.GetHardLimit(),
+		MaxReservation:                 pb.GetMaxReservation(),
+		FailureMode:                    fm,
+		EnforcementMode:                decodeEnforcementMode(pb.GetEnforcementMode()),
+		AllowBoundedOverdraftOnFailure: pb.GetAllowBoundedOverdraftOnFailure(),
 	}
 	if pb.SoftLimit != nil {
 		v := *pb.SoftLimit
 		out.SoftLimit = &v
+	}
+	if pb.TotalOverdraftBudget != nil {
+		v := *pb.TotalOverdraftBudget
+		out.TotalOverdraftBudget = &v
 	}
 	return out, nil
 }

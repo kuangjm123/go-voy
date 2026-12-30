@@ -129,6 +129,8 @@ type decodedFrame struct {
 	secrets     []struct{ key, ver string; entry secret.Entry }
 	clusters    []struct{ key string; cfg config.Cluster }
 	endpoints   []struct{ key string; la config.LoadAssignment }
+	teams       []struct{ key string; team *aigw.Team }
+	pricing     *struct{ key string; cat *aigw.PricingCatalog; rp *aigw.RuntimePricing }
 	teamMembers []struct{ key string; tm *aigw.TeamMember }
 	rateLimits  []struct{ key string; rl *aigw.RateLimitPolicy }
 	quotas      []struct{ key string; q *aigw.QuotaPolicy }
@@ -179,6 +181,22 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 				continue
 			}
 			frame.endpoints = append(frame.endpoints, struct{ key string; la config.LoadAssignment }{dr.Name, la})
+
+		case *aigwv1.Resource_TeamConfig:
+			team, err := decodeTeamConfig(k.TeamConfig)
+			if err != nil {
+				diags = append(diags, xds.Diagnostic{Key: dr.Name, Error: err.Error()})
+				continue
+			}
+			frame.teams = append(frame.teams, struct{ key string; team *aigw.Team }{dr.Name, team})
+
+		case *aigwv1.Resource_PricingCatalog:
+			cat, rp, err := decodePricingCatalog(k.PricingCatalog)
+			if err != nil {
+				diags = append(diags, xds.Diagnostic{Key: dr.Name, Error: err.Error()})
+				continue
+			}
+			frame.pricing = &struct{ key string; cat *aigw.PricingCatalog; rp *aigw.RuntimePricing }{dr.Name, cat, rp}
 
 		case *aigwv1.Resource_TeamMember:
 			tm, err := decodeTeamMember(k.TeamMember)
@@ -382,6 +400,14 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 	}
 
 	// A4. AI Gateway domain resources.
+	for _, item := range frame.teams {
+		t := item.team
+		aigwOps = append(aigwOps, func(tx *aigw.StoreTx) { tx.UpsertTeam(t.TeamID, t) })
+	}
+	if frame.pricing != nil {
+		cat, rp := frame.pricing.cat, frame.pricing.rp
+		aigwOps = append(aigwOps, func(tx *aigw.StoreTx) { tx.SetPricingCatalog(cat, rp) })
+	}
 	for _, item := range frame.teamMembers {
 		tm := item.tm
 		aigwOps = append(aigwOps, func(tx *aigw.StoreTx) { tx.UpsertTeamMember(tm.Name, tm) })
@@ -492,6 +518,11 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 		case strings.HasPrefix(key, "ratelimit/"):
 			k := key
 			aigwOps = append(aigwOps, func(tx *aigw.StoreTx) { tx.DeleteRateLimit(k) })
+		case strings.HasPrefix(key, "team/"):
+			teamID := strings.TrimPrefix(key, "team/")
+			aigwOps = append(aigwOps, func(tx *aigw.StoreTx) { tx.DeleteTeam(teamID) })
+		case strings.HasPrefix(key, "pricing/"):
+			aigwOps = append(aigwOps, func(tx *aigw.StoreTx) { tx.SetPricingCatalog(nil, nil) })
 		case strings.HasPrefix(key, "tm/"):
 			k := key
 			aigwOps = append(aigwOps, func(tx *aigw.StoreTx) { tx.DeleteTeamMember(k) })

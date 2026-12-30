@@ -520,9 +520,9 @@ static_resources:
 					SecretName: "sds/vk-hmac",
 					Digest:     hmacDigest(hmacKey, vkToken),
 				},
-				AllowedModels:   []string{"*"},
-				AllowedRoutes:   []string{"chat"},
-				RateLimitPolicy: "ratelimit/strict",
+				AllowedModels:     []string{"*"},
+				AllowedRoutes:     []string{"chat"},
+				RateLimitPolicies: []string{"ratelimit/strict"},
 			}},
 		},
 		{
@@ -530,7 +530,6 @@ static_resources:
 			Key: xds.RateLimitKey("strict"),
 			Kind: &aigwv1.Resource_RateLimitPolicy{RateLimitPolicy: &aigwv1.RateLimitPolicy{
 				Name:        "ratelimit/strict",
-				Scope:       aigwv1.RateLimitPolicy_SCOPE_KEY,
 				Qpm:         &zeroQPM,
 				FailureMode: aigwv1.FailureMode_FAIL_CLOSED,
 				Backend:     aigwv1.RateLimitPolicy_BACKEND_LOCAL,
@@ -582,7 +581,6 @@ static_resources:
 			Key: xds.RateLimitKey("strict"),
 			Kind: &aigwv1.Resource_RateLimitPolicy{RateLimitPolicy: &aigwv1.RateLimitPolicy{
 				Name:        "ratelimit/strict",
-				Scope:       aigwv1.RateLimitPolicy_SCOPE_KEY,
 				Qpm:         &validQPM,
 				FailureMode: aigwv1.FailureMode_FAIL_CLOSED,
 				Backend:     aigwv1.RateLimitPolicy_BACKEND_LOCAL,

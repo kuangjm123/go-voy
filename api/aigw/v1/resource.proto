@@ -19,6 +19,8 @@ message Resource {
   //   secret/<name>
   //   cluster/<name>
   //   endpoint/<cluster_name>
+  //   team/<team_id>
+  //   pricing/default
   //   tm/<team_id>/<member_id>
   //   ratelimit/<name>
   //   quota/<name>
@@ -43,6 +45,8 @@ message Resource {
     VirtualKeyConfig virtual_key = 11;
     RouteResource route = 12;
     ListenerResource listener = 13;
+    TeamConfig team_config = 14;
+    PricingCatalog pricing_catalog = 15;
   }
 }
 

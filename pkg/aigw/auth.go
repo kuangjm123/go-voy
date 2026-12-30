@@ -21,10 +21,12 @@ var authKeyIDPattern = regexp.MustCompile(`^vk_[a-z0-9_]{5,29}$`)
 // RequestIdentity is the authenticated team/member/key context attached to
 // AIRequestContext.
 type RequestIdentity struct {
-	TeamID       string
-	MemberID     string
-	VirtualKeyID string
-	Role         Role
+	TeamID         string
+	MemberID       string
+	UserID         string
+	StableMemberID string // team_id/user_id when user_id is set, else team_id/member_id
+	VirtualKeyID   string
+	Role           Role
 }
 
 // AuthError describes an authentication or authorization failure with a
@@ -183,10 +185,12 @@ func authenticateVirtualKeyToken(snap *RuntimeSnapshot, secrets SecretLookup, ra
 	}
 
 	return vk, RequestIdentity{
-		TeamID:       vk.TeamID,
-		MemberID:     vk.MemberID,
-		VirtualKeyID: vk.KeyID,
-		Role:         tm.Role,
+		TeamID:         vk.TeamID,
+		MemberID:       vk.MemberID,
+		UserID:         tm.UserID,
+		StableMemberID: tm.StableSubjectID(),
+		VirtualKeyID:   vk.KeyID,
+		Role:           tm.Role,
 	}, nil
 }
 

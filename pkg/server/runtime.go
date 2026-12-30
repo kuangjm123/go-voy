@@ -25,8 +25,10 @@ type GatewayRuntime struct {
 	Secrets     *secret.Store
 	Bundles     *bundle.Store
 	Selector    *aigw.PoolSelector
-	Adaptive   *aigw.AdaptiveTracker
-	Cooldown   *aigw.CooldownTracker
+	Adaptive    *aigw.AdaptiveTracker
+	Supply      *aigw.SupplyController
+	Overload    *aigw.NodeOverloadGuard
+	Cooldown    *aigw.CooldownTracker
 	Policy     policy.Engine
 	Usage      report.UsageReporter
 	Billing    report.BillingReporter
@@ -62,10 +64,12 @@ func buildSecurityPolicy(cfg *config.SecurityConfig) *aigw.SecurityPolicy {
 
 func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDialOpts []grpc.DialOption) (*GatewayRuntime, error) {
 	var redisCfg *config.RedisConfig
+	var polOpts policy.EngineOptions
 	var usageCfg, billingCfg *config.ReportChannelConfig
 	if cfg != nil && cfg.AIGateway != nil {
 		if cfg.AIGateway.PolicyStore != nil {
 			redisCfg = cfg.AIGateway.PolicyStore.Redis
+			polOpts.ActiveNodes = cfg.AIGateway.PolicyStore.ActiveNodes
 		}
 		if cfg.AIGateway.Reporting != nil {
 			usageCfg = cfg.AIGateway.Reporting.Usage
@@ -84,7 +88,7 @@ func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDi
 		}
 	}
 
-	polEngine, err := policy.NewEngine(redisCfg, registry)
+	polEngine, err := policy.NewEngineWithOptions(redisCfg, registry, polOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +109,10 @@ func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDi
 	selector := aigw.NewPoolSelector()
 	adaptive := aigw.NewAdaptiveTracker(0.2)
 	selector.SetAdaptiveTracker(adaptive)
+	supply := aigw.NewSupplyController(aigw.SupplyConfig{
+		ActiveNodes: polOpts.ActiveNodes,
+	}, adaptive)
+	overload := aigw.NewNodeOverloadGuard(aigw.NodeOverloadConfig{})
 
 	cooldown := aigw.NewCooldownTracker()
 	if dist := polEngine.DistributedCooldownStore(); dist != nil {
@@ -123,6 +131,8 @@ func newGatewayRuntime(cfg *config.Bootstrap, registry *stats.Registry, reportDi
 		Bundles:     bundle.NewStore(),
 		Selector:    selector,
 		Adaptive:    adaptive,
+		Supply:      supply,
+		Overload:    overload,
 		Cooldown:    cooldown,
 		Policy:      polEngine,
 		Usage:       usageRep,

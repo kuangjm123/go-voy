@@ -19,10 +19,13 @@ var (
 	currencyPattern   = regexp.MustCompile(`^[A-Z]{3}$`)
 )
 
-// ValidateResource validates any M0 AI Gateway configuration proto message
-// (one of the six xDS root resources or the two Envoy extension payloads).
+// ValidateResource validates any AI Gateway configuration proto message.
 func ValidateResource(msg proto.Message) error {
 	switch m := msg.(type) {
+	case *TeamConfig:
+		return ValidateTeamConfig(m)
+	case *PricingCatalog:
+		return ValidatePricingCatalog(m)
 	case *TeamMemberConfig:
 		return ValidateTeamMemberConfig(m)
 	case *VirtualKeyConfig:
@@ -42,6 +45,104 @@ func ValidateResource(msg proto.Message) error {
 	default:
 		return fmt.Errorf("aigw: unsupported config resource type %T", msg)
 	}
+}
+
+// ValidateTeamConfig enforces the TeamConfig contract in config.proto.
+func ValidateTeamConfig(m *TeamConfig) error {
+	if m == nil {
+		return errors.New("team_config: message is nil")
+	}
+	if !resSegPattern.MatchString(m.GetTeamId()) {
+		return fmt.Errorf("team_config: invalid team_id %q", m.GetTeamId())
+	}
+	wantName := "team/" + m.GetTeamId()
+	if m.GetName() != wantName {
+		return fmt.Errorf("team_config: name %q must match %q", m.GetName(), wantName)
+	}
+	if m.GetStatus() == Status_STATUS_UNSPECIFIED {
+		return errors.New("team_config: status is required")
+	}
+	if err := validatePolicyList("team_config: rate_limit_policies", m.GetRateLimitPolicies(), "ratelimit/"); err != nil {
+		return err
+	}
+	if err := validatePolicyList("team_config: quota_policies", m.GetQuotaPolicies(), "quota/"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidatePricingCatalog enforces the PricingCatalog contract in config.proto.
+func ValidatePricingCatalog(m *PricingCatalog) error {
+	if m == nil {
+		return errors.New("pricing_catalog: message is nil")
+	}
+	if m.GetName() == "" {
+		return errors.New("pricing_catalog: name is required")
+	}
+	if m.GetBaseCurrency() != "" && !currencyPattern.MatchString(m.GetBaseCurrency()) {
+		return fmt.Errorf("pricing_catalog: base_currency %q must be a 3-letter ISO-4217 code", m.GetBaseCurrency())
+	}
+	switch m.GetUnpricedModelPolicy() {
+	case "", "DEFAULT_RATE", "TOKEN_ONLY", "REJECT":
+	default:
+		return fmt.Errorf("pricing_catalog: unsupported unpriced_model_policy %q", m.GetUnpricedModelPolicy())
+	}
+	if m.GetDefaultInputMicrosPer_1M() < 0 || m.GetDefaultOutputMicrosPer_1M() < 0 {
+		return errors.New("pricing_catalog: default micros per 1m must be >= 0")
+	}
+	return nil
+}
+
+// ValidateModelMatch enforces legal ModelMatch combinations:
+//  1. models non-empty && per_model=false (multiple models require bucket_name)
+//  2. models empty && per_model=true
+//  3. both empty
+//
+// Rejects models non-empty && per_model=true.
+func ValidateModelMatch(mm *ModelMatch) error {
+	if mm == nil {
+		return nil
+	}
+	hasModels := len(mm.GetModels()) > 0
+	if hasModels && mm.GetPerModel() {
+		return errors.New("model_match: cannot set both models and per_model=true")
+	}
+	if hasModels {
+		seen := make(map[string]struct{}, len(mm.GetModels()))
+		for i, mod := range mm.GetModels() {
+			s := strings.TrimSpace(mod)
+			if s == "" {
+				return fmt.Errorf("model_match: models[%d] cannot be empty", i)
+			}
+			if _, dup := seen[s]; dup {
+				return fmt.Errorf("model_match: duplicate model %q", s)
+			}
+			seen[s] = struct{}{}
+		}
+		if len(mm.GetModels()) > 1 && strings.TrimSpace(mm.GetBucketName()) == "" {
+			return errors.New("model_match: bucket_name is required when multiple models are specified")
+		}
+		if bn := strings.TrimSpace(mm.GetBucketName()); bn != "" && !resSegPattern.MatchString(bn) {
+			return fmt.Errorf("model_match: invalid bucket_name %q", bn)
+		}
+	} else if !mm.GetPerModel() && strings.TrimSpace(mm.GetBucketName()) != "" {
+		return errors.New("model_match: bucket_name cannot be set when models is empty")
+	}
+	return nil
+}
+
+func validatePolicyList(field string, list []string, prefix string) error {
+	seen := make(map[string]struct{}, len(list))
+	for i, name := range list {
+		if err := validatePrefixedName(name, prefix); err != nil {
+			return fmt.Errorf("%s[%d]: %w", field, i, err)
+		}
+		if _, dup := seen[name]; dup {
+			return fmt.Errorf("%s: duplicate policy %q", field, name)
+		}
+		seen[name] = struct{}{}
+	}
+	return nil
 }
 
 func validatePrefixedName(name, prefix string) error {
@@ -75,6 +176,12 @@ func ValidateTeamMemberConfig(m *TeamMemberConfig) error {
 	}
 	if m.GetStatus() == Status_STATUS_UNSPECIFIED {
 		return errors.New("team_member: status is required")
+	}
+	if err := validatePolicyList("team_member: rate_limit_policies", m.GetRateLimitPolicies(), "ratelimit/"); err != nil {
+		return err
+	}
+	if err := validatePolicyList("team_member: quota_policies", m.GetQuotaPolicies(), "quota/"); err != nil {
+		return err
 	}
 	return nil
 }
@@ -116,15 +223,8 @@ func ValidateVirtualKeyConfig(m *VirtualKeyConfig) error {
 	if len(v.GetDigest()) != 32 {
 		return fmt.Errorf("virtual_key: verifier.digest length = %d, want 32 (HMAC-SHA256)", len(v.GetDigest()))
 	}
-	if rl := m.GetRateLimitPolicy(); rl != "" {
-		if err := validatePrefixedName(rl, "ratelimit/"); err != nil {
-			return fmt.Errorf("virtual_key: rate_limit_policy: %w", err)
-		}
-	}
-	if q := m.GetQuotaPolicy(); q != "" {
-		if err := validatePrefixedName(q, "quota/"); err != nil {
-			return fmt.Errorf("virtual_key: quota_policy: %w", err)
-		}
+	if err := validatePolicyList("virtual_key: rate_limit_policies", m.GetRateLimitPolicies(), "ratelimit/"); err != nil {
+		return err
 	}
 	return nil
 }
@@ -263,9 +363,6 @@ func ValidateRateLimitPolicy(m *RateLimitPolicy) error {
 	if err := validatePrefixedName(m.GetName(), "ratelimit/"); err != nil {
 		return fmt.Errorf("rate_limit_policy: %w", err)
 	}
-	if m.GetScope() == RateLimitPolicy_SCOPE_UNSPECIFIED {
-		return errors.New("rate_limit_policy: scope is required")
-	}
 	if m.GetBackend() == RateLimitPolicy_BACKEND_UNSPECIFIED {
 		return errors.New("rate_limit_policy: backend is required")
 	}
@@ -277,6 +374,14 @@ func ValidateRateLimitPolicy(m *RateLimitPolicy) error {
 	}
 	if m.Qpm != nil && *m.Qpm == 0 {
 		return errors.New("rate_limit_policy: qpm must be > 0 when set")
+	}
+	if m.Burst != nil {
+		if m.Qpm == nil {
+			return errors.New("rate_limit_policy: burst requires qpm to be set")
+		}
+		if *m.Burst == 0 {
+			return errors.New("rate_limit_policy: burst must be > 0 when set")
+		}
 	}
 	if m.Tpm != nil {
 		if *m.Tpm == 0 {
@@ -291,6 +396,9 @@ func ValidateRateLimitPolicy(m *RateLimitPolicy) error {
 	}
 	if m.GetOperationTimeout() != nil && m.GetOperationTimeout().AsDuration() <= 0 {
 		return errors.New("rate_limit_policy: operation_timeout must be > 0 when set")
+	}
+	if err := ValidateModelMatch(m.GetModelMatch()); err != nil {
+		return fmt.Errorf("rate_limit_policy: %w", err)
 	}
 	return nil
 }
@@ -336,6 +444,11 @@ func ValidateQuotaPolicy(m *QuotaPolicy) error {
 	}
 	if m.GetFailureMode() == FailureMode_FAILURE_MODE_UNSPECIFIED {
 		return errors.New("quota_policy: failure_mode is required")
+	}
+	if m.GetAllowBoundedOverdraftOnFailure() {
+		if m.TotalOverdraftBudget == nil || *m.TotalOverdraftBudget == 0 {
+			return errors.New("quota_policy: total_overdraft_budget must be > 0 when allow_bounded_overdraft_on_failure is true")
+		}
 	}
 	return nil
 }
@@ -384,15 +497,8 @@ func ValidateAiRouteConfig(m *AiRouteConfig) error {
 			return fmt.Errorf("ai_route_config: fallback_policy: %w", err)
 		}
 	}
-	if rl := m.GetRateLimitPolicy(); rl != "" {
-		if err := validatePrefixedName(rl, "ratelimit/"); err != nil {
-			return fmt.Errorf("ai_route_config: rate_limit_policy: %w", err)
-		}
-	}
-	if q := m.GetQuotaPolicy(); q != "" {
-		if err := validatePrefixedName(q, "quota/"); err != nil {
-			return fmt.Errorf("ai_route_config: quota_policy: %w", err)
-		}
+	if err := validatePolicyList("ai_route_config: rate_limit_policies", m.GetRateLimitPolicies(), "ratelimit/"); err != nil {
+		return err
 	}
 	seenModels := make(map[string]struct{}, len(m.GetModelRoutes()))
 	for i, mr := range m.GetModelRoutes() {

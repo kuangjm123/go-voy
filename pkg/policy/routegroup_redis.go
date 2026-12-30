@@ -68,7 +68,7 @@ func (k *redisRoutingKV) AcquireLane(ctx context.Context, laneKey string, limit 
 		keyTTLms = 1000
 	}
 	token := fmt.Sprintf("rglane-%s-%d-%d", k.rb.instanceID, now.UnixNano(), k.rb.seq.Add(1))
-	val, err := k.rb.client.Eval(ctx, luaAcquireConcurrency, []string{laneKey},
+	val, err := k.rb.client.Eval(ctx, luaAcquireLane, []string{laneKey},
 		strconv.FormatInt(nowMs, 10),
 		strconv.FormatInt(expMs, 10),
 		strconv.Itoa(limit),

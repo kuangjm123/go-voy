@@ -12,10 +12,6 @@ const (
 	// DefaultMaxCompletionTokens is used when a request omits max_tokens and
 	// max_completion_tokens so TPM/quota reservation remains bounded.
 	DefaultMaxCompletionTokens int64 = 1024
-
-	// DefaultMicrosPerToken is the deterministic M3 integer rate used when a
-	// QuotaPolicy uses UNIT_MICROS before M4 control-plane pricing arrives.
-	DefaultMicrosPerToken int64 = 10
 )
 
 // TokenUsageSource describes how usage token counts were obtained.
@@ -43,10 +39,17 @@ type Usage struct {
 
 // EstimateRequestTokens estimates pre-request total tokens (prompt + completion
 // upper bound) using integer arithmetic without retaining prompt text.
-// Supports OpenAI Chat (messages/max_tokens/max_completion_tokens),
-// Anthropic Messages, and OpenAI Responses (input/max_output_tokens),
-// while stripping base64 media blobs so multimodal requests are not over-counted.
 func EstimateRequestTokens(body []byte, strategy TokenEstimationStrategy, defaultMaxTokens int64) int64 {
+	p, c := EstimateRequestTokenSplit(body, strategy, defaultMaxTokens)
+	if p > math.MaxInt64-c {
+		return math.MaxInt64
+	}
+	return p + c
+}
+
+// EstimateRequestTokenSplit returns separate pre-request prompt and completion
+// token upper bounds so pricing can weight input vs output rates accurately.
+func EstimateRequestTokenSplit(body []byte, strategy TokenEstimationStrategy, defaultMaxTokens int64) (promptTokens, completionTokens int64) {
 	if defaultMaxTokens <= 0 {
 		defaultMaxTokens = DefaultMaxCompletionTokens
 	}
@@ -75,7 +78,7 @@ func EstimateRequestTokens(body []byte, strategy TokenEstimationStrategy, defaul
 	}
 
 	if strategy == EstimationMaxTokensOnly {
-		return maxComp
+		return 0, maxComp
 	}
 	promptBytes := estimatedPromptTextBytes(parsed.Messages) +
 		estimatedPromptTextBytes(parsed.Input) +
@@ -85,10 +88,7 @@ func EstimateRequestTokens(body []byte, strategy TokenEstimationStrategy, defaul
 		promptBytes = estimatedPromptTextBytes(body)
 	}
 	promptEst := (promptBytes + 3) / 4
-	if promptEst > math.MaxInt64-maxComp {
-		return math.MaxInt64
-	}
-	return promptEst + maxComp
+	return promptEst, maxComp
 }
 
 // estimatedPromptTextBytes returns approximate text byte length while capping
@@ -169,21 +169,6 @@ func looksLikeBase64Blob(s string) bool {
 		}
 	}
 	return true
-}
-
-// EstimateQuotaAmount converts token count to the QuotaPolicy's unit using
-// int64 arithmetic (never float64).
-func EstimateQuotaAmount(unit QuotaUnit, tokens int64) int64 {
-	if tokens <= 0 {
-		return 0
-	}
-	if unit == UnitMicros {
-		if tokens > math.MaxInt64/DefaultMicrosPerToken {
-			return math.MaxInt64
-		}
-		return tokens * DefaultMicrosPerToken
-	}
-	return tokens
 }
 
 // ExtractOpenAIUsage parses OpenAI-compatible response usage, falling back to

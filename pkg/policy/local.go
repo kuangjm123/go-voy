@@ -2,16 +2,19 @@ package policy
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go-voy/pkg/aigw"
 )
 
-// localLimiter is a single-process in-memory rate limiter for BACKEND_LOCAL.
-// It must never be advertised as a global/multi-replica limit.
+// localLimiter is a single-process in-memory rate limiter used for
+// BACKEND_LOCAL and for Redis-outage local scaled degradation.
 type localLimiter struct {
 	mu          sync.Mutex
-	qpm         map[string]localBucket
+	gcra        map[string]float64 // key -> TAT in ms
 	tpm         map[string]localBucket
 	tpmRes      map[string]*localRes
 	conc        map[string]map[string]time.Time
@@ -34,7 +37,7 @@ type localRes struct {
 
 func newLocalLimiter() *localLimiter {
 	return &localLimiter{
-		qpm:     make(map[string]localBucket),
+		gcra:    make(map[string]float64),
 		tpm:     make(map[string]localBucket),
 		tpmRes:  make(map[string]*localRes),
 		conc:    make(map[string]map[string]time.Time),
@@ -47,11 +50,6 @@ func (l *localLimiter) maybeCleanupLocked(now time.Time, curBucket int64) {
 		return
 	}
 	l.lastCleanup = now
-	for k, b := range l.qpm {
-		if b.bucket < curBucket-2 {
-			delete(l.qpm, k)
-		}
-	}
 	for k, b := range l.tpm {
 		if b.bucket < curBucket-2 {
 			delete(l.tpm, k)
@@ -75,25 +73,70 @@ func (l *localLimiter) maybeCleanupLocked(now time.Time, curBucket int64) {
 	}
 }
 
-func (l *localLimiter) checkQPM(policyName, scopeKey string, limit uint64) (bool, time.Duration) {
-	now := l.nowFunc()
-	bucket, retryAfter := MinuteBucket(now)
-	key := fmt.Sprintf("%s:%s:%d", policyName, scopeKey, bucket)
+func (l *localLimiter) checkGCRA(key string, qpm, burst uint64, isShadow bool) (allowed, shadowBreached bool, remaining int64, resetAfter, retryAfter time.Duration) {
+	if qpm == 0 || burst == 0 {
+		return false, false, 0, 0, time.Second
+	}
+	nowMs := float64(l.nowFunc().UnixMilli())
+	emission := 60000.0 / float64(qpm)
+	limitSpan := float64(burst) * emission
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.maybeCleanupLocked(now, bucket)
-	cur := l.qpm[key].val
-	if uint64(cur+1) > limit {
-		return false, retryAfter
+	curTat := l.gcra[key]
+	baseTat := curTat
+	if baseTat < nowMs {
+		baseTat = nowMs
 	}
-	l.qpm[key] = localBucket{val: cur + 1, bucket: bucket}
-	return true, 0
+	newTat := baseTat + emission
+	limitAt := nowMs + limitSpan
+	if newTat > limitAt {
+		raMs := int64(math.Ceil(newTat - limitAt))
+		if raMs < 1 {
+			raMs = 1
+		}
+		rstMs := int64(math.Ceil(curTat - nowMs))
+		if rstMs < 0 {
+			rstMs = 0
+		}
+		if isShadow {
+			return true, true, 0, time.Duration(rstMs) * time.Millisecond, time.Duration(raMs) * time.Millisecond
+		}
+		return false, false, 0, time.Duration(rstMs) * time.Millisecond, time.Duration(raMs) * time.Millisecond
+	}
+	l.gcra[key] = newTat
+	rem := int64(math.Floor((limitAt - newTat) / emission))
+	if rem < 0 {
+		rem = 0
+	}
+	rstMs := int64(math.Ceil(newTat - nowMs))
+	if rstMs < 0 {
+		rstMs = 0
+	}
+	return true, false, rem, time.Duration(rstMs) * time.Millisecond, 0
 }
 
-func (l *localLimiter) acquireConcurrency(policyName, scopeKey string, limit uint32, ttl time.Duration) (*ConcurrencyLease, bool) {
+func (l *localLimiter) rollbackGCRA(key string, qpm uint64) {
+	if qpm == 0 {
+		return
+	}
+	nowMs := float64(l.nowFunc().UnixMilli())
+	emission := 60000.0 / float64(qpm)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	curTat := l.gcra[key]
+	if curTat <= nowMs {
+		return
+	}
+	newTat := curTat - emission
+	if newTat < nowMs {
+		newTat = nowMs
+	}
+	l.gcra[key] = newTat
+}
+
+func (l *localLimiter) acquireConcurrencyMulti(key string, layer Layer, ttl time.Duration, policies []*aigw.RateLimitPolicy) (lease *ConcurrencyLease, allowed bool, breachedPol string, shadowBreaches []string) {
 	now := l.nowFunc()
-	key := fmt.Sprintf("%s:%s", policyName, scopeKey)
 	token := fmt.Sprintf("loc-%d-%d", now.UnixNano(), l.seq.Add(1))
 	exp := now.Add(ttl)
 
@@ -109,77 +152,121 @@ func (l *localLimiter) acquireConcurrency(policyName, scopeKey string, limit uin
 			delete(slots, tok)
 		}
 	}
-	if uint32(len(slots)) >= limit {
-		return nil, false
+	cur := uint32(len(slots))
+	for _, pol := range policies {
+		if pol == nil || pol.Concurrency == nil {
+			continue
+		}
+		if cur >= *pol.Concurrency {
+			if pol.IsShadow() {
+				shadowBreaches = append(shadowBreaches, pol.Name)
+			} else if breachedPol == "" {
+				breachedPol = pol.Name
+			}
+		}
+	}
+	if breachedPol != "" {
+		return nil, false, breachedPol, shadowBreaches
 	}
 	slots[token] = exp
 	return &ConcurrencyLease{
-		PolicyName: policyName,
-		ScopeKey:   scopeKey,
+		Key:        key,
+		Layer:      layer,
 		Token:      token,
+		Backend:    aigw.BackendLocal,
+		TTL:        ttl,
+		AcquiredAt: now,
 		ExpiresAt:  exp,
-	}, true
+	}, true, "", shadowBreaches
 }
 
-func (l *localLimiter) releaseConcurrency(lease *ConcurrencyLease) {
-	if lease == nil {
+func (l *localLimiter) renewConcurrency(lease *ConcurrencyLease) {
+	if lease == nil || lease.Key == "" {
 		return
 	}
-	key := fmt.Sprintf("%s:%s", lease.PolicyName, lease.ScopeKey)
+	now := l.nowFunc()
+	newExp := now.Add(lease.TTL)
 	l.mu.Lock()
-	if slots := l.conc[key]; slots != nil {
+	if slots := l.conc[lease.Key]; slots != nil {
+		if _, ok := slots[lease.Token]; ok {
+			slots[lease.Token] = newExp
+			lease.ExpiresAt = newExp
+		}
+	}
+	l.mu.Unlock()
+}
+
+func (l *localLimiter) releaseConcurrencyKey(lease *ConcurrencyLease) {
+	if lease == nil || lease.Key == "" {
+		return
+	}
+	l.mu.Lock()
+	if slots := l.conc[lease.Key]; slots != nil {
 		delete(slots, lease.Token)
 	}
 	l.mu.Unlock()
 }
 
-func (l *localLimiter) reserveTPM(policyName, scopeKey, reservationID string, limit uint64, estimated int64) (*TPMReservation, bool, time.Duration) {
+func (l *localLimiter) reserveTPMMulti(counterKey, receiptKey string, layer Layer, reservationID string, estimated int64, policies []*aigw.RateLimitPolicy) (res *TPMReservation, allowed bool, breachedPol string, shadowBreaches []string, retryAfter time.Duration) {
 	now := l.nowFunc()
-	bucket, retryAfter := MinuteBucket(now)
-	cKey := fmt.Sprintf("%s:%s:%d", policyName, scopeKey, bucket)
+	bucket, ra := MinuteBucket(now)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.maybeCleanupLocked(now, bucket)
-	if _, exists := l.tpmRes[reservationID]; exists {
+	if _, exists := l.tpmRes[receiptKey]; exists {
 		return &TPMReservation{
 			ReservationID: reservationID,
-			PolicyName:    policyName,
-			ScopeKey:      scopeKey,
-			WindowKey:     cKey,
+			CounterKey:    counterKey,
+			ReceiptKey:    receiptKey,
+			Layer:         layer,
 			Estimated:     estimated,
-		}, true, 0
+			Backend:       aigw.BackendLocal,
+		}, true, "", nil, 0
 	}
 	if estimated < 0 {
-		return nil, false, retryAfter
+		return nil, false, "invalid_estimate", nil, ra
 	}
-	cur := l.tpm[cKey].val
-	if uint64(cur)+uint64(estimated) > limit {
-		return nil, false, retryAfter
+	cur := l.tpm[counterKey].val
+	for _, pol := range policies {
+		if pol == nil || pol.TPM == nil {
+			continue
+		}
+		if uint64(cur)+uint64(estimated) > *pol.TPM {
+			if pol.IsShadow() {
+				shadowBreaches = append(shadowBreaches, pol.Name)
+			} else if breachedPol == "" {
+				breachedPol = pol.Name
+			}
+		}
 	}
-	l.tpm[cKey] = localBucket{val: cur + estimated, bucket: bucket}
-	l.tpmRes[reservationID] = &localRes{
-		counterKey: cKey,
+	if breachedPol != "" {
+		return nil, false, breachedPol, shadowBreaches, ra
+	}
+	l.tpm[counterKey] = localBucket{val: cur + estimated, bucket: bucket}
+	l.tpmRes[receiptKey] = &localRes{
+		counterKey: counterKey,
 		estimated:  estimated,
 		state:      QuotaReserved,
 		createdAt:  now,
 	}
 	return &TPMReservation{
 		ReservationID: reservationID,
-		PolicyName:    policyName,
-		ScopeKey:      scopeKey,
-		WindowKey:     cKey,
+		CounterKey:    counterKey,
+		ReceiptKey:    receiptKey,
+		Layer:         layer,
 		Estimated:     estimated,
-	}, true, 0
+		Backend:       aigw.BackendLocal,
+	}, true, "", shadowBreaches, 0
 }
 
-func (l *localLimiter) settleTPM(res *TPMReservation, actual int64) {
-	if res == nil {
+func (l *localLimiter) settleTPMKey(res *TPMReservation, actual int64) {
+	if res == nil || res.ReceiptKey == "" {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	r := l.tpmRes[res.ReservationID]
+	r := l.tpmRes[res.ReceiptKey]
 	if r == nil || r.state != QuotaReserved {
 		return
 	}
@@ -193,13 +280,13 @@ func (l *localLimiter) settleTPM(res *TPMReservation, actual int64) {
 	r.state = QuotaSettled
 }
 
-func (l *localLimiter) releaseTPM(res *TPMReservation) {
-	if res == nil {
+func (l *localLimiter) releaseTPMKey(res *TPMReservation) {
+	if res == nil || res.ReceiptKey == "" {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	r := l.tpmRes[res.ReservationID]
+	r := l.tpmRes[res.ReceiptKey]
 	if r == nil || r.state != QuotaReserved {
 		return
 	}

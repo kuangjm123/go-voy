@@ -504,6 +504,8 @@ func buildHCMDeps(cfg config.FilterConfig, cm *upstream.Manager, registry *stats
 				Guardrails:      rt.Guardrails,
 				Cache:           rt.Cache,
 				Adaptive:        rt.Adaptive,
+				Supply:          rt.Supply,
+				Overload:        rt.Overload,
 				RouteEngine:     rt.RouteEngine,
 				RequireAuth:     requireAuth,
 			}))

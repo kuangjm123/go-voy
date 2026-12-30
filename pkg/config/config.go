@@ -167,7 +167,8 @@ func (s *KafkaSASLConfig) SASLPasswordEnv() string {
 
 // PolicyStoreConfig configures the rate-limit and quota policy backend.
 type PolicyStoreConfig struct {
-	Redis *RedisConfig `yaml:"redis"`
+	Redis       *RedisConfig `yaml:"redis"`
+	ActiveNodes int          `yaml:"active_nodes"`
 }
 
 // RedisConfig configures the local Redis connection for policy enforcement.
@@ -529,13 +530,12 @@ type ModelRoute struct {
 
 // AIRouteConfig holds AI Gateway routing metadata attached to an RDS route.
 type AIRouteConfig struct {
-	ProviderPool    string       `yaml:"provider_pool"`
-	FallbackPolicy  string       `yaml:"fallback_policy"`
-	RateLimitPolicy string       `yaml:"rate_limit_policy"`
-	QuotaPolicy     string       `yaml:"quota_policy"`
-	ModelRoutes     []ModelRoute `yaml:"model_routes"`
-	UpstreamModel   string       `yaml:"upstream_model"`
-	AllowStreaming  bool         `yaml:"allow_streaming"`
+	ProviderPool      string       `yaml:"provider_pool"`
+	FallbackPolicy    string       `yaml:"fallback_policy"`
+	RateLimitPolicies []string     `yaml:"rate_limit_policies"`
+	ModelRoutes       []ModelRoute `yaml:"model_routes"`
+	UpstreamModel     string       `yaml:"upstream_model"`
+	AllowStreaming    bool         `yaml:"allow_streaming"`
 }
 
 // RouteAction describes how a matched request is forwarded.
