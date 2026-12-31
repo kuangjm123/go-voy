@@ -175,12 +175,14 @@ type PolicyStoreConfig struct {
 // Credentials are referenced by environment variable name and never stored in
 // Bootstrap.
 type RedisConfig struct {
-	Address          string   `yaml:"address"`
-	DB               int      `yaml:"db"`
-	UsernameEnv      string   `yaml:"username_env"`
-	PasswordEnv      string   `yaml:"password_env"`
-	TLSCAFile        string   `yaml:"tls_ca_file"`
-	OperationTimeout Duration `yaml:"operation_timeout"`
+	Address            string   `yaml:"address"`
+	DB                 int      `yaml:"db"`
+	UsernameEnv        string   `yaml:"username_env"`
+	PasswordEnv        string   `yaml:"password_env"`
+	TLSCAFile          string   `yaml:"tls_ca_file"`
+	OperationTimeout   Duration `yaml:"operation_timeout"`
+	ReceiptTTL         Duration `yaml:"receipt_ttl,omitempty"`
+	TerminalReceiptTTL Duration `yaml:"terminal_receipt_ttl,omitempty"`
 }
 
 // Redacted returns a shallow copy safe for admin /config_dump output with

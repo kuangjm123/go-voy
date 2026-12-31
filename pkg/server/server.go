@@ -182,6 +182,9 @@ func New(cfg *config.Bootstrap, opts ...Option) (*Server, error) {
 				s.dynamicListeners = nextNames
 				return nil
 			},
+			OnRoutes: func(rcName string, provider *router.Provider) {
+				warnIfRouteTimeoutExceedsReceiptTTL(rcName, provider, s.runtime.ReceiptTTL(), log.Printf)
+			},
 			Registry:    s.registry,
 			DialOptions: o.adsDialOptions,
 		})
@@ -478,6 +481,9 @@ func buildHCMDeps(cfg config.FilterConfig, cm *upstream.Manager, registry *stats
 		if err != nil {
 			return hcm.Config{}, nil, nil, err
 		}
+		if rt != nil {
+			warnIfRouteTimeoutExceedsReceiptTTL(hcmCfg.RouteConfig.Name, staticProvider, rt.ReceiptTTL(), log.Printf)
+		}
 	}
 
 	factories := make([]voyhttp.FilterFactory, 0, len(hcmCfg.HTTPFilters))
@@ -555,4 +561,22 @@ func validateRouteClusters(cfg *config.RouteConfig, cm *upstream.Manager) error 
 		}
 	}
 	return nil
+}
+
+// warnIfRouteTimeoutExceedsReceiptTTL emits a startup/RDS warning if any route
+// timeout exceeds half of the Redis RESERVED receipt TTL, since long in-flight
+// requests could lose their receipt before finalize() settles or releases them.
+func warnIfRouteTimeoutExceedsReceiptTTL(rcName string, provider *router.Provider, receiptTTL time.Duration, warnf func(format string, args ...any)) bool {
+	if provider == nil || receiptTTL <= 0 {
+		return false
+	}
+	routeName, maxTimeout := provider.MaxRouteTimeout()
+	if maxTimeout <= 0 || receiptTTL > maxTimeout*2 {
+		return false
+	}
+	if warnf != nil {
+		warnf("go-voy WARNING: route_config=%q route=%q timeout=%s exceeds half of redis receipt_ttl=%s; long requests may expire RESERVED receipts before finalize()",
+			rcName, routeName, maxTimeout, receiptTTL)
+	}
+	return true
 }

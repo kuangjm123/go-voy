@@ -103,6 +103,71 @@ func (s *Server) ZScore(key, member string) (int64, bool) {
 	return 0, false
 }
 
+// Exists reports whether key currently exists in kv, hashes, or zsets (and is not expired).
+func (s *Server) Exists(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.existsLocked(key)
+}
+
+// TTL returns the remaining TTL for key, or -2*time.Second if absent, or -1*time.Second if persistent.
+func (s *Server) TTL(key string) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.existsLocked(key) {
+		return -2 * time.Second
+	}
+	expAt, ok := s.exp[key]
+	if !ok {
+		return -1 * time.Second
+	}
+	rem := time.Until(expAt)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// DeleteKey removes key from kv, hashes, zsets, and expiration tracking (simulating key expiration).
+func (s *Server) DeleteKey(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.kv, key)
+	delete(s.hashes, key)
+	delete(s.zsets, key)
+	delete(s.exp, key)
+}
+
+func (s *Server) existsLocked(key string) bool {
+	if expAt, ok := s.exp[key]; ok && !time.Now().Before(expAt) {
+		delete(s.kv, key)
+		delete(s.hashes, key)
+		delete(s.zsets, key)
+		delete(s.exp, key)
+		return false
+	}
+	if _, ok := s.kv[key]; ok {
+		return true
+	}
+	if _, ok := s.hashes[key]; ok {
+		return true
+	}
+	if _, ok := s.zsets[key]; ok {
+		return true
+	}
+	return false
+}
+
+func (s *Server) kvExistsLocked(key string) bool {
+	if expAt, ok := s.exp[key]; ok && !time.Now().Before(expAt) {
+		delete(s.kv, key)
+		delete(s.exp, key)
+		return false
+	}
+	_, ok := s.kv[key]
+	return ok
+}
+
 // Close stops the server and closes all active client connections.
 func (s *Server) Close() {
 	s.mu.Lock()
@@ -471,9 +536,17 @@ func (s *Server) handleEval(args []string) string {
 		}
 		next := cur + est
 		s.kv[keys[0]] = strconv.FormatInt(next, 10)
+		if _, hasExp := s.exp[keys[0]]; !hasExp {
+			if cTTL, _ := strconv.ParseInt(argv[1], 10, 64); cTTL > 0 {
+				s.exp[keys[0]] = time.Now().Add(time.Duration(cTTL) * time.Second)
+			}
+		}
 		s.hashes[keys[1]] = map[string]string{
 			"state":     "RESERVED",
 			"estimated": strconv.FormatInt(est, 10),
+		}
+		if rTTL, _ := strconv.ParseInt(argv[2], 10, 64); rTTL > 0 {
+			s.exp[keys[1]] = time.Now().Add(time.Duration(rTTL) * time.Second)
 		}
 		return fmt.Sprintf("*4\r\n:1\r\n:%d\r\n:0\r\n:%d\r\n", next, shadowMask)
 
@@ -542,9 +615,17 @@ func (s *Server) handleEval(args []string) string {
 		}
 		mainCur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
 		s.kv[keys[0]] = strconv.FormatInt(mainCur+reserveAmt, 10)
+		if pTTL, _ := strconv.ParseInt(argv[1], 10, 64); pTTL > 0 {
+			if _, hasExp := s.exp[keys[0]]; !hasExp {
+				s.exp[keys[0]] = time.Now().Add(time.Duration(pTTL) * time.Second)
+			}
+		}
 		s.hashes[keys[1]] = map[string]string{
 			"state":     "RESERVED",
 			"estimated": strconv.FormatInt(reserveAmt, 10),
+		}
+		if rTTL, _ := strconv.ParseInt(argv[2], 10, 64); rTTL > 0 {
+			s.exp[keys[1]] = time.Now().Add(time.Duration(rTTL) * time.Second)
 		}
 		return fmt.Sprintf("*6\r\n:1\r\n:%d\r\n:%d\r\n:0\r\n:%d\r\n:%d\r\n", reserveAmt, softBreached, shadowMask, nextTotal)
 
@@ -581,43 +662,81 @@ func (s *Server) handleEval(args []string) string {
 		return ":0\r\n"
 
 	case strings.Contains(script, "'SETTLED'"):
+		if !s.existsLocked(keys[1]) {
+			return ":-1\r\n"
+		}
 		h := s.hashes[keys[1]]
-		if h == nil || h["state"] != "RESERVED" {
+		if h == nil || h["state"] == "" {
+			return ":-1\r\n"
+		}
+		if h["state"] != "RESERVED" {
 			return ":0\r\n"
 		}
 		est, _ := strconv.ParseInt(h["estimated"], 10, 64)
 		actual, _ := strconv.ParseInt(argv[0], 10, 64)
-		cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
-		next := cur + (actual - est)
-		if next < 0 {
-			next = 0
+		delta := actual - est
+		if delta != 0 && s.kvExistsLocked(keys[0]) {
+			cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
+			next := cur + delta
+			if next < 0 {
+				next = 0
+			}
+			s.kv[keys[0]] = strconv.FormatInt(next, 10)
 		}
-		s.kv[keys[0]] = strconv.FormatInt(next, 10)
 		h["state"] = "SETTLED"
 		h["actual"] = strconv.FormatInt(actual, 10)
+		if len(argv) >= 2 {
+			if termTTL, _ := strconv.ParseInt(argv[1], 10, 64); termTTL > 0 {
+				s.exp[keys[1]] = time.Now().Add(time.Duration(termTTL) * time.Second)
+			}
+		}
 		return ":1\r\n"
 
 	case strings.Contains(script, "'RELEASED'"):
+		if !s.existsLocked(keys[1]) {
+			return ":-1\r\n"
+		}
 		h := s.hashes[keys[1]]
-		if h == nil || h["state"] != "RESERVED" {
+		if h == nil || h["state"] == "" {
+			return ":-1\r\n"
+		}
+		if h["state"] != "RESERVED" {
 			return ":0\r\n"
 		}
 		est, _ := strconv.ParseInt(h["estimated"], 10, 64)
-		cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
-		next := cur - est
-		if next < 0 {
-			next = 0
+		if est > 0 && s.kvExistsLocked(keys[0]) {
+			cur, _ := strconv.ParseInt(s.kv[keys[0]], 10, 64)
+			next := cur - est
+			if next < 0 {
+				next = 0
+			}
+			s.kv[keys[0]] = strconv.FormatInt(next, 10)
 		}
-		s.kv[keys[0]] = strconv.FormatInt(next, 10)
 		h["state"] = "RELEASED"
+		if len(argv) >= 1 {
+			if termTTL, _ := strconv.ParseInt(argv[0], 10, 64); termTTL > 0 {
+				s.exp[keys[1]] = time.Now().Add(time.Duration(termTTL) * time.Second)
+			}
+		}
 		return ":1\r\n"
 
 	case strings.Contains(script, "'UNKNOWN'"):
+		if !s.existsLocked(keys[1]) {
+			return ":-1\r\n"
+		}
 		h := s.hashes[keys[1]]
-		if h == nil || h["state"] != "RESERVED" {
+		if h == nil || h["state"] == "" {
+			return ":-1\r\n"
+		}
+		if h["state"] != "RESERVED" {
 			return ":0\r\n"
 		}
 		h["state"] = "UNKNOWN"
+		if len(argv) >= 1 {
+			if termTTL, _ := strconv.ParseInt(argv[0], 10, 64); termTTL > 0 {
+				s.exp[keys[1]] = time.Now().Add(time.Duration(termTTL) * time.Second)
+			}
+		}
 		return ":1\r\n"
 
 	default:

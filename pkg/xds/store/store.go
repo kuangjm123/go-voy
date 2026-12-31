@@ -32,6 +32,7 @@ type Options struct {
 	Bundles     *bundle.Store
 	Security    *aigw.SecurityPolicy
 	OnListeners func([]config.Listener) error
+	OnRoutes    func(rcName string, provider *router.Provider)
 }
 
 // Status is the admin-facing view of Store state.
@@ -53,6 +54,7 @@ type Store struct {
 	bundles     *bundle.Store
 	security    *aigw.SecurityPolicy
 	onListeners func([]config.Listener) error
+	onRoutes    func(rcName string, provider *router.Provider)
 
 	// applyMu serializes control-plane ApplyDelta frames only. Neither the
 	// data-plane hot path nor Admin Status() ever acquires applyMu.
@@ -108,6 +110,7 @@ func New(opts Options) *Store {
 		bundles:         bs,
 		security:        opts.Security,
 		onListeners:     opts.OnListeners,
+		onRoutes:        opts.OnRoutes,
 		clusterConfigs:  make(map[string]config.Cluster),
 		endpoints:       make(map[string]config.LoadAssignment),
 		routes:          make(map[string]*storedRoute),
@@ -554,6 +557,9 @@ func (s *Store) ApplyDelta(systemVersion string, updates []ads.DeltaResource, re
 			routeUpserts = make(map[string]*router.Provider, len(dirtyRCs))
 		}
 		routeUpserts[rcName] = provider
+		if s.onRoutes != nil {
+			s.onRoutes(rcName, provider)
+		}
 	}
 
 	// --- Commit prepared clusters into Manager (old clusters retired post-publish) ---

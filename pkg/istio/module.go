@@ -19,6 +19,7 @@ import (
 	"go-voy/pkg/aigw"
 	"go-voy/pkg/bundle"
 	"go-voy/pkg/config"
+	"go-voy/pkg/router"
 	"go-voy/pkg/secret"
 	"go-voy/pkg/stats"
 	"go-voy/pkg/upstream"
@@ -35,6 +36,7 @@ type Options struct {
 	Bundles           *bundle.Store
 	Security    *aigw.SecurityPolicy
 	OnListeners func([]config.Listener) error
+	OnRoutes    func(rcName string, provider *router.Provider)
 	Registry    *stats.Registry
 	DialOptions []grpc.DialOption
 }
@@ -79,6 +81,7 @@ func New(opts Options) (*Module, error) {
 		Bundles:     opts.Bundles,
 		Security:    opts.Security,
 		OnListeners: opts.OnListeners,
+		OnRoutes:    opts.OnRoutes,
 	})
 
 	client, err := ads.New(ads.Config{

@@ -308,3 +308,76 @@ static_resources:
 		t.Fatalf("billing.grpc_address = %q", cfg.AIGateway.Reporting.Billing.GRPCAddress)
 	}
 }
+
+func TestValidateRedisReceiptTTLBounds(t *testing.T) {
+	base := func(extra string) []byte {
+		return []byte(`
+node:
+  id: test-node
+admin:
+  address: 127.0.0.1:9901
+ai_gateway:
+  policy_store:
+    redis:
+      address: 127.0.0.1:6379
+` + extra + `
+static_resources:
+  clusters:
+    - name: backend
+      type: STATIC
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: 8080
+  listeners:
+    - name: ingress
+      address: 127.0.0.1:10080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                stat_prefix: ingress
+                route_config:
+                  name: main
+                  virtual_hosts:
+                    - name: all
+                      domains: ["*"]
+                      routes:
+                        - name: default
+                          match: { prefix: "/" }
+                          route: { cluster: backend }
+                http_filters:
+                  - name: envoy.filters.http.router
+`)
+	}
+
+	if cfg, err := Parse(base("      receipt_ttl: 1h\n      terminal_receipt_ttl: 60s\n")); err != nil {
+		t.Fatalf("valid receipt TTLs failed: %v", err)
+	} else if cfg.AIGateway.PolicyStore.Redis.ReceiptTTL.Std() != time.Hour || cfg.AIGateway.PolicyStore.Redis.TerminalReceiptTTL.Std() != time.Minute {
+		t.Fatalf("parsed TTLs = %v / %v", cfg.AIGateway.PolicyStore.Redis.ReceiptTTL.Std(), cfg.AIGateway.PolicyStore.Redis.TerminalReceiptTTL.Std())
+	}
+
+	badCases := []struct {
+		name  string
+		extra string
+	}{
+		{"negative_receipt_ttl", "      receipt_ttl: -1m\n"},
+		{"receipt_ttl_below_60s", "      receipt_ttl: 30s\n"},
+		{"receipt_ttl_subsecond", "      receipt_ttl: 500ms\n"},
+		{"negative_terminal_ttl", "      terminal_receipt_ttl: -5s\n"},
+		{"terminal_ttl_below_10s", "      terminal_receipt_ttl: 5s\n"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse(base(tc.extra)); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

@@ -6,17 +6,27 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"go-voy/pkg/aigw"
+	"go-voy/pkg/stats"
+)
+
+const (
+	defaultReceiptTTLSec         int64 = 3600 // 1h for in-flight RESERVED receipts
+	defaultTerminalReceiptTTLSec int64 = 300  // 5m after terminal SETTLED/RELEASED/UNKNOWN
 )
 
 type redisBackend struct {
-	client     *respClient
-	instanceID string
-	seq        atomic.Uint64
-	now        func() time.Time
+	client                *respClient
+	instanceID            string
+	seq                   atomic.Uint64
+	now                   func() time.Time
+	receiptTTLSec         int64
+	terminalReceiptTTLSec int64
+	receiptMissingScope   *stats.Scope
 }
 
 func newRedisBackend(cfg respConfig) (*redisBackend, error) {
@@ -27,10 +37,28 @@ func newRedisBackend(cfg respConfig) (*redisBackend, error) {
 	var rb [8]byte
 	_, _ = rand.Read(rb[:])
 	return &redisBackend{
-		client:     cli,
-		instanceID: hex.EncodeToString(rb[:]),
-		now:        time.Now,
+		client:                cli,
+		instanceID:            hex.EncodeToString(rb[:]),
+		now:                   time.Now,
+		receiptTTLSec:         defaultReceiptTTLSec,
+		terminalReceiptTTLSec: defaultTerminalReceiptTTLSec,
 	}, nil
+}
+
+func (r *redisBackend) resTTL() string {
+	sec := r.receiptTTLSec
+	if sec <= 0 {
+		sec = defaultReceiptTTLSec
+	}
+	return strconv.FormatInt(sec, 10)
+}
+
+func (r *redisBackend) termResTTL() string {
+	sec := r.terminalReceiptTTLSec
+	if sec <= 0 {
+		sec = defaultTerminalReceiptTTLSec
+	}
+	return strconv.FormatInt(sec, 10)
 }
 
 func (r *redisBackend) Close() error {
@@ -182,7 +210,7 @@ func (r *redisBackend) buildStage2Cmd(meta *stage2CmdMeta) (evalCmd, error) {
 		args = append(args,
 			strconv.FormatInt(req.Estimated, 10),
 			"180",
-			"3600",
+			r.resTTL(),
 			strconv.Itoa(len(meta.policiesRL)),
 		)
 		for _, p := range meta.policiesRL {
@@ -219,7 +247,7 @@ func (r *redisBackend) buildStage2Cmd(meta *stage2CmdMeta) (evalCmd, error) {
 		args = append(args,
 			strconv.FormatInt(req.Estimated, 10),
 			strconv.FormatInt(ttlSec, 10),
-			"604800",
+			r.resTTL(),
 			strconv.Itoa(len(meta.policiesQ)),
 		)
 		for _, p := range meta.policiesQ {
@@ -243,6 +271,11 @@ func (r *redisBackend) buildStage2Cmd(meta *stage2CmdMeta) (evalCmd, error) {
 	return evalCmd{}, fmt.Errorf("unknown stage2 kind %q", meta.kind)
 }
 
+type finalizeCmdMeta struct {
+	kind  string // "" | "tpm" | "quota"
+	state string // "settled" | "released" | "unknown"
+}
+
 func (r *redisBackend) finalizeBatchPipeline(
 	ctx context.Context,
 	leases []*ConcurrencyLease,
@@ -253,6 +286,8 @@ func (r *redisBackend) finalizeBatchPipeline(
 	actualMicros int64,
 ) error {
 	cmds := make([]evalCmd, 0, len(leases)+len(tpmRes)+len(quotaRes))
+	metas := make([]finalizeCmdMeta, 0, len(leases)+len(tpmRes)+len(quotaRes))
+	stateLabel := strings.ToLower(string(state))
 	for _, l := range leases {
 		if l == nil || l.Backend == aigw.BackendLocal || l.Key == "" {
 			continue
@@ -262,7 +297,9 @@ func (r *redisBackend) finalizeBatchPipeline(
 			keys:   []string{l.Key},
 			args:   []string{l.Token},
 		})
+		metas = append(metas, finalizeCmdMeta{})
 	}
+	termTTL := r.termResTTL()
 	for _, tr := range tpmRes {
 		if tr == nil || tr.Backend == aigw.BackendLocal || tr.CounterKey == "" {
 			continue
@@ -272,13 +309,16 @@ func (r *redisBackend) finalizeBatchPipeline(
 			cmds = append(cmds, evalCmd{
 				script: luaSettleTPM,
 				keys:   []string{tr.CounterKey, tr.ReceiptKey},
-				args:   []string{strconv.FormatInt(actualTokens, 10)},
+				args:   []string{strconv.FormatInt(actualTokens, 10), termTTL},
 			})
+			metas = append(metas, finalizeCmdMeta{kind: "tpm", state: stateLabel})
 		case QuotaReleased:
 			cmds = append(cmds, evalCmd{
 				script: luaReleaseTPM,
 				keys:   []string{tr.CounterKey, tr.ReceiptKey},
+				args:   []string{termTTL},
 			})
+			metas = append(metas, finalizeCmdMeta{kind: "tpm", state: stateLabel})
 		}
 	}
 	for _, qr := range quotaRes {
@@ -294,18 +334,23 @@ func (r *redisBackend) finalizeBatchPipeline(
 			cmds = append(cmds, evalCmd{
 				script: luaSettleQuota,
 				keys:   []string{qr.LedgerKey, qr.ReceiptKey},
-				args:   []string{strconv.FormatInt(amt, 10)},
+				args:   []string{strconv.FormatInt(amt, 10), termTTL},
 			})
+			metas = append(metas, finalizeCmdMeta{kind: "quota", state: stateLabel})
 		case QuotaReleased:
 			cmds = append(cmds, evalCmd{
 				script: luaReleaseQuota,
 				keys:   []string{qr.LedgerKey, qr.ReceiptKey},
+				args:   []string{termTTL},
 			})
+			metas = append(metas, finalizeCmdMeta{kind: "quota", state: stateLabel})
 		case QuotaUnknown:
 			cmds = append(cmds, evalCmd{
 				script: luaMarkQuotaUnknown,
 				keys:   []string{qr.LedgerKey, qr.ReceiptKey},
+				args:   []string{termTTL},
 			})
+			metas = append(metas, finalizeCmdMeta{kind: "quota", state: stateLabel})
 		}
 	}
 	if len(cmds) == 0 {
@@ -315,12 +360,19 @@ func (r *redisBackend) finalizeBatchPipeline(
 	if err != nil {
 		return err
 	}
-	for _, rep := range replies {
+	var firstErr error
+	for i, rep := range replies {
 		if rep.err != nil {
-			return rep.err
+			if firstErr == nil {
+				firstErr = rep.err
+			}
+			continue
+		}
+		if i < len(metas) && metas[i].kind != "" && asInt64(rep.val) == -1 && r.receiptMissingScope != nil {
+			r.receiptMissingScope.Counter(metas[i].kind + "." + metas[i].state).Inc()
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func asInt64(v any) int64 {

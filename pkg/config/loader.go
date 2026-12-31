@@ -306,6 +306,18 @@ func validateAIGateway(b *Bootstrap) error {
 		if r.OperationTimeout < 0 {
 			return fmt.Errorf("ai_gateway.policy_store.redis: operation_timeout must be >= 0")
 		}
+		if r.ReceiptTTL < 0 {
+			return fmt.Errorf("ai_gateway.policy_store.redis: receipt_ttl must be >= 0")
+		}
+		if r.ReceiptTTL > 0 && r.ReceiptTTL.Std() < 60*time.Second {
+			return fmt.Errorf("ai_gateway.policy_store.redis: receipt_ttl (%s) must be >= 60s", r.ReceiptTTL.Std())
+		}
+		if r.TerminalReceiptTTL < 0 {
+			return fmt.Errorf("ai_gateway.policy_store.redis: terminal_receipt_ttl must be >= 0")
+		}
+		if r.TerminalReceiptTTL > 0 && r.TerminalReceiptTTL.Std() < 10*time.Second {
+			return fmt.Errorf("ai_gateway.policy_store.redis: terminal_receipt_ttl (%s) must be >= 10s", r.TerminalReceiptTTL.Std())
+		}
 	}
 	if b.AIGateway.Reporting != nil {
 		if err := validateReportChannel("usage", b.AIGateway.Reporting.Usage, false); err != nil {

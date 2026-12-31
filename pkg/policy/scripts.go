@@ -22,85 +22,134 @@ return redis.call('ZREM', KEYS[1], ARGV[1])
 `
 
 	// KEYS[1] = tpm counter key, KEYS[2] = reservation hash key
-	// ARGV[1] = actual
+	// ARGV[1] = actual, ARGV[2] = terminalTTLsec
+	// Returns 1 = settled, 0 = already terminal (idempotent), -1 = receipt missing/expired
 	luaSettleTPM = `
+-- AIGW_TPM_SETTLE
 local state = redis.call('HGET', KEYS[2], 'state')
+if not state then
+  return -1
+end
 if state ~= 'RESERVED' then
   return 0
 end
 local est = tonumber(redis.call('HGET', KEYS[2], 'estimated') or '0')
 local actual = tonumber(ARGV[1])
 local delta = actual - est
-if delta ~= 0 then
+if delta ~= 0 and redis.call('EXISTS', KEYS[1]) == 1 then
   local next = redis.call('INCRBY', KEYS[1], delta)
   if next < 0 then
-    redis.call('SET', KEYS[1], '0')
+    redis.call('INCRBY', KEYS[1], -next)
   end
 end
 redis.call('HSET', KEYS[2], 'state', 'SETTLED', 'actual', actual)
+local termTTL = tonumber(ARGV[2])
+if termTTL and termTTL > 0 then
+  redis.call('EXPIRE', KEYS[2], termTTL)
+end
 return 1
 `
 
 	// KEYS[1] = tpm counter key, KEYS[2] = reservation hash key
+	// ARGV[1] = terminalTTLsec
+	// Returns 1 = released, 0 = already terminal (idempotent), -1 = receipt missing/expired
 	luaReleaseTPM = `
+-- AIGW_TPM_RELEASE
 local state = redis.call('HGET', KEYS[2], 'state')
+if not state then
+  return -1
+end
 if state ~= 'RESERVED' then
   return 0
 end
 local est = tonumber(redis.call('HGET', KEYS[2], 'estimated') or '0')
-if est > 0 then
+if est > 0 and redis.call('EXISTS', KEYS[1]) == 1 then
   local next = redis.call('DECRBY', KEYS[1], est)
   if next < 0 then
-    redis.call('SET', KEYS[1], '0')
+    redis.call('INCRBY', KEYS[1], -next)
   end
 end
 redis.call('HSET', KEYS[2], 'state', 'RELEASED')
+local termTTL = tonumber(ARGV[1])
+if termTTL and termTTL > 0 then
+  redis.call('EXPIRE', KEYS[2], termTTL)
+end
 return 1
 `
 
-	// KEYS[1] = quota counter key, KEYS[2] = reservation hash key, ARGV[1] = actual
+	// KEYS[1] = quota counter key, KEYS[2] = reservation hash key
+	// ARGV[1] = actual, ARGV[2] = terminalTTLsec
+	// Returns 1 = settled, 0 = already terminal (idempotent), -1 = receipt missing/expired
 	luaSettleQuota = `
+-- AIGW_QUOTA_SETTLE
 local state = redis.call('HGET', KEYS[2], 'state')
+if not state then
+  return -1
+end
 if state ~= 'RESERVED' then
   return 0
 end
 local est = tonumber(redis.call('HGET', KEYS[2], 'estimated') or '0')
 local actual = tonumber(ARGV[1])
 local delta = actual - est
-if delta ~= 0 then
+if delta ~= 0 and redis.call('EXISTS', KEYS[1]) == 1 then
   local next = redis.call('INCRBY', KEYS[1], delta)
   if next < 0 then
-    redis.call('SET', KEYS[1], '0')
+    redis.call('INCRBY', KEYS[1], -next)
   end
 end
 redis.call('HSET', KEYS[2], 'state', 'SETTLED', 'actual', actual)
+local termTTL = tonumber(ARGV[2])
+if termTTL and termTTL > 0 then
+  redis.call('EXPIRE', KEYS[2], termTTL)
+end
 return 1
 `
 
 	// KEYS[1] = quota counter key, KEYS[2] = reservation hash key
+	// ARGV[1] = terminalTTLsec
+	// Returns 1 = released, 0 = already terminal (idempotent), -1 = receipt missing/expired
 	luaReleaseQuota = `
+-- AIGW_QUOTA_RELEASE
 local state = redis.call('HGET', KEYS[2], 'state')
+if not state then
+  return -1
+end
 if state ~= 'RESERVED' then
   return 0
 end
 local est = tonumber(redis.call('HGET', KEYS[2], 'estimated') or '0')
-if est > 0 then
+if est > 0 and redis.call('EXISTS', KEYS[1]) == 1 then
   local next = redis.call('DECRBY', KEYS[1], est)
   if next < 0 then
-    redis.call('SET', KEYS[1], '0')
+    redis.call('INCRBY', KEYS[1], -next)
   end
 end
 redis.call('HSET', KEYS[2], 'state', 'RELEASED')
+local termTTL = tonumber(ARGV[1])
+if termTTL and termTTL > 0 then
+  redis.call('EXPIRE', KEYS[2], termTTL)
+end
 return 1
 `
 
 	// KEYS[2] = reservation hash key (KEYS[1] unused; never refunds estimated)
+	// ARGV[1] = terminalTTLsec
+	// Returns 1 = marked unknown, 0 = already terminal (idempotent), -1 = receipt missing/expired
 	luaMarkQuotaUnknown = `
+-- AIGW_QUOTA_UNKNOWN
 local state = redis.call('HGET', KEYS[2], 'state')
+if not state then
+  return -1
+end
 if state ~= 'RESERVED' then
   return 0
 end
 redis.call('HSET', KEYS[2], 'state', 'UNKNOWN')
+local termTTL = tonumber(ARGV[1])
+if termTTL and termTTL > 0 then
+  redis.call('EXPIRE', KEYS[2], termTTL)
+end
 return 1
 `
 

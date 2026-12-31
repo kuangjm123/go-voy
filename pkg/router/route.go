@@ -5,6 +5,7 @@ import (
 	"net"
 	"regexp"
 	"strings"
+	"time"
 
 	"go-voy/pkg/config"
 	voyhttp "go-voy/pkg/http"
@@ -220,4 +221,26 @@ func (r *Route) matches(req *voyhttp.Request) bool {
 		}
 	}
 	return true
+}
+
+// MaxRouteTimeout returns the route name and longest explicit Timeout across
+// all compiled virtual hosts, or ("", 0) if no route sets a positive timeout.
+func (p *Provider) MaxRouteTimeout() (string, time.Duration) {
+	if p == nil {
+		return "", 0
+	}
+	var maxName string
+	var maxDur time.Duration
+	for _, vh := range p.virtualHosts {
+		for _, r := range vh.routes {
+			if r == nil {
+				continue
+			}
+			if d := r.Timeout.Std(); d > maxDur {
+				maxDur = d
+				maxName = r.Name
+			}
+		}
+	}
+	return maxName, maxDur
 }

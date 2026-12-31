@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -152,6 +153,18 @@ func (r *GatewayRuntime) ReportingStatus() map[string]report.ChannelStatus {
 		"usage":   r.Usage.Status(),
 		"billing": r.Billing.Status(),
 	}
+}
+
+// ReceiptTTL returns the effective Redis RESERVED receipt TTL, or 0 if Redis
+// policy enforcement is not configured.
+func (r *GatewayRuntime) ReceiptTTL() time.Duration {
+	if r == nil || r.Policy == nil {
+		return 0
+	}
+	if p, ok := r.Policy.(interface{ ReceiptTTL() time.Duration }); ok {
+		return p.ReceiptTTL()
+	}
+	return 0
 }
 
 func (r *GatewayRuntime) Close(ctx context.Context) error {

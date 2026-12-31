@@ -24,14 +24,15 @@ type EngineOptions struct {
 // limiter, applying per-operation timeouts, scaled local degradation, bounded
 // local overdraft, and async compensation retries.
 type PolicyEngine struct {
-	redis          *redisBackend
-	local          *localLimiter
-	overdraft      *localOverdraftTracker
-	retryQ         *compensationQueue
-	defaultTimeout time.Duration
-	redisScope     *stats.Scope
-	failOpenScope  *stats.Scope
-	activeNodes    atomic.Int32
+	redis               *redisBackend
+	local               *localLimiter
+	overdraft           *localOverdraftTracker
+	retryQ              *compensationQueue
+	defaultTimeout      time.Duration
+	redisScope          *stats.Scope
+	failOpenScope       *stats.Scope
+	receiptMissingScope *stats.Scope
+	activeNodes         atomic.Int32
 }
 
 // NewEngine builds a PolicyEngine. When redisCfg is nil, only BACKEND_LOCAL is
@@ -55,6 +56,7 @@ func NewEngineWithOptions(redisCfg *config.RedisConfig, registry *stats.Registry
 	if registry != nil {
 		e.redisScope = registry.Scope("redis.policy_error_total.")
 		e.failOpenScope = registry.Scope("aigw.policy_fail_open_total.")
+		e.receiptMissingScope = registry.Scope("aigw.policy_receipt_missing_total.")
 	}
 	e.retryQ = newCompensationQueue(opts.RetryBaseInterval, e.redisScope)
 	if redisCfg != nil {
@@ -79,9 +81,29 @@ func NewEngineWithOptions(redisCfg *config.RedisConfig, registry *stats.Registry
 			e.retryQ.Close()
 			return nil, err
 		}
+		if sec := int64(redisCfg.ReceiptTTL.Std().Seconds()); sec > 0 {
+			rb.receiptTTLSec = sec
+		}
+		if sec := int64(redisCfg.TerminalReceiptTTL.Std().Seconds()); sec > 0 {
+			rb.terminalReceiptTTLSec = sec
+		}
+		rb.receiptMissingScope = e.receiptMissingScope
 		e.redis = rb
 	}
 	return e, nil
+}
+
+// ReceiptTTL returns the effective TTL for in-flight RESERVED receipts when
+// Redis is configured, or 0 when running without a Redis policy backend.
+func (e *PolicyEngine) ReceiptTTL() time.Duration {
+	if e == nil || e.redis == nil {
+		return 0
+	}
+	sec := e.redis.receiptTTLSec
+	if sec <= 0 {
+		sec = defaultReceiptTTLSec
+	}
+	return time.Duration(sec) * time.Second
 }
 
 // SetActiveNodes updates the cluster active node count used for local
