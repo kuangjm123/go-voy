@@ -10,7 +10,7 @@
 ---
 
 <p align="center">
-  <img src="./assets/readme/delta-flow.svg" width="100%" alt="go-voy 纯 Delta ADS 增量下发、单次 WLock 原地更新与优雅排空机制">
+  <img src="./assets/readme/delta-flow.svg" width="100%" alt="go-voy 纯 Delta ADS 增量下发、atomic.Pointer 分片 COWMap 原子发布与优雅排空机制">
 </p>
 
 ## 快速开始
@@ -40,18 +40,15 @@ go run ./cmd/govoy -c configs/aigw-dev-bootstrap.yaml
 
 ### 3. Docker Compose 一键全栈启动
 
-```bash
-# 模式一：内置 PostgreSQL 16 + Redis 7 + 控制面 + go-voy
-docker compose -f deploy/docker-compose.yml --profile local-pg up -d --build
+内置 PostgreSQL 16 + Redis 7 + Kafka 3.9 + 控制面 + `go-voy`（可通过环境变量 `AIGW_POSTGRES_DSN` 覆盖连接外部 PostgreSQL）：
 
-# 模式二：连接外部生产 PostgreSQL（不启动内置 PG 容器）
-export AIGW_POSTGRES_DSN="postgres://user:pass@external-pg:5432/aigw_ledger?sslmode=require"
+```bash
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
 ## 核心能力
 
-- **纯 Delta ADS 零重启热更新**：单聚合 `govoy.aigw.v1.Resource` TypeURL，按资源 Key 增量推送与 `RWMutex` 原地 $O(1)$ 写入；坏配置单条隔离回传结构化 JSON NACK，断线重连携带 `initial_resource_versions` 跳过未变资源，旧集群与监听器自动 `retiring` 排空。
+- **纯 Delta ADS 零重启热更新**：单聚合 `govoy.aigw.v1.Resource` TypeURL，按资源 Key 增量推送并以 `atomic.Pointer` + 分片 COWMap 原子发布 `RuntimeBundle`（数据面完全无锁读）；坏配置单条隔离回传结构化 JSON NACK，断线重连携带 `initial_resource_versions` 跳过未变资源，旧集群与监听器自动 `retiring` 排空。
 - **多协议无感互转与跨厂商 Fallback**：封装 `aiconv` 支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google Gemini 与 Ollama 互相转换及增量 SSE 流式转发；自动剥离客户端 VirtualKey 并注入目标厂商凭证；支持首字节前跨厂商自动切池，吐出首字节后严禁重发防重复扣费。
 - **高安全边界与智能治理**：支持下游 TLS/mTLS 证书热轮换、HTTP/2 多路复用与 `RST_STREAM` 毫秒级取消上游推理；内置 Redis 分布式 QPM/TPM/并发限流与配额预扣（策略缺失自动 **Fail-Closed**）、可逆 PII 脱敏与 Prompt Injection 护栏、精确 + 语义双层响应缓存、RouteGroup 智能路由组及原生 **MCP Gateway**。
 - **异步用量、User Prompt 与账单上报**：数据面永远不直连业务数据库，而是将每条 AI 调用的 Token 明细、TTFT/TPOT 延迟、用户输入 Prompt 与复式账务事件写入本地有界持久化 Outbox，经 **Kafka**（或 gRPC）异步投递至控制面落 PostgreSQL。
@@ -61,7 +58,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 - **Sidecar 代理（`cmd/govoy-agent`）**：配合控制面内置 SPIFFE CA 自动轮换 mTLS 证书，为本地 `go-voy` 透明代理 Delta ADS 与上报通道。
 - **协议定义**：[`api/README.md`](api/README.md) — `resource.proto`、`config.proto` 与 `report.proto` 契约及 `buf` 代码生成说明。
 - **控制面对接指南**：[`docs/CONTROL_PLANE_INTERACTION.md`](docs/CONTROL_PLANE_INTERACTION.md) — 上下行接口约定与字段语义。
-- **生产配置模板**：[`configs/aigw-m6-bootstrap.yaml`](configs/aigw-m6-bootstrap.yaml)（TLS / HTTP/2 / Delta ADS / Redis / Kafka 上报）。
+- **生产配置模板**：[`configs/aigw-m6-bootstrap.yaml`](configs/aigw-m6-bootstrap.yaml)（TLS / HTTP/2 / Delta ADS / Redis / gRPC 上报模板，上报通道支持按需切换为 Kafka）。
 
 ## 环境要求
 

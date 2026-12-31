@@ -1,13 +1,14 @@
 # api/aigw/v1
 
-AI Gateway 的协议定义。两份文件分工：
+AI Gateway 的协议定义。三份文件分工：
 
 | 文件 | 内容 |
 |---|---|
-| `config.proto` | 6 类 xDS 根资源 + 挂在标准 CDS/RDS 上的扩展载荷 |
-| `report.proto` | UsageReport / BillingEvent 批量上报与 ingest service |
+| `resource.proto` | 纯 Delta ADS 唯一聚合资源载体 `govoy.aigw.v1.Resource`（封装 14 类细粒度资源 `oneof`） |
+| `config.proto` | AI 策略、VirtualKey、RouteGroup、定价目录等配置载荷定义 |
+| `report.proto` | `UsageReport` / `BillingEvent` 批量上报消息与 Ingest gRPC Service |
 
-控制面与数据面交互契约见 [`docs/CONTROL_PLANE_INTERACTION.md`](../../docs/CONTROL_PLANE_INTERACTION.md)。
+控制面与数据面交互契约见 [`docs/CONTROL_PLANE_INTERACTION.md`](../docs/CONTROL_PLANE_INTERACTION.md)。
 
 ## 生成物入库
 
