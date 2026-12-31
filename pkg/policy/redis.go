@@ -210,7 +210,9 @@ func (r *redisBackend) buildStage2Cmd(meta *stage2CmdMeta) (evalCmd, error) {
 		meta.receiptKey = rKey
 		meta.periodKey = periodKey
 		ttlSec := int64(ttl.Seconds())
-		if ttlSec < 3600 {
+		if req.Period == aigw.PeriodLifetime {
+			ttlSec = 0
+		} else if ttlSec < 3600 {
 			ttlSec = 3600
 		}
 		args := make([]string, 0, 4+4*len(meta.policiesQ))

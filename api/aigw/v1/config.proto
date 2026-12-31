@@ -289,6 +289,10 @@ message VirtualKeyConfig {
 
   // 可选优先级覆盖，不得高于所属 Team 优先级。
   TrafficPriority priority_override = 12;
+
+  // 可选的 VirtualKey 一次性终身金额上限（单位：PricingCatalog.base_currency 微元，1 USD = 1,000,000）。
+  // 未设置表示不限；设置时必须 > 0，花完即停且不按周期清零。
+  optional uint64 lifetime_budget_micros = 13;
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +484,8 @@ message QuotaPolicy {
     PERIOD_UNSPECIFIED = 0;
     PERIOD_DAILY = 1;
     PERIOD_MONTHLY = 2;
+    // 一次性终身配额，不按日/月周期清零，Redis 账本不设置 TTL。
+    PERIOD_LIFETIME = 3;
   }
 
   enum Unit {

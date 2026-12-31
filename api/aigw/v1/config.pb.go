@@ -688,6 +688,8 @@ const (
 	QuotaPolicy_PERIOD_UNSPECIFIED QuotaPolicy_Period = 0
 	QuotaPolicy_PERIOD_DAILY       QuotaPolicy_Period = 1
 	QuotaPolicy_PERIOD_MONTHLY     QuotaPolicy_Period = 2
+	// 一次性终身配额，不按日/月周期清零，Redis 账本不设置 TTL。
+	QuotaPolicy_PERIOD_LIFETIME QuotaPolicy_Period = 3
 )
 
 // Enum value maps for QuotaPolicy_Period.
@@ -696,11 +698,13 @@ var (
 		0: "PERIOD_UNSPECIFIED",
 		1: "PERIOD_DAILY",
 		2: "PERIOD_MONTHLY",
+		3: "PERIOD_LIFETIME",
 	}
 	QuotaPolicy_Period_value = map[string]int32{
 		"PERIOD_UNSPECIFIED": 0,
 		"PERIOD_DAILY":       1,
 		"PERIOD_MONTHLY":     2,
+		"PERIOD_LIFETIME":    3,
 	}
 )
 
@@ -1246,8 +1250,11 @@ type VirtualKeyConfig struct {
 	RateLimitPolicies []string `protobuf:"bytes,11,rep,name=rate_limit_policies,json=rateLimitPolicies,proto3" json:"rate_limit_policies,omitempty"`
 	// 可选优先级覆盖，不得高于所属 Team 优先级。
 	PriorityOverride TrafficPriority `protobuf:"varint,12,opt,name=priority_override,json=priorityOverride,proto3,enum=govoy.aigw.v1.TrafficPriority" json:"priority_override,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// 可选的 VirtualKey 一次性终身金额上限（单位：PricingCatalog.base_currency 微元，1 USD = 1,000,000）。
+	// 未设置表示不限；设置时必须 > 0，花完即停且不按周期清零。
+	LifetimeBudgetMicros *uint64 `protobuf:"varint,13,opt,name=lifetime_budget_micros,json=lifetimeBudgetMicros,proto3,oneof" json:"lifetime_budget_micros,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *VirtualKeyConfig) Reset() {
@@ -1348,6 +1355,13 @@ func (x *VirtualKeyConfig) GetPriorityOverride() TrafficPriority {
 		return x.PriorityOverride
 	}
 	return TrafficPriority_PRIORITY_UNSPECIFIED
+}
+
+func (x *VirtualKeyConfig) GetLifetimeBudgetMicros() uint64 {
+	if x != nil && x.LifetimeBudgetMicros != nil {
+		return *x.LifetimeBudgetMicros
+	}
+	return 0
 }
 
 // ModelMapping 为一个 provider target 重命名请求模型，例如
@@ -2446,7 +2460,7 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\x06digest\x18\x04 \x01(\fR\x06digest\"A\n" +
 	"\tAlgorithm\x12\x19\n" +
 	"\x15ALGORITHM_UNSPECIFIED\x10\x00\x12\x19\n" +
-	"\x15ALGORITHM_HMAC_SHA256\x10\x01\"\xd9\x03\n" +
+	"\x15ALGORITHM_HMAC_SHA256\x10\x01\"\xaf\x04\n" +
 	"\x10VirtualKeyConfig\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x15\n" +
 	"\x06key_id\x18\x02 \x01(\tR\x05keyId\x12=\n" +
@@ -2457,7 +2471,9 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\x0eallowed_models\x18\a \x03(\tR\rallowedModels\x12%\n" +
 	"\x0eallowed_routes\x18\b \x03(\tR\rallowedRoutes\x12.\n" +
 	"\x13rate_limit_policies\x18\v \x03(\tR\x11rateLimitPolicies\x12K\n" +
-	"\x11priority_override\x18\f \x01(\x0e2\x1e.govoy.aigw.v1.TrafficPriorityR\x10priorityOverrideJ\x04\b\t\x10\n" +
+	"\x11priority_override\x18\f \x01(\x0e2\x1e.govoy.aigw.v1.TrafficPriorityR\x10priorityOverride\x129\n" +
+	"\x16lifetime_budget_micros\x18\r \x01(\x04H\x00R\x14lifetimeBudgetMicros\x88\x01\x01B\x19\n" +
+	"\x17_lifetime_budget_microsJ\x04\b\t\x10\n" +
 	"J\x04\b\n" +
 	"\x10\vR\x11rate_limit_policyR\fquota_policy\"^\n" +
 	"\fModelMapping\x12'\n" +
@@ -2515,7 +2531,7 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\x04_qpmB\x06\n" +
 	"\x04_tpmB\x0e\n" +
 	"\f_concurrencyB\b\n" +
-	"\x06_burstJ\x04\b\x02\x10\x03R\x05scope\"\xf8\x05\n" +
+	"\x06_burstJ\x04\b\x02\x10\x03R\x05scope\"\x8d\x06\n" +
 	"\vQuotaPolicy\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x129\n" +
 	"\x06period\x18\x02 \x01(\x0e2!.govoy.aigw.v1.QuotaPolicy.PeriodR\x06period\x12\x1a\n" +
@@ -2531,11 +2547,12 @@ const file_aigw_v1_config_proto_rawDesc = "" +
 	"\x10enforcement_mode\x18\n" +
 	" \x01(\x0e2\x1e.govoy.aigw.v1.EnforcementModeR\x0fenforcementMode\x12J\n" +
 	"\"allow_bounded_overdraft_on_failure\x18\v \x01(\bR\x1eallowBoundedOverdraftOnFailure\x129\n" +
-	"\x16total_overdraft_budget\x18\f \x01(\x04H\x01R\x14totalOverdraftBudget\x88\x01\x01\"F\n" +
+	"\x16total_overdraft_budget\x18\f \x01(\x04H\x01R\x14totalOverdraftBudget\x88\x01\x01\"[\n" +
 	"\x06Period\x12\x16\n" +
 	"\x12PERIOD_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fPERIOD_DAILY\x10\x01\x12\x12\n" +
-	"\x0ePERIOD_MONTHLY\x10\x02\">\n" +
+	"\x0ePERIOD_MONTHLY\x10\x02\x12\x13\n" +
+	"\x0fPERIOD_LIFETIME\x10\x03\">\n" +
 	"\x04Unit\x12\x14\n" +
 	"\x10UNIT_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vUNIT_TOKENS\x10\x01\x12\x0f\n" +
@@ -2710,6 +2727,7 @@ func file_aigw_v1_config_proto_init() {
 	if File_aigw_v1_config_proto != nil {
 		return
 	}
+	file_aigw_v1_config_proto_msgTypes[5].OneofWrappers = []any{}
 	file_aigw_v1_config_proto_msgTypes[11].OneofWrappers = []any{}
 	file_aigw_v1_config_proto_msgTypes[12].OneofWrappers = []any{}
 	type x struct{}

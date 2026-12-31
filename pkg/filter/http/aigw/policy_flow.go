@@ -182,6 +182,27 @@ func (f *filter) collectAllPolicies(snap *aigw.RuntimeSnapshot, aiRoute *config.
 				return nil, miss, nil
 			}
 		}
+		if f.vk.LifetimeBudgetMicros > 0 {
+			curr := aigw.DefaultBaseCurrency
+			if f.pricingResolver != nil && f.pricingResolver.BaseCurrency() != "" {
+				curr = f.pricingResolver.BaseCurrency()
+			}
+			cp.stage2Quota = append(cp.stage2Quota, boundQuota{
+				layer:    policy.LayerKey,
+				stableID: f.vk.KeyID,
+				pol: &aigw.QuotaPolicy{
+					Name:            "vk-lifetime/" + f.vk.KeyID,
+					Period:          aigw.PeriodLifetime,
+					Timezone:        "UTC",
+					Unit:            aigw.UnitMicros,
+					Currency:        curr,
+					HardLimit:       f.vk.LifetimeBudgetMicros,
+					MaxReservation:  0, // truncated reservation clamps to remaining lifetime balance
+					FailureMode:     aigw.FailClosed,
+					EnforcementMode: aigw.EnforcementEnforce,
+				},
+			})
+		}
 	}
 
 	// D. Route policies

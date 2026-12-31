@@ -61,12 +61,16 @@ func QuotaCurrencySegment(unit aigw.QuotaUnit, currency string) string {
 	return "NONE"
 }
 
-// QuotaPeriodSegment returns "daily" or "monthly".
+// QuotaPeriodSegment returns "daily", "monthly", or "lifetime".
 func QuotaPeriodSegment(period aigw.QuotaPeriod) string {
-	if period == aigw.PeriodMonthly {
+	switch period {
+	case aigw.PeriodMonthly:
 		return "monthly"
+	case aigw.PeriodLifetime:
+		return "lifetime"
+	default:
+		return "daily"
 	}
-	return "daily"
 }
 
 // BucketTag builds the Redis Cluster hash tag "{<layer>:<subject>[|m:<mb>]}".
@@ -117,7 +121,11 @@ func QuotaReceiptKey(layer Layer, stableID, resID string) string {
 
 // QuotaPeriodWindow computes the period key and Redis expiration TTL for the
 // reservation creation timestamp `now` in the policy's IANA timezone.
+// For PeriodLifetime, periodKey is "lifetime" and ttl is 0 (no expiration).
 func QuotaPeriodWindow(period aigw.QuotaPeriod, timezone string, now time.Time) (periodKey string, ttl time.Duration, err error) {
+	if period == aigw.PeriodLifetime {
+		return "lifetime", 0, nil
+	}
 	tz := timezone
 	if tz == "" {
 		tz = "UTC"

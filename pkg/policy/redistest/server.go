@@ -504,7 +504,7 @@ func (s *Server) handleEval(args []string) string {
 			maxRes, _ := strconv.ParseInt(argv[6+i*4], 10, 64)
 			isSh, _ := strconv.Atoi(argv[7+i*4])
 			if isSh == 0 {
-				if est > maxRes && maxResBreachIdx == 0 {
+				if maxRes > 0 && est > maxRes && maxResBreachIdx == 0 {
 					maxResBreachIdx = int64(i + 1)
 				}
 				if minEnforceHard < 0 || hard < minEnforceHard {

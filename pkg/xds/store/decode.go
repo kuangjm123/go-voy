@@ -689,10 +689,11 @@ func decodeVirtualKey(pb *aigwv1.VirtualKeyConfig) (*aigw.VirtualKey, error) {
 			SecretName: pb.GetVerifier().GetSecretName(),
 			Digest:     append([]byte(nil), pb.GetVerifier().GetDigest()...),
 		},
-		AllowedModels:     append([]string(nil), pb.GetAllowedModels()...),
-		AllowedRoutes:     append([]string(nil), pb.GetAllowedRoutes()...),
-		RateLimitPolicies: append([]string(nil), pb.GetRateLimitPolicies()...),
-		PriorityOverride:  decodePriority(pb.GetPriorityOverride()),
+		AllowedModels:        append([]string(nil), pb.GetAllowedModels()...),
+		AllowedRoutes:        append([]string(nil), pb.GetAllowedRoutes()...),
+		RateLimitPolicies:    append([]string(nil), pb.GetRateLimitPolicies()...),
+		PriorityOverride:     decodePriority(pb.GetPriorityOverride()),
+		LifetimeBudgetMicros: pb.GetLifetimeBudgetMicros(),
 	}, nil
 }
 
@@ -766,8 +767,11 @@ func decodeQuota(pb *aigwv1.QuotaPolicy) (*aigw.QuotaPolicy, error) {
 		tz = "UTC"
 	}
 	period := aigw.PeriodDaily
-	if pb.GetPeriod() == aigwv1.QuotaPolicy_PERIOD_MONTHLY {
+	switch pb.GetPeriod() {
+	case aigwv1.QuotaPolicy_PERIOD_MONTHLY:
 		period = aigw.PeriodMonthly
+	case aigwv1.QuotaPolicy_PERIOD_LIFETIME:
+		period = aigw.PeriodLifetime
 	}
 	unit := aigw.UnitTokens
 	if pb.GetUnit() == aigwv1.QuotaPolicy_UNIT_MICROS {

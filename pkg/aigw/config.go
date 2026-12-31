@@ -69,12 +69,13 @@ const (
 	BackendLocal
 )
 
-// QuotaPeriod defines daily vs monthly quota window.
+// QuotaPeriod defines daily, monthly, or lifetime quota window.
 type QuotaPeriod int
 
 const (
 	PeriodDaily QuotaPeriod = iota + 1
 	PeriodMonthly
+	PeriodLifetime
 )
 
 // QuotaUnit defines token vs micros quota accounting.
@@ -247,10 +248,11 @@ type VirtualKey struct {
 	TeamID            string
 	MemberID          string
 	Status            Status
-	AllowedModels     []string
-	AllowedRoutes     []string
-	RateLimitPolicies []string
-	PriorityOverride  TrafficPriority
+	AllowedModels        []string
+	AllowedRoutes        []string
+	RateLimitPolicies    []string
+	PriorityOverride     TrafficPriority
+	LifetimeBudgetMicros uint64
 }
 
 // RateLimitPolicy configures GCRA QPM/burst, TPM, and concurrency limits.

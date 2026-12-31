@@ -293,7 +293,7 @@ for i = 0, n - 1 do
   local maxRes = tonumber(ARGV[7 + i * 4])
   local isSh = tonumber(ARGV[8 + i * 4])
   if isSh == 0 then
-    if est > maxRes and maxResBreachIdx == 0 then
+    if maxRes > 0 and est > maxRes and maxResBreachIdx == 0 then
       maxResBreachIdx = i + 1
     end
     if minEnforceHard < 0 or hard < minEnforceHard then
@@ -330,8 +330,9 @@ for i = 0, n - 1 do
   end
 end
 redis.call('INCRBY', KEYS[1], reserveAmt)
-if redis.call('TTL', KEYS[1]) < 0 then
-  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+local pttl = tonumber(ARGV[2])
+if pttl and pttl > 0 and redis.call('TTL', KEYS[1]) < 0 then
+  redis.call('EXPIRE', KEYS[1], pttl)
 end
 redis.call('HSET', KEYS[2], 'state', 'RESERVED', 'estimated', reserveAmt)
 redis.call('EXPIRE', KEYS[2], tonumber(ARGV[3]))

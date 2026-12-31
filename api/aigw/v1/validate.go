@@ -226,6 +226,9 @@ func ValidateVirtualKeyConfig(m *VirtualKeyConfig) error {
 	if err := validatePolicyList("virtual_key: rate_limit_policies", m.GetRateLimitPolicies(), "ratelimit/"); err != nil {
 		return err
 	}
+	if m.LifetimeBudgetMicros != nil && *m.LifetimeBudgetMicros == 0 {
+		return errors.New("virtual_key: lifetime_budget_micros must be > 0 when set")
+	}
 	return nil
 }
 
